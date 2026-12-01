@@ -88,6 +88,30 @@ pub fn is_grown_sentence(old_text: &str, new_text: &str) -> bool {
     new_clean.starts_with(&old_clean) || new_clean.contains(&old_clean)
 }
 
+pub fn same_row_superset(
+    sub_rect: Rect,
+    candidate_rect: Rect,
+    old_text: &str,
+    new_text: &str,
+) -> bool {
+    let vert_overlap =
+        sub_rect.bottom.min(candidate_rect.bottom) - sub_rect.top.max(candidate_rect.top);
+    let min_h = sub_rect.height().min(candidate_rect.height()).max(1);
+    if vert_overlap * 100 < min_h * 35 {
+        return false;
+    }
+    let enclosed_wider = candidate_rect.left <= sub_rect.left + 24
+        && candidate_rect.right >= sub_rect.right - 24
+        && candidate_rect.width() >= sub_rect.width() + 24;
+    if is_grown_sentence(old_text, new_text) {
+        significant_overlap(sub_rect, candidate_rect, 0.25)
+            || (candidate_rect.left <= sub_rect.left + 24
+                && candidate_rect.right >= sub_rect.right - 24)
+    } else {
+        enclosed_wider
+    }
+}
+
 #[inline]
 pub fn same_place(a: &DialogueBlock, b: &DialogueBlock, tol: i32) -> bool {
     (a.left - b.left).abs() <= tol && (a.top - b.top).abs() <= tol
@@ -105,6 +129,7 @@ pub struct StickySubtitle {
     pub est_height: i32,
     pub src_patch_sig: Option<Vec<u8>>,
     pub border_sig: Option<Vec<u8>>,
+    pub bg_rgba: Option<[u8; 4]>,
     pub miss_count: usize,
 }
 
@@ -207,6 +232,14 @@ impl SubtitleReconciler {
                 if f_inplace(&sub) {
                     sub.miss_count = 0;
                     surviving.push(sub);
+                    continue;
+                }
+            } else {
+                let extended_in_raw = raw_blocks.iter().any(|rb| {
+                    same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)
+                });
+                if extended_in_raw {
+                    removed_any = true;
                     continue;
                 }
             }
@@ -323,6 +356,7 @@ mod tests {
             est_height: 65,
             src_patch_sig: Some(vec![1; 256]),
             border_sig: None,
+            bg_rgba: None,
             miss_count: 0,
         };
         let completed = blk("しかもなんか、バラエティ番組みたいな…", 80, 760, 920, 825);
@@ -348,5 +382,49 @@ mod tests {
             "マヨナカテレビを見てみようか…",
             0.85
         ));
+    }
+
+    #[test]
+    fn unmasked_peek_evicts_partial_typewriter_pill_immediately() {
+        let rec = SubtitleReconciler::new(2);
+        let partial_left = StickySubtitle {
+            source_text: "しかもなんか、バ".into(),
+            trans: "What's more, Pa".into(),
+            src_rect: Rect { left: 60, top: 140, right: 300, bottom: 176 },
+            pos_x: 60,
+            pos_y: 140,
+            font_size: 20,
+            max_width: 240,
+            est_height: 36,
+            src_patch_sig: Some(vec![1; 256]),
+            border_sig: None,
+            bg_rgba: None,
+            miss_count: 0,
+        };
+        let partial_right = StickySubtitle {
+            source_text: "みたいな".into(),
+            trans: "I want to build it".into(),
+            src_rect: Rect { left: 640, top: 140, right: 800, bottom: 176 },
+            pos_x: 640,
+            pos_y: 140,
+            font_size: 20,
+            max_width: 160,
+            est_height: 36,
+            src_patch_sig: Some(vec![2; 256]),
+            border_sig: None,
+            bg_rgba: None,
+            miss_count: 0,
+        };
+        let full_raw = blk("しかもなんか、バラエティ番組みたいな…", 60, 140, 820, 176);
+        let res = rec.reconcile(
+            &[partial_left, partial_right],
+            &[full_raw],
+            &[],
+            None::<fn(&StickySubtitle) -> bool>,
+            Some(|_: &StickySubtitle| true),
+            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+        );
+        assert!(res.removed_any);
+        assert!(res.surviving.is_empty());
     }
 }

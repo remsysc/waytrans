@@ -318,7 +318,22 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
     true
 }
 
-/// Cluster horizontal fragments on the same row and merge tightly-stacked wrapped paragraph lines.
+fn lines_share_row(a: &OcrLine, b: &OcrLine) -> bool {
+    let a_cy = a.top as f64 + (a.height as f64 / 2.0);
+    let b_cy = b.top as f64 + (b.height as f64 / 2.0);
+    let vert_overlap = a.bottom().min(b.bottom()) - a.top.max(b.top);
+    let horiz_dist = (a.left - b.right()).max(b.left - a.right()).max(0);
+    let avg_h = (a.height as f64 + b.height as f64) / 2.0;
+    let horiz_cap = if avg_h >= 28.0 {
+        ((avg_h * 3.5) as i32).min(240)
+    } else {
+        85.min(((avg_h * 1.6) as i32).max(18))
+    };
+    (a_cy - b_cy).abs() <= avg_h * 0.45
+        && (vert_overlap as f64) > avg_h * 0.35
+        && horiz_dist <= horiz_cap
+}
+
 pub fn cluster_text_lines(raw_lines: &[OcrLine]) -> Vec<DialogueBlock> {
     let mut lines: Vec<OcrLine> = raw_lines
         .iter()
@@ -336,42 +351,40 @@ pub fn cluster_text_lines(raw_lines: &[OcrLine]) -> Vec<DialogueBlock> {
 
     lines.sort_by_key(|l| (l.top, l.left));
 
-    let max_horizontal_gap = 85;
     let mut row_clusters: Vec<Vec<OcrLine>> = Vec::new();
 
     for line in lines {
-        let line_cy = line.top as f64 + (line.height as f64 / 2.0);
         let mut assigned = false;
         for cluster in &mut row_clusters {
-            for member in cluster.iter() {
-                let member_cy = member.top as f64 + (member.height as f64 / 2.0);
-                let vert_overlap = line.bottom().min(member.bottom()) - line.top.max(member.top);
-                let horiz_dist = (line.left - member.right())
-                    .max(member.left - line.right())
-                    .max(0);
-                let avg_h = (line.height as f64 + member.height as f64) / 2.0;
-                let horiz_cap = if avg_h >= 28.0 {
-                    ((avg_h * 3.5) as i32).min(240)
-                } else {
-                    max_horizontal_gap.min(((avg_h * 1.6) as i32).max(18))
-                };
-
-                if (line_cy - member_cy).abs() <= avg_h * 0.45
-                    && (vert_overlap as f64) > avg_h * 0.35
-                    && horiz_dist <= horiz_cap
-                {
-                    cluster.push(line.clone());
-                    assigned = true;
-                    break;
-                }
-            }
-            if assigned {
+            if cluster.iter().any(|member| lines_share_row(&line, member)) {
+                cluster.push(line.clone());
+                assigned = true;
                 break;
             }
         }
         if !assigned {
             row_clusters.push(vec![line]);
         }
+    }
+
+    loop {
+        let mut merged_pair = None;
+        'outer: for i in 0..row_clusters.len() {
+            for j in (i + 1)..row_clusters.len() {
+                if row_clusters[i]
+                    .iter()
+                    .any(|a| row_clusters[j].iter().any(|b| lines_share_row(a, b)))
+                {
+                    merged_pair = Some((i, j));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((i, j)) = merged_pair else {
+            break;
+        };
+        let mut moved = row_clusters.remove(j);
+        row_clusters[i].append(&mut moved);
     }
 
     row_clusters.sort_by_key(|c| {
@@ -789,6 +802,7 @@ mod tests {
             src_w: actual_w,
             src_top_mon: y,
             src_bottom_mon: y + h,
+            bg_rgba: None,
         };
 
         // 1. Same-row narrowed pill (actual_w=110, stale max_width=260) next to neighbor at x=240.
@@ -819,5 +833,38 @@ mod tests {
         assert!(stacked[0].pos_y + stacked[0].est_height <= stacked[1].pos_y);
         assert!(stacked[1].pos_y + stacked[1].est_height <= stacked[2].pos_y);
         assert!(stacked[2].pos_y + stacked[2].est_height <= stacked[3].pos_y);
+    }
+
+    #[test]
+    fn merges_same_row_fragments_transitively() {
+        let lines = vec![
+            OcrLine {
+                text: "しかもなんか、バ".into(),
+                left: 60,
+                top: 140,
+                width: 240,
+                height: 36,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "みたいな…".into(),
+                left: 640,
+                top: 140,
+                width: 180,
+                height: 36,
+                conf: 88.0,
+            },
+            OcrLine {
+                text: "ラエティ番組".into(),
+                left: 340,
+                top: 140,
+                width: 240,
+                height: 36,
+                conf: 85.0,
+            },
+        ];
+        let blocks = cluster_text_lines(&lines);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].combined_text, "しかもなんか、バラエティ番組みたいな…");
     }
 }

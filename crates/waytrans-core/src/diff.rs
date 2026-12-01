@@ -142,6 +142,54 @@ pub fn has_significant_change(
     diff_sum > threshold
 }
 
+pub fn sample_local_background_rgba(frame: &Frame, rect: Rect) -> Option<[u8; 4]> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    if frame.rgb.len() < fw * fh * 3 {
+        return None;
+    }
+
+    let x0 = (rect.left - 2).clamp(0, fw as i32 - 1) as usize;
+    let y0 = (rect.top - 2).clamp(0, fh as i32 - 1) as usize;
+    let x1 = (rect.right + 1).clamp(0, fw as i32 - 1) as usize;
+    let y1 = (rect.bottom + 1).clamp(0, fh as i32 - 1) as usize;
+
+    let mut rs = Vec::with_capacity(64);
+    let mut gs = Vec::with_capacity(64);
+    let mut bs = Vec::with_capacity(64);
+
+    let step_x = ((x1.saturating_sub(x0)) / 16).max(1);
+    for x in (x0..=x1).step_by(step_x) {
+        for &y in &[y0, y1] {
+            let idx = (y * fw + x) * 3;
+            rs.push(frame.rgb[idx]);
+            gs.push(frame.rgb[idx + 1]);
+            bs.push(frame.rgb[idx + 2]);
+        }
+    }
+    let step_y = ((y1.saturating_sub(y0)) / 8).max(1);
+    for y in (y0..=y1).step_by(step_y) {
+        for &x in &[x0, x1] {
+            let idx = (y * fw + x) * 3;
+            rs.push(frame.rgb[idx]);
+            gs.push(frame.rgb[idx + 1]);
+            bs.push(frame.rgb[idx + 2]);
+        }
+    }
+
+    if rs.is_empty() {
+        return None;
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    Some([rs[mid], gs[mid], bs[mid], 240])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +216,26 @@ mod tests {
         let m2 = compute_image_signature(&changed, &mask);
         assert!(!has_significant_change(&m1, &m2, 450, 12, 8));
         base.rgb[0] = 30;
+    }
+
+    #[test]
+    fn samples_local_background_color_around_rect() {
+        let mut rgb = vec![0u8; 100 * 80 * 3];
+        for px in rgb.chunks_exact_mut(3) {
+            px[0] = 240;
+            px[1] = 235;
+            px[2] = 220;
+        }
+        for y in 25..45 {
+            for x in 20..70 {
+                let idx = (y * 100 + x) * 3;
+                rgb[idx] = 10;
+                rgb[idx + 1] = 10;
+                rgb[idx + 2] = 10;
+            }
+        }
+        let frame = Frame::new(100, 80, rgb);
+        let sampled = sample_local_background_rgba(&frame, Rect::from_xywh(20, 25, 50, 20));
+        assert_eq!(sampled, Some([240, 235, 220, 240]));
     }
 }

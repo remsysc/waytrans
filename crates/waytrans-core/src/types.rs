@@ -158,7 +158,6 @@ impl Engine {
     }
 }
 
-/// Render item sent to platform `OverlayRenderer`.
 #[derive(Debug, Clone)]
 pub struct OverlayItem {
     pub pos_x: i32,
@@ -172,6 +171,7 @@ pub struct OverlayItem {
     pub src_w: i32,
     pub src_top_mon: i32,
     pub src_bottom_mon: i32,
+    pub bg_rgba: Option<[u8; 4]>,
 }
 
 /// Structured rolling turn for context-aware LLM translation.
