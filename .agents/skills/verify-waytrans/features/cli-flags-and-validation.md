@@ -25,7 +25,7 @@ Preconditions:
 - No live session exists inside `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid`.
 
 - **Version output.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/cli-flags/version" -- --version`. `exit_code.txt` is `0` and `stdout.txt` matches `waytrans <version> (<sha-or-date>)`.
-- **Help output.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/cli-flags/help" -- --help`. `exit_code.txt` is `0` and `stdout.txt` includes `--live`, `--engine`, `--style`, and `--zone`.
+- **Help output.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/cli-flags/help" -- --help`. `exit_code.txt` is `0` and `stdout.txt` includes `--live`, `--engine`, `--style`, `--zone`, `--font-family`, and `--profile`.
 - **Invalid interval.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/cli-flags/bad-interval" -- --interval 0.01`. `exit_code.txt` is `2` and `stderr.txt` contains `error: --interval must be at least 0.05 seconds.`.
 - **Invalid PSM.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/cli-flags/bad-psm" -- --psm 99`. `exit_code.txt` is `2` and `stderr.txt` contains `error: --psm must be between 0 and 13.`.
 - **Idle stop-live.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/cli-flags/stop-idle" -- --stop-live`. `exit_code.txt` is `0` and `stdout.txt` contains `No active live translation session found.`.

@@ -8,6 +8,7 @@ OCR fixture accuracy verifies that `waytrans-ocr` extracts expected Japanese dia
 - `fixture-choice-menu` extracts menu choices and prompt text from `choices_second_selected.png`.
 - `fixture-masked-choices` ignores active overlay pills via `mask_rects` in `choices_first_selected_sub.png` while preserving underlying Japanese text.
 - `fixture-empty-room` extracts `0` blocks from `no_text_room.png`.
+- `fixture-variety-show` extracts speaker name and multi-line dialogue (`max_blocks: 3`) from `dialogue_variety_show.png`.
 
 ## How to get to it (user POV)
 
@@ -18,7 +19,7 @@ OCR fixture accuracy verifies that `waytrans-ocr` extracts expected Japanese dia
 Preconditions:
 
 - `control-waytrans.sh doctor` reports `tessdata: OK`.
-- `tests/fixtures/expected.json` and the four PNG fixtures exist under `tests/fixtures/`.
+- `tests/fixtures/expected.json` and the five PNG fixtures exist under `tests/fixtures/`.
 
 - **Run fixture suite with timing.** Run `mkdir -p "$WAYTRANS_VERIFY_EVIDENCE_DIR/ocr-fixtures" && ./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures --bench > "$WAYTRANS_VERIFY_EVIDENCE_DIR/ocr-fixtures/validate.log" 2>&1`. Exit code is `0`, `real_game_frames_match_expected_json ... ok` appears in `validate.log`, and `Fixture test elapsed:` prints the timing in milliseconds.
 
