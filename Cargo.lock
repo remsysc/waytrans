@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "waytrans-cli"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "clap 4.6.10",
  "ctrlc",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "waytrans-core"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "dirs",
  "once_cell",
@@ -1808,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "waytrans-ocr"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "dirs",
  "image",
@@ -1825,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "waytrans-wayland"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "cosmic-text",
  "serde",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "waytrans-windows"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "thiserror 2.0.21",
  "waytrans-core",

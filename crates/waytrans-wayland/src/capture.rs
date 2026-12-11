@@ -1,10 +1,17 @@
 use std::process::Command;
 
 use serde::Deserialize;
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::{delegate_output, delegate_registry, registry_handlers};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::wl_output;
+use wayland_client::{Connection, QueueHandle};
 use waytrans_core::{Frame, Result, ScreenCapture, WaytransError};
 
 #[derive(Deserialize)]
 struct HyprMonitor {
+    name: Option<String>,
     x: i32,
     y: i32,
     width: i32,
@@ -12,6 +19,184 @@ struct HyprMonitor {
     scale: Option<f64>,
     transform: Option<i32>,
     focused: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct HyprActiveWindow {
+    title: Option<String>,
+    class: Option<String>,
+}
+
+pub fn get_active_window_identity() -> Option<(String, String)> {
+    if !which_exists("hyprctl") {
+        return None;
+    }
+    let out = Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let win: HyprActiveWindow = serde_json::from_slice(&out.stdout).ok()?;
+    let title = win.title.unwrap_or_default();
+    let class = win.class.unwrap_or_default();
+    if title.is_empty() && class.is_empty() {
+        None
+    } else {
+        Some((title, class))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputGeometry {
+    pub name: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+struct OutputQueryApp {
+    registry_state: RegistryState,
+    output_state: OutputState,
+}
+
+impl OutputHandler for OutputQueryApp {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl ProvidesRegistryState for OutputQueryApp {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+
+    registry_handlers![OutputState];
+}
+
+delegate_output!(OutputQueryApp);
+delegate_registry!(OutputQueryApp);
+
+pub fn select_output_geometry(
+    outputs: &[OutputGeometry],
+    focused_name: Option<&str>,
+) -> Option<(i32, i32, u32, u32)> {
+    let valid: Vec<&OutputGeometry> = outputs
+        .iter()
+        .filter(|o| o.width > 0 && o.height > 0)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let chosen = focused_name
+        .and_then(|target| {
+            valid
+                .iter()
+                .copied()
+                .find(|o| o.name.as_deref() == Some(target))
+        })
+        .unwrap_or(valid[0]);
+    Some((chosen.x, chosen.y, chosen.width, chosen.height))
+}
+
+fn query_wayland_outputs() -> Vec<OutputGeometry> {
+    let Ok(conn) = Connection::connect_to_env() else {
+        return Vec::new();
+    };
+    let Ok((globals, mut event_queue)) = registry_queue_init::<OutputQueryApp>(&conn) else {
+        return Vec::new();
+    };
+    let qh = event_queue.handle();
+    let mut app = OutputQueryApp {
+        registry_state: RegistryState::new(&globals),
+        output_state: OutputState::new(&globals, &qh),
+    };
+    let _ = event_queue.roundtrip(&mut app);
+    let _ = event_queue.roundtrip(&mut app);
+
+    let mut out = Vec::new();
+    for wl_out in app.output_state.outputs() {
+        let Some(info) = app.output_state.info(&wl_out) else {
+            continue;
+        };
+        let (x, y) = info.logical_position.unwrap_or(info.location);
+        let (width, height) = if let Some((lw, lh)) = info.logical_size {
+            if lw > 0 && lh > 0 {
+                (lw as u32, lh as u32)
+            } else {
+                (0, 0)
+            }
+        } else if let Some(mode) = info
+            .modes
+            .iter()
+            .find(|m| m.current)
+            .or_else(|| info.modes.first())
+        {
+            let scale = info.scale_factor.max(1);
+            let (mut rw, mut rh) = mode.dimensions;
+            if matches!(
+                info.transform,
+                wl_output::Transform::_90
+                    | wl_output::Transform::_270
+                    | wl_output::Transform::Flipped90
+                    | wl_output::Transform::Flipped270
+            ) {
+                std::mem::swap(&mut rw, &mut rh);
+            }
+            ((rw / scale).max(1) as u32, (rh / scale).max(1) as u32)
+        } else {
+            (0, 0)
+        };
+        if width > 0 && height > 0 {
+            out.push(OutputGeometry {
+                name: info.name,
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+    }
+    out
+}
+
+fn hyprland_monitors() -> Vec<HyprMonitor> {
+    if !which_exists("hyprctl") {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    serde_json::from_slice::<Vec<HyprMonitor>>(&out.stdout).unwrap_or_default()
 }
 
 pub fn check_capture_dependencies(need_slurp: bool) -> Result<()> {
@@ -39,30 +224,32 @@ pub(crate) fn which_exists(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Detect the logical geometry `(x, y, w, h)` of the currently focused monitor.
 pub fn get_active_monitor_geometry() -> (i32, i32, u32, u32) {
-    if which_exists("hyprctl") {
-        if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
-            if out.status.success() {
-                if let Ok(monitors) = serde_json::from_slice::<Vec<HyprMonitor>>(&out.stdout) {
-                    if let Some(m) = monitors
-                        .iter()
-                        .find(|m| m.focused == Some(true))
-                        .or_else(|| monitors.first())
-                    {
-                        let scale = m.scale.filter(|&s| s > 0.0).unwrap_or(1.0);
-                        let mut raw_w = m.width;
-                        let mut raw_h = m.height;
-                        if matches!(m.transform.unwrap_or(0), 1 | 3 | 5 | 7) {
-                            std::mem::swap(&mut raw_w, &mut raw_h);
-                        }
-                        let lw = ((raw_w as f64 / scale).round() as i32).max(1) as u32;
-                        let lh = ((raw_h as f64 / scale).round() as i32).max(1) as u32;
-                        return (m.x, m.y, lw, lh);
-                    }
-                }
-            }
+    let monitors = hyprland_monitors();
+    let focused_name = monitors
+        .iter()
+        .find(|m| m.focused == Some(true))
+        .and_then(|m| m.name.as_deref());
+
+    let wayland_outputs = query_wayland_outputs();
+    if let Some(geom) = select_output_geometry(&wayland_outputs, focused_name) {
+        return geom;
+    }
+
+    if let Some(m) = monitors
+        .iter()
+        .find(|m| m.focused == Some(true))
+        .or_else(|| monitors.first())
+    {
+        let scale = m.scale.filter(|&s| s > 0.0).unwrap_or(1.0);
+        let mut raw_w = m.width;
+        let mut raw_h = m.height;
+        if matches!(m.transform.unwrap_or(0), 1 | 3 | 5 | 7) {
+            std::mem::swap(&mut raw_w, &mut raw_h);
         }
+        let lw = ((raw_w as f64 / scale).round() as i32).max(1) as u32;
+        let lh = ((raw_h as f64 / scale).round() as i32).max(1) as u32;
+        return (m.x, m.y, lw, lh);
     }
     (0, 0, 1920, 1080)
 }
@@ -234,5 +421,38 @@ mod tests {
         assert_eq!(f.width, 2);
         assert_eq!(f.height, 1);
         assert_eq!(f.rgb, vec![10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn selects_focused_or_primary_output_geometry() {
+        let outputs = vec![
+            OutputGeometry {
+                name: Some("DP-1".into()),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            OutputGeometry {
+                name: Some("HDMI-A-1".into()),
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        assert_eq!(
+            select_output_geometry(&outputs, Some("HDMI-A-1")),
+            Some((2560, 0, 1920, 1080))
+        );
+        assert_eq!(
+            select_output_geometry(&outputs, Some("MISSING")),
+            Some((0, 0, 2560, 1440))
+        );
+        assert_eq!(
+            select_output_geometry(&outputs, None),
+            Some((0, 0, 2560, 1440))
+        );
+        assert_eq!(select_output_geometry(&[], None), None);
     }
 }

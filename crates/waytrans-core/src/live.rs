@@ -1,0 +1,1728 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use tracing::warn;
+
+use crate::diff::{
+    border_ring_signature, compute_image_signature, has_significant_change, region_patch_signature,
+    sample_local_background_rgba,
+};
+use crate::layout::compute_smart_placement;
+use crate::ocr::read_blocks_from_frame;
+use crate::tracking::{
+    same_row_superset, StableReadTracker, StickySubtitle, SubtitleReconciler,
+};
+use crate::translator::{detect_block_roles_and_speakers, TranslatorService};
+use crate::types::{
+    boxes_overlap, significant_overlap, DialogueBlock, DialogueTurn, Frame, OcrEngine, OverlayItem,
+    OverlayRenderer, OverlayStyle, Rect, ScreenCapture,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LivePhase {
+    Paused,
+    Idle,
+    Stabilizing,
+    Translating { scene_gen: u64 },
+    Displaying,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveLoopState {
+    pub phase: LivePhase,
+    pub scene_gen: u64,
+    pub active_style: OverlayStyle,
+    pub last_img_sig: Option<Vec<u8>>,
+    pub last_text_hash: String,
+    pub pending_scan: bool,
+    pub needs_followup_scan: bool,
+    pub next_retry_at: Option<Instant>,
+    pub in_flight_key: Option<(u64, String)>,
+}
+
+impl LiveLoopState {
+    pub fn new(style: OverlayStyle) -> Self {
+        Self {
+            phase: LivePhase::Idle,
+            scene_gen: 0,
+            active_style: style,
+            last_img_sig: None,
+            last_text_hash: String::new(),
+            pending_scan: false,
+            needs_followup_scan: false,
+            next_retry_at: None,
+            in_flight_key: None,
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.phase == LivePhase::Paused
+    }
+
+    pub fn pause(&mut self) -> bool {
+        if self.phase == LivePhase::Paused {
+            return false;
+        }
+        self.phase = LivePhase::Paused;
+        self.scene_gen = self.scene_gen.wrapping_add(1);
+        self.in_flight_key = None;
+        true
+    }
+
+    pub fn resume(&mut self) -> bool {
+        if self.phase != LivePhase::Paused {
+            return false;
+        }
+        self.phase = LivePhase::Idle;
+        self.last_img_sig = None;
+        self.last_text_hash.clear();
+        self.in_flight_key = None;
+        true
+    }
+
+    pub fn set_style(&mut self, style: OverlayStyle) -> bool {
+        if self.active_style == style {
+            return false;
+        }
+        self.active_style = style;
+        self.scene_gen = self.scene_gen.wrapping_add(1);
+        if self.phase != LivePhase::Paused {
+            self.phase = LivePhase::Idle;
+        }
+        self.last_img_sig = None;
+        self.last_text_hash.clear();
+        self.in_flight_key = None;
+        self.pending_scan = false;
+        self.needs_followup_scan = false;
+        self.next_retry_at = None;
+        true
+    }
+
+    pub fn must_scan(&self, now: Instant) -> bool {
+        self.pending_scan
+            || self.needs_followup_scan
+            || self.next_retry_at.map(|t| now >= t).unwrap_or(false)
+    }
+
+    pub fn on_scene_cleared(&mut self) {
+        self.scene_gen = self.scene_gen.wrapping_add(1);
+        self.in_flight_key = None;
+        if self.phase != LivePhase::Paused {
+            self.phase = if self.pending_scan {
+                LivePhase::Stabilizing
+            } else {
+                LivePhase::Idle
+            };
+        }
+    }
+
+    pub fn begin_translation(&mut self, request_sig: String) -> Option<u64> {
+        if let Some((_, ref active_sig)) = self.in_flight_key {
+            if active_sig == &request_sig {
+                return None;
+            }
+        }
+        self.scene_gen = self.scene_gen.wrapping_add(1);
+        let gen = self.scene_gen;
+        self.in_flight_key = Some((gen, request_sig));
+        if self.phase != LivePhase::Paused {
+            self.phase = LivePhase::Translating { scene_gen: gen };
+        }
+        Some(gen)
+    }
+
+    pub fn accept_translation(
+        &mut self,
+        response_gen: u64,
+        any_failed: bool,
+        has_subtitles: bool,
+        now: Instant,
+    ) -> bool {
+        if response_gen != self.scene_gen {
+            return false;
+        }
+        self.in_flight_key = None;
+        if any_failed {
+            self.next_retry_at = Some(now + Duration::from_millis(750));
+            self.needs_followup_scan = true;
+        } else {
+            self.next_retry_at = None;
+        }
+        if self.phase != LivePhase::Paused {
+            self.phase = if has_subtitles {
+                LivePhase::Displaying
+            } else if self.pending_scan {
+                LivePhase::Stabilizing
+            } else {
+                LivePhase::Idle
+            };
+        }
+        true
+    }
+
+    pub fn update_after_reconcile(
+        &mut self,
+        pending_scan: bool,
+        needs_followup_scan: bool,
+        has_subtitles: bool,
+    ) {
+        self.pending_scan = pending_scan;
+        self.needs_followup_scan = needs_followup_scan;
+        if self.phase == LivePhase::Paused {
+            return;
+        }
+        if let Some((gen, _)) = self.in_flight_key {
+            self.phase = LivePhase::Translating { scene_gen: gen };
+        } else if pending_scan {
+            self.phase = LivePhase::Stabilizing;
+        } else if has_subtitles {
+            self.phase = LivePhase::Displaying;
+        } else {
+            self.phase = LivePhase::Idle;
+        }
+    }
+
+    pub fn next_poll_delay(&self, base_interval: Duration) -> Duration {
+        let fast = matches!(self.phase, LivePhase::Translating { .. })
+            || self.pending_scan
+            || self.needs_followup_scan;
+        if fast {
+            base_interval.min(Duration::from_millis(30))
+        } else {
+            base_interval
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfCaptureGuard {
+    active_mask_rects: Vec<Rect>,
+    next_inplace_peek_at: Instant,
+    inplace_peek_backoff_secs: f64,
+    last_intrusion_sig: String,
+    settle_delay: Duration,
+    peek_probe_delay: Duration,
+}
+
+impl SelfCaptureGuard {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            active_mask_rects: Vec::new(),
+            next_inplace_peek_at: now,
+            inplace_peek_backoff_secs: 0.0,
+            last_intrusion_sig: String::new(),
+            settle_delay: Duration::from_millis(85),
+            peek_probe_delay: Duration::from_millis(25),
+        }
+    }
+
+    pub fn active_masks(&self) -> &[Rect] {
+        &self.active_mask_rects
+    }
+
+    pub fn clear(&mut self) {
+        self.active_mask_rects.clear();
+        self.last_intrusion_sig.clear();
+    }
+
+    pub fn should_peek_inplace(
+        &self,
+        style: OverlayStyle,
+        has_subtitles: bool,
+        now: Instant,
+    ) -> bool {
+        style == OverlayStyle::Inplace && has_subtitles && now >= self.next_inplace_peek_at
+    }
+
+    pub fn ocr_masks(
+        &self,
+        style: OverlayStyle,
+        sticky: &[StickySubtitle],
+        hid_for_inplace: bool,
+    ) -> Vec<Rect> {
+        if hid_for_inplace {
+            return Vec::new();
+        }
+        let mut out = self.active_mask_rects.clone();
+        if style == OverlayStyle::Inplace && !out.is_empty() {
+            for s in sticky {
+                out.push(s.src_rect);
+            }
+        }
+        out
+    }
+
+    pub fn border_unchanged(&self, frame: &Frame, sub: &StickySubtitle) -> bool {
+        let Some(ref prev_sig) = sub.border_sig else {
+            return false;
+        };
+        let Some(curr_sig) =
+            border_ring_signature(frame, sub.src_rect, 20, &self.active_mask_rects)
+        else {
+            return false;
+        };
+        !has_significant_change(prev_sig, &curr_sig, 420, 14, 8)
+    }
+
+    pub fn border_sig_for_block(
+        &self,
+        frame: &Frame,
+        rect: Rect,
+        style: OverlayStyle,
+    ) -> Option<Vec<u8>> {
+        if style == OverlayStyle::Inplace {
+            border_ring_signature(frame, rect, 20, &[])
+        } else {
+            None
+        }
+    }
+
+    pub fn should_peek_for_intrusion(
+        &mut self,
+        style: OverlayStyle,
+        sticky: &[StickySubtitle],
+        raw_blocks: &[DialogueBlock],
+        now: Instant,
+    ) -> bool {
+        let sig = intrusion_signature(style, sticky, raw_blocks);
+        if sig.is_empty() {
+            return false;
+        }
+        if sig != self.last_intrusion_sig || now >= self.next_inplace_peek_at {
+            self.last_intrusion_sig = sig;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn capture_unmasked_inplace_frame(
+        &self,
+        capture: &mut dyn ScreenCapture,
+        overlay: &mut dyn OverlayRenderer,
+        sticky: &[StickySubtitle],
+    ) -> Option<Frame> {
+        if sticky.is_empty() {
+            return capture.capture().ok();
+        }
+        let frame_before = capture.capture().ok()?;
+        let pre_sigs: Vec<(&StickySubtitle, Vec<u8>)> = sticky
+            .iter()
+            .filter_map(|s| region_patch_signature(&frame_before, s.src_rect).map(|sig| (s, sig)))
+            .collect();
+
+        let _ = overlay.set_visible(false);
+        let mut revealed_frame: Option<Frame> = None;
+        for _ in 0..2 {
+            thread::sleep(self.peek_probe_delay);
+            let Ok(candidate) = capture.capture() else {
+                continue;
+            };
+            if pre_sigs.is_empty()
+                || pre_sigs.iter().any(|(s, pre_sig)| {
+                    region_patch_signature(&candidate, s.src_rect)
+                        .map(|curr| has_significant_change(pre_sig, &curr, 120, 8, 3))
+                        .unwrap_or(false)
+                })
+            {
+                revealed_frame = Some(candidate);
+                break;
+            }
+        }
+        let _ = overlay.set_visible(true);
+        revealed_frame
+    }
+
+    pub fn mask_hits_source(&self, style: OverlayStyle, raw_blocks: &[DialogueBlock]) -> bool {
+        style == OverlayStyle::Above
+            && !self.active_mask_rects.is_empty()
+            && self
+                .active_mask_rects
+                .iter()
+                .any(|&m| raw_blocks.iter().any(|rb| boxes_overlap(m, rb.rect(), 12)))
+    }
+
+    pub fn record_render_committed(
+        &mut self,
+        style: OverlayStyle,
+        has_subtitles: bool,
+        now: Instant,
+    ) {
+        self.inplace_peek_backoff_secs = 0.0;
+        self.last_intrusion_sig.clear();
+        self.next_inplace_peek_at = if style == OverlayStyle::Inplace && has_subtitles {
+            now + Duration::from_millis(400)
+        } else {
+            now
+        };
+    }
+
+    pub fn record_peek_backoff(&mut self, now: Instant) {
+        self.inplace_peek_backoff_secs = (self.inplace_peek_backoff_secs * 2.0).max(1.2).min(6.0);
+        self.next_inplace_peek_at = now + Duration::from_secs_f64(self.inplace_peek_backoff_secs);
+    }
+
+    pub fn update_masks(&mut self, new_masks: Vec<Rect>, prev_mask_count: usize) -> bool {
+        self.active_mask_rects = new_masks;
+        self.active_mask_rects.len() < prev_mask_count
+    }
+
+    pub fn settle_after_render(
+        &self,
+        capture: &mut dyn ScreenCapture,
+        style: OverlayStyle,
+        sticky: &mut [StickySubtitle],
+    ) -> Option<Vec<u8>> {
+        thread::sleep(self.settle_delay);
+        let post_frame = capture.capture().ok()?;
+        let sig = compute_image_signature(&post_frame, &self.active_mask_rects);
+        if style == OverlayStyle::Inplace {
+            for s in sticky {
+                s.border_sig =
+                    border_ring_signature(&post_frame, s.src_rect, 20, &self.active_mask_rects);
+            }
+        }
+        Some(sig)
+    }
+}
+
+fn intrusion_signature(
+    style: OverlayStyle,
+    sticky: &[StickySubtitle],
+    raw_blocks: &[DialogueBlock],
+) -> String {
+    if style != OverlayStyle::Inplace || sticky.is_empty() || raw_blocks.is_empty() {
+        return String::new();
+    }
+    let mut hits = Vec::new();
+    for rb in raw_blocks {
+        for s in sticky {
+            let horiz_reach = if s.src_rect.height() >= 28 { 500 } else { 180 };
+            if rb.top < s.src_rect.bottom + 12
+                && rb.bottom > s.src_rect.top - 12
+                && rb.left <= s.src_rect.right + horiz_reach
+                && rb.right >= s.src_rect.left - 80
+            {
+                hits.push(format!(
+                    "{}@{},{}",
+                    rb.combined_text.trim(),
+                    rb.left / 16,
+                    rb.top / 16
+                ));
+                break;
+            }
+        }
+    }
+    hits.join("|")
+}
+
+fn source_patch_unchanged(frame: &Frame, sub: &StickySubtitle) -> bool {
+    let Some(ref prev_sig) = sub.src_patch_sig else {
+        return false;
+    };
+    let Some(curr_sig) = region_patch_signature(frame, sub.src_rect) else {
+        return false;
+    };
+    !has_significant_change(prev_sig, &curr_sig, 200, 12, 6)
+}
+
+fn push_dialogue_history(
+    dialogue_history: &mut Vec<DialogueTurn>,
+    context_blocks: &[DialogueBlock],
+    all_translated: &[String],
+    viewport_height: i32,
+) {
+    let metas = detect_block_roles_and_speakers(context_blocks, viewport_height);
+    for (meta, tr) in metas.iter().zip(all_translated.iter()) {
+        if meta.role == "speaker" || meta.text.chars().count() < 4 || tr.trim().is_empty() {
+            continue;
+        }
+        let already_last = dialogue_history
+            .last()
+            .map(|h| h.source == meta.text)
+            .unwrap_or(false);
+        let in_recent = dialogue_history
+            .iter()
+            .rev()
+            .take(3)
+            .any(|h| h.source == meta.text);
+        if !already_last && !in_recent {
+            dialogue_history.push(DialogueTurn {
+                speaker: meta.speaker.clone(),
+                source: meta.text.clone(),
+                translation: tr.trim().to_string(),
+            });
+        }
+    }
+    if dialogue_history.len() > 10 {
+        let drop_n = dialogue_history.len() - 10;
+        dialogue_history.drain(0..drop_n);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSessionConfig {
+    pub source_lang: String,
+    pub target_lang: String,
+    pub psm: i32,
+    pub style: OverlayStyle,
+    pub base_interval: Duration,
+    pub min_confidence: f32,
+    pub min_line_confidence: f32,
+}
+
+impl LiveSessionConfig {
+    pub fn new(
+        source_lang: impl Into<String>,
+        target_lang: impl Into<String>,
+        psm: i32,
+        style: OverlayStyle,
+        base_interval: Duration,
+    ) -> Self {
+        Self {
+            source_lang: source_lang.into(),
+            target_lang: target_lang.into(),
+            psm,
+            style,
+            base_interval,
+            min_confidence: 30.0,
+            min_line_confidence: 62.0,
+        }
+    }
+}
+
+pub struct LiveSession<C, O, R> {
+    capture: C,
+    ocr: O,
+    overlay: R,
+    worker: TranslationWorker,
+    translator: Option<Arc<TranslatorService>>,
+    config: LiveSessionConfig,
+    scan_h: u32,
+    mon_w: u32,
+    mon_h: u32,
+    scan_offset: (i32, i32),
+    state: LiveLoopState,
+    self_capture_guard: Option<SelfCaptureGuard>,
+    tracker: StableReadTracker,
+    reconciler: SubtitleReconciler,
+    sticky_subtitles: Vec<StickySubtitle>,
+    dialogue_history: Vec<DialogueTurn>,
+    last_raw_blocks: Vec<DialogueBlock>,
+}
+
+impl<C, O, R> LiveSession<C, O, R>
+where
+    C: ScreenCapture,
+    O: OcrEngine,
+    R: OverlayRenderer,
+{
+    pub fn new(
+        capture: C,
+        ocr: O,
+        overlay: R,
+        translator: Arc<TranslatorService>,
+        config: LiveSessionConfig,
+        now: Instant,
+    ) -> Self {
+        let worker = TranslationWorker::spawn(Arc::clone(&translator));
+        Self::with_worker(capture, ocr, overlay, worker, Some(translator), config, now)
+    }
+
+    pub fn with_worker(
+        capture: C,
+        ocr: O,
+        overlay: R,
+        worker: TranslationWorker,
+        translator: Option<Arc<TranslatorService>>,
+        config: LiveSessionConfig,
+        now: Instant,
+    ) -> Self {
+        let (scan_x, scan_y, _scan_w, scan_h) = capture.scan_geometry();
+        let (mon_x, mon_y, mon_w, mon_h) = capture.monitor_geometry();
+        let scan_offset = (scan_x - mon_x, scan_y - mon_y);
+        let self_capture_guard = capture
+            .captures_own_overlay()
+            .then(|| SelfCaptureGuard::new(now));
+        let state = LiveLoopState::new(config.style);
+
+        Self {
+            capture,
+            ocr,
+            overlay,
+            worker,
+            translator,
+            config,
+            scan_h,
+            mon_w,
+            mon_h,
+            scan_offset,
+            state,
+            self_capture_guard,
+            tracker: StableReadTracker::new(2, 0.85),
+            reconciler: SubtitleReconciler::new(2),
+            sticky_subtitles: Vec::new(),
+            dialogue_history: Vec::new(),
+            last_raw_blocks: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> &LiveLoopState {
+        &self.state
+    }
+
+    pub fn has_self_capture_guard(&self) -> bool {
+        self.self_capture_guard.is_some()
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        if paused {
+            if self.state.pause() {
+                self.worker.cancel_below(self.state.scene_gen);
+                let _ = self.overlay.set_visible(false);
+                return true;
+            }
+        } else if self.state.resume() {
+            let _ = self.overlay.set_visible(true);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_style(&mut self, style: OverlayStyle) -> bool {
+        if self.state.set_style(style) {
+            self.worker.cancel_below(self.state.scene_gen);
+            self.sticky_subtitles.clear();
+            self.last_raw_blocks.clear();
+            if let Some(ref mut guard) = self.self_capture_guard {
+                guard.clear();
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Duration {
+        if self.state.is_paused() {
+            return Duration::from_millis(100);
+        }
+
+        let style = self.state.active_style;
+        let mut applied_async_translation = false;
+
+        if let Some(resp) = self.worker.try_recv_latest() {
+            if resp.scene_gen == self.state.scene_gen && resp.style == style {
+                push_dialogue_history(
+                    &mut self.dialogue_history,
+                    &resp.context_blocks,
+                    &resp.translations,
+                    resp.viewport_height,
+                );
+                let mut any_failed = false;
+                for pending in resp.new_blocks {
+                    let trans = resp
+                        .context_blocks
+                        .iter()
+                        .zip(resp.translations.iter())
+                        .find(|(cb, _)| {
+                            cb.combined_text == pending.block.combined_text
+                                && cb.top == pending.block.top
+                        })
+                        .map(|(_, tr)| tr.as_str())
+                        .unwrap_or("");
+                    if trans.trim().is_empty() {
+                        any_failed = true;
+                        continue;
+                    }
+                    let (pos_x, pos_y, font_size, max_w, est_h) = compute_smart_placement(
+                        &pending.block,
+                        trans,
+                        self.mon_w as i32,
+                        self.mon_h as i32,
+                        self.scan_offset,
+                        style,
+                    );
+                    self.sticky_subtitles.retain(|s| {
+                        !significant_overlap(s.src_rect, pending.block.rect(), 0.3)
+                            && !same_row_superset(
+                                s.src_rect,
+                                pending.block.rect(),
+                                &s.source_text,
+                                &pending.block.combined_text,
+                            )
+                    });
+                    self.sticky_subtitles.push(StickySubtitle {
+                        source_text: pending.block.combined_text.clone(),
+                        trans: trans.to_string(),
+                        src_rect: pending.block.rect(),
+                        pos_x,
+                        pos_y,
+                        font_size,
+                        max_width: max_w,
+                        est_height: est_h,
+                        src_patch_sig: pending.patch_sig,
+                        border_sig: pending.border_sig,
+                        bg_rgba: pending.bg_rgba,
+                        miss_count: 0,
+                    });
+                }
+                self.state.accept_translation(
+                    resp.scene_gen,
+                    any_failed,
+                    !self.sticky_subtitles.is_empty(),
+                    now,
+                );
+                if !any_failed {
+                    if let Some(ref translator) = self.translator {
+                        translator.save_persistent_cache();
+                    }
+                }
+                applied_async_translation = true;
+            }
+        }
+
+        let frame_opt = self.capture.capture().ok();
+        if frame_opt.is_none() && !applied_async_translation {
+            return self.state.next_poll_delay(self.config.base_interval);
+        }
+
+        let mut frame_changed = false;
+        let mut maybe_frame = frame_opt;
+        if let Some(ref frame) = maybe_frame {
+            let masks = self
+                .self_capture_guard
+                .as_ref()
+                .map(|g| g.active_masks())
+                .unwrap_or(&[]);
+            let img_sig = compute_image_signature(frame, masks);
+            frame_changed = self
+                .state
+                .last_img_sig
+                .as_ref()
+                .map(|prev| has_significant_change(prev, &img_sig, 450, 12, 8))
+                .unwrap_or(true);
+            if !frame_changed && !self.state.must_scan(now) && !applied_async_translation {
+                return self.state.next_poll_delay(self.config.base_interval);
+            }
+            self.state.last_img_sig = Some(img_sig);
+        }
+
+        let mut attempted_inplace_peek = false;
+        let mut unmasked_scan = false;
+
+        let raw_blocks = if let Some(mut frame) = maybe_frame
+            .take()
+            .filter(|_| frame_changed || self.state.must_scan(now))
+        {
+            let mut hid_for_inplace = false;
+            if let Some(ref guard) = self.self_capture_guard {
+                if guard.should_peek_inplace(style, !self.sticky_subtitles.is_empty(), now)
+                    && !self
+                        .sticky_subtitles
+                        .iter()
+                        .all(|s| guard.border_unchanged(&frame, s))
+                {
+                    attempted_inplace_peek = true;
+                    if let Some(clean_frame) = guard.capture_unmasked_inplace_frame(
+                        &mut self.capture,
+                        &mut self.overlay,
+                        &self.sticky_subtitles,
+                    ) {
+                        frame = clean_frame;
+                        hid_for_inplace = true;
+                        unmasked_scan = true;
+                    }
+                }
+            }
+
+            let ocr_masks = self
+                .self_capture_guard
+                .as_ref()
+                .map(|g| g.ocr_masks(style, &self.sticky_subtitles, hid_for_inplace))
+                .unwrap_or_default();
+
+            let mut raw_blocks = match read_blocks_from_frame(
+                &self.ocr,
+                &frame,
+                &self.config.source_lang,
+                self.config.psm,
+                &ocr_masks,
+                self.config.min_confidence,
+                self.config.min_line_confidence,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!("OCR failed: {e}");
+                    return self.state.next_poll_delay(self.config.base_interval);
+                }
+            };
+
+            let (mut stable_blocks, mut p_scan) = self.tracker.update(&raw_blocks, |b| {
+                let txt = b.combined_text.trim();
+                txt.chars().count() >= 4
+                    && self
+                        .translator
+                        .as_ref()
+                        .map(|t| {
+                            t.is_translation_cached(
+                                txt,
+                                &self.config.source_lang,
+                                &self.config.target_lang,
+                            )
+                        })
+                        .unwrap_or(false)
+            });
+
+            let mut rec = {
+                let guard_ref = self.self_capture_guard.as_ref();
+                let use_border_check =
+                    guard_ref.is_some() && !hid_for_inplace && style == OverlayStyle::Inplace;
+                self.reconciler.reconcile(
+                    &self.sticky_subtitles,
+                    &raw_blocks,
+                    &stable_blocks,
+                    if use_border_check {
+                        Some(|s: &StickySubtitle| {
+                            guard_ref
+                                .map(|g| g.border_unchanged(&frame, s))
+                                .unwrap_or(false)
+                        })
+                    } else {
+                        None
+                    },
+                    Some(|s: &StickySubtitle| source_patch_unchanged(&frame, s)),
+                    Some(|s: &StickySubtitle| region_patch_signature(&frame, s.src_rect)),
+                )
+            };
+
+            if !hid_for_inplace {
+                let should_peek_intrusion = self
+                    .self_capture_guard
+                    .as_mut()
+                    .map(|g| {
+                        g.should_peek_for_intrusion(style, &self.sticky_subtitles, &raw_blocks, now)
+                    })
+                    .unwrap_or(false);
+                if should_peek_intrusion {
+                    attempted_inplace_peek = true;
+                    let clean_frame = self.self_capture_guard.as_ref().and_then(|g| {
+                        g.capture_unmasked_inplace_frame(
+                            &mut self.capture,
+                            &mut self.overlay,
+                            &self.sticky_subtitles,
+                        )
+                    });
+                    if let Some(clean_frame) = clean_frame {
+                        frame = clean_frame;
+                        unmasked_scan = true;
+                        if let Ok(rb) = read_blocks_from_frame(
+                            &self.ocr,
+                            &frame,
+                            &self.config.source_lang,
+                            self.config.psm,
+                            &[],
+                            self.config.min_confidence,
+                            self.config.min_line_confidence,
+                        ) {
+                            raw_blocks = rb;
+                            let (sb, p2) = self.tracker.update(&raw_blocks, |b| {
+                                let txt = b.combined_text.trim();
+                                txt.chars().count() >= 4
+                                    && self
+                                        .translator
+                                        .as_ref()
+                                        .map(|t| {
+                                            t.is_translation_cached(
+                                                txt,
+                                                &self.config.source_lang,
+                                                &self.config.target_lang,
+                                            )
+                                        })
+                                        .unwrap_or(false)
+                            });
+                            stable_blocks = sb;
+                            p_scan = p2;
+                            rec = self.reconciler.reconcile(
+                                &self.sticky_subtitles,
+                                &raw_blocks,
+                                &stable_blocks,
+                                None::<fn(&StickySubtitle) -> bool>,
+                                Some(|s: &StickySubtitle| source_patch_unchanged(&frame, s)),
+                                Some(|s: &StickySubtitle| {
+                                    region_patch_signature(&frame, s.src_rect)
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+
+            self.sticky_subtitles = rec.surviving;
+            if rec.removed_any
+                || (self.sticky_subtitles.is_empty()
+                    && raw_blocks.is_empty()
+                    && self.state.in_flight_key.is_some())
+            {
+                self.state.on_scene_cleared();
+                self.worker.cancel_below(self.state.scene_gen);
+            }
+
+            if !rec.new_blocks.is_empty() {
+                let request_sig: String = rec
+                    .new_blocks
+                    .iter()
+                    .map(|b| format!("{}@{}", b.combined_text, b.top))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                if let Some(scene_gen) = self.state.begin_translation(request_sig) {
+                    let context_blocks = if stable_blocks.len() >= rec.new_blocks.len() {
+                        stable_blocks.clone()
+                    } else {
+                        rec.new_blocks.clone()
+                    };
+                    let pending_blocks: Vec<PendingTranslationBlock> = rec
+                        .new_blocks
+                        .iter()
+                        .map(|block| PendingTranslationBlock {
+                            patch_sig: region_patch_signature(&frame, block.rect()),
+                            border_sig: self
+                                .self_capture_guard
+                                .as_ref()
+                                .and_then(|g| g.border_sig_for_block(&frame, block.rect(), style)),
+                            bg_rgba: sample_local_background_rgba(&frame, block.rect()),
+                            block: block.clone(),
+                        })
+                        .collect();
+                    self.worker.submit(TranslationRequest {
+                        scene_gen,
+                        context_blocks,
+                        new_blocks: pending_blocks,
+                        viewport_height: self.scan_h as i32,
+                        dialogue_history: self.dialogue_history.clone(),
+                        source_lang: self.config.source_lang.clone(),
+                        target_lang: self.config.target_lang.clone(),
+                        style,
+                    });
+                }
+            }
+
+            self.state.update_after_reconcile(
+                p_scan,
+                rec.needs_followup_scan,
+                !self.sticky_subtitles.is_empty(),
+            );
+            self.last_raw_blocks = raw_blocks.clone();
+            raw_blocks
+        } else {
+            self.last_raw_blocks.clone()
+        };
+
+        let mut source_obstacles: Vec<Rect> = self
+            .sticky_subtitles
+            .iter()
+            .map(|s| {
+                Rect::from_xywh(
+                    self.scan_offset.0 + s.src_rect.left,
+                    self.scan_offset.1 + s.src_rect.top,
+                    s.src_rect.width(),
+                    s.src_rect.height(),
+                )
+            })
+            .collect();
+        for rb in &raw_blocks {
+            source_obstacles.push(Rect::from_xywh(
+                self.scan_offset.0 + rb.left,
+                self.scan_offset.1 + rb.top,
+                rb.width(),
+                rb.height(),
+            ));
+        }
+
+        let mask_hits_source = !unmasked_scan
+            && self
+                .self_capture_guard
+                .as_ref()
+                .map(|g| g.mask_hits_source(style, &raw_blocks))
+                .unwrap_or(false);
+
+        let text_sig: String = self
+            .sticky_subtitles
+            .iter()
+            .map(|s| format!("{}@{},{}:{}", s.source_text, s.pos_x / 8, s.pos_y / 8, s.trans))
+            .collect::<Vec<_>>()
+            .join("|");
+
+        if text_sig == self.state.last_text_hash && !mask_hits_source {
+            if attempted_inplace_peek {
+                if let Some(ref mut guard) = self.self_capture_guard {
+                    if let Some(sig) = guard.settle_after_render(
+                        &mut self.capture,
+                        style,
+                        &mut self.sticky_subtitles,
+                    ) {
+                        self.state.last_img_sig = Some(sig);
+                    }
+                    guard.record_peek_backoff(now);
+                }
+            }
+            return self.state.next_poll_delay(self.config.base_interval);
+        }
+
+        if mask_hits_source {
+            self.state.needs_followup_scan = true;
+        }
+        self.state.last_text_hash = text_sig;
+        if let Some(ref mut guard) = self.self_capture_guard {
+            guard.record_render_committed(style, !self.sticky_subtitles.is_empty(), now);
+        }
+
+        let mut items_to_render: Vec<OverlayItem> = self
+            .sticky_subtitles
+            .iter()
+            .map(|s| OverlayItem {
+                pos_x: s.pos_x,
+                pos_y: s.pos_y,
+                font_size: s.font_size,
+                max_width: s.max_width,
+                est_height: s.est_height,
+                actual_w: s.max_width,
+                trans: s.trans.clone(),
+                src_left_mon: self.scan_offset.0 + s.src_rect.left,
+                src_w: s.src_rect.width(),
+                src_top_mon: self.scan_offset.1 + s.src_rect.top,
+                src_bottom_mon: self.scan_offset.1 + s.src_rect.bottom,
+                bg_rgba: s.bg_rgba,
+            })
+            .collect();
+
+        let prev_mask_count = if unmasked_scan {
+            0
+        } else {
+            self.self_capture_guard
+                .as_ref()
+                .map(|g| g.active_masks().len())
+                .unwrap_or(0)
+        };
+
+        if let Ok(new_masks) = self.overlay.update_subtitles(
+            &mut items_to_render,
+            &source_obstacles,
+            style,
+            self.scan_offset,
+        ) {
+            if let Some(ref mut guard) = self.self_capture_guard {
+                let mask_shrunk = guard.update_masks(new_masks, prev_mask_count);
+                if let Some(sig) = guard.settle_after_render(
+                    &mut self.capture,
+                    style,
+                    &mut self.sticky_subtitles,
+                ) {
+                    self.state.last_img_sig = Some(sig);
+                }
+                if mask_shrunk {
+                    self.state.needs_followup_scan = true;
+                }
+            }
+        }
+
+        self.state.next_poll_delay(self.config.base_interval)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.worker.signal_shutdown();
+        self.overlay.shutdown();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingTranslationBlock {
+    pub block: DialogueBlock,
+    pub patch_sig: Option<Vec<u8>>,
+    pub border_sig: Option<Vec<u8>>,
+    pub bg_rgba: Option<[u8; 4]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranslationRequest {
+    pub scene_gen: u64,
+    pub context_blocks: Vec<DialogueBlock>,
+    pub new_blocks: Vec<PendingTranslationBlock>,
+    pub viewport_height: i32,
+    pub dialogue_history: Vec<DialogueTurn>,
+    pub source_lang: String,
+    pub target_lang: String,
+    pub style: OverlayStyle,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranslationResponse {
+    pub scene_gen: u64,
+    pub context_blocks: Vec<DialogueBlock>,
+    pub new_blocks: Vec<PendingTranslationBlock>,
+    pub translations: Vec<String>,
+    pub viewport_height: i32,
+    pub style: OverlayStyle,
+}
+
+struct WorkerSlot {
+    pending: Option<TranslationRequest>,
+    shutdown: bool,
+}
+
+pub struct TranslationWorker {
+    shared: Arc<(Mutex<WorkerSlot>, Condvar)>,
+    latest_gen: Arc<AtomicU64>,
+    response_rx: mpsc::Receiver<TranslationResponse>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TranslationWorker {
+    pub fn spawn(translator: Arc<TranslatorService>) -> Self {
+        Self::spawn_with_fn(move |req| {
+            translator.translate_contextual_blocks(
+                &req.context_blocks,
+                req.viewport_height,
+                &req.dialogue_history,
+                &req.source_lang,
+                &req.target_lang,
+            )
+        })
+    }
+
+    pub fn spawn_with_fn<F>(translate_fn: F) -> Self
+    where
+        F: Fn(&TranslationRequest) -> Vec<String> + Send + 'static,
+    {
+        let shared = Arc::new((
+            Mutex::new(WorkerSlot {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let (response_tx, response_rx) = mpsc::channel();
+
+        let thread_shared = Arc::clone(&shared);
+        let thread_gen = Arc::clone(&latest_gen);
+        let handle = thread::spawn(move || loop {
+            let req = {
+                let (lock, cvar) = &*thread_shared;
+                let mut slot = lock.lock().unwrap();
+                while slot.pending.is_none() && !slot.shutdown {
+                    slot = cvar.wait(slot).unwrap();
+                }
+                if slot.shutdown {
+                    return;
+                }
+                slot.pending.take().unwrap()
+            };
+
+            if req.scene_gen < thread_gen.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let translations = translate_fn(&req);
+            if req.scene_gen != thread_gen.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let resp = TranslationResponse {
+                scene_gen: req.scene_gen,
+                context_blocks: req.context_blocks,
+                new_blocks: req.new_blocks,
+                translations,
+                viewport_height: req.viewport_height,
+                style: req.style,
+            };
+            if response_tx.send(resp).is_err() {
+                return;
+            }
+        });
+
+        Self {
+            shared,
+            latest_gen,
+            response_rx,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn submit(&self, req: TranslationRequest) {
+        self.latest_gen.fetch_max(req.scene_gen, Ordering::Release);
+        let (lock, cvar) = &*self.shared;
+        let mut slot = lock.lock().unwrap();
+        slot.pending = Some(req);
+        cvar.notify_one();
+    }
+
+    pub fn cancel_below(&self, min_gen: u64) {
+        self.latest_gen.fetch_max(min_gen, Ordering::Release);
+        let (lock, _) = &*self.shared;
+        let mut slot = lock.lock().unwrap();
+        if let Some(ref req) = slot.pending {
+            if req.scene_gen < min_gen {
+                slot.pending = None;
+            }
+        }
+    }
+
+    pub fn try_recv_latest(&self) -> Option<TranslationResponse> {
+        let mut latest = None;
+        while let Ok(resp) = self.response_rx.try_recv() {
+            latest = Some(resp);
+        }
+        latest
+    }
+
+    pub fn signal_shutdown(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut slot = lock.lock().unwrap();
+        slot.shutdown = true;
+        slot.pending = None;
+        cvar.notify_all();
+    }
+
+    pub fn shutdown_and_join(mut self) {
+        self.signal_shutdown();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TranslationWorker {
+    fn drop(&mut self) {
+        self.signal_shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{OcrLine, Result as CoreResult};
+
+    fn solid_frame(w: u32, h: u32, rgb_val: [u8; 3]) -> Frame {
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for _ in 0..(w * h) {
+            rgb.extend_from_slice(&rgb_val);
+        }
+        Frame::new(w, h, rgb)
+    }
+
+    fn frame_with_dark_box(w: u32, h: u32, bg: [u8; 3], rect: Rect, fg: [u8; 3]) -> Frame {
+        let mut frame = solid_frame(w, h, bg);
+        for y in rect.top.max(0)..rect.bottom.min(h as i32) {
+            for x in rect.left.max(0)..rect.right.min(w as i32) {
+                let idx = ((y as u32 * w + x as u32) * 3) as usize;
+                frame.rgb[idx..idx + 3].copy_from_slice(&fg);
+            }
+        }
+        frame
+    }
+
+    struct FakeCapture {
+        frame: Arc<Mutex<Frame>>,
+        captures_overlay: bool,
+        geom: (i32, i32, u32, u32),
+    }
+
+    impl ScreenCapture for FakeCapture {
+        fn capture(&mut self) -> CoreResult<Frame> {
+            Ok(self.frame.lock().unwrap().clone())
+        }
+
+        fn scan_geometry(&self) -> (i32, i32, u32, u32) {
+            self.geom
+        }
+
+        fn monitor_geometry(&self) -> (i32, i32, u32, u32) {
+            self.geom
+        }
+
+        fn captures_own_overlay(&self) -> bool {
+            self.captures_overlay
+        }
+    }
+
+    struct FakeOcr {
+        lines: Arc<Mutex<Vec<OcrLine>>>,
+        observed_dark_pixels: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl OcrEngine for FakeOcr {
+        fn read_lines(
+            &self,
+            gray_pixels: &[u8],
+            _width: u32,
+            _height: u32,
+            _lang: &str,
+            _psm: i32,
+            _min_confidence: f32,
+            _min_line_confidence: f32,
+            _coord_scale: f64,
+        ) -> CoreResult<Vec<OcrLine>> {
+            let dark_count = gray_pixels.iter().filter(|&&p| p < 128).count();
+            self.observed_dark_pixels.lock().unwrap().push(dark_count);
+            Ok(self.lines.lock().unwrap().clone())
+        }
+    }
+
+    struct FakeOverlay {
+        renders: Arc<Mutex<Vec<Vec<String>>>>,
+        visibility_events: Arc<Mutex<Vec<bool>>>,
+        mask_to_return: Rect,
+    }
+
+    impl OverlayRenderer for FakeOverlay {
+        fn update_subtitles(
+            &mut self,
+            items: &mut [OverlayItem],
+            _source_obstacles: &[Rect],
+            _style: OverlayStyle,
+            _scan_offset: (i32, i32),
+        ) -> CoreResult<Vec<Rect>> {
+            let texts: Vec<String> = items.iter().map(|i| i.trans.clone()).collect();
+            self.renders.lock().unwrap().push(texts);
+            if items.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![self.mask_to_return])
+            }
+        }
+
+        fn set_visible(&mut self, visible: bool) -> CoreResult<()> {
+            self.visibility_events.lock().unwrap().push(visible);
+            Ok(())
+        }
+    }
+
+    fn sample_line(text: &str) -> OcrLine {
+        OcrLine {
+            text: text.to_string(),
+            left: 80,
+            top: 220,
+            width: 320,
+            height: 32,
+            conf: 95.0,
+        }
+    }
+
+    fn sample_block(text: &str) -> DialogueBlock {
+        let line = sample_line(text);
+        DialogueBlock {
+            lines: vec![line],
+            left: 80,
+            top: 220,
+            right: 400,
+            bottom: 252,
+            combined_text: text.to_string(),
+            avg_line_height: 32,
+        }
+    }
+
+    fn sample_request(scene_gen: u64, text: &str) -> TranslationRequest {
+        let blk = sample_block(text);
+        TranslationRequest {
+            scene_gen,
+            context_blocks: vec![blk.clone()],
+            new_blocks: vec![PendingTranslationBlock {
+                block: blk,
+                patch_sig: None,
+                border_sig: None,
+                bg_rgba: None,
+            }],
+            viewport_height: 360,
+            dialogue_history: Vec::new(),
+            source_lang: "ja".to_string(),
+            target_lang: "en".to_string(),
+            style: OverlayStyle::Inplace,
+        }
+    }
+
+    #[test]
+    fn drops_3000ms_delayed_translation_after_scene_clear_under_250ms() {
+        let frame_rect = Rect::from_xywh(80, 220, 320, 32);
+        let shared_frame = Arc::new(Mutex::new(frame_with_dark_box(
+            640,
+            360,
+            [240, 240, 240],
+            frame_rect,
+            [20, 20, 20],
+        )));
+        let shared_lines = Arc::new(Mutex::new(vec![sample_line("今日はいい天気ですね。")]));
+        let observed_dark = Arc::new(Mutex::new(Vec::new()));
+        let renders = Arc::new(Mutex::new(Vec::new()));
+        let visibility = Arc::new(Mutex::new(Vec::new()));
+
+        let (slow_started_tx, slow_started_rx) = mpsc::channel();
+        let (slow_done_tx, slow_done_rx) = mpsc::channel();
+        let worker = TranslationWorker::spawn_with_fn(move |req| {
+            let text = req.context_blocks[0].combined_text.as_str();
+            if text.contains("遅い") {
+                let _ = slow_started_tx.send(());
+                thread::sleep(Duration::from_millis(3000));
+                let _ = slow_done_tx.send(());
+                vec!["STALE SLOW TRANSLATION".to_string()]
+            } else {
+                vec!["Nice weather today.".to_string()]
+            }
+        });
+
+        let now = Instant::now();
+        let mut session = LiveSession::with_worker(
+            FakeCapture {
+                frame: Arc::clone(&shared_frame),
+                captures_overlay: false,
+                geom: (0, 0, 640, 360),
+            },
+            FakeOcr {
+                lines: Arc::clone(&shared_lines),
+                observed_dark_pixels: Arc::clone(&observed_dark),
+            },
+            FakeOverlay {
+                renders: Arc::clone(&renders),
+                visibility_events: Arc::clone(&visibility),
+                mask_to_return: frame_rect,
+            },
+            worker,
+            None,
+            LiveSessionConfig::new(
+                "ja",
+                "en",
+                6,
+                OverlayStyle::Inplace,
+                Duration::from_millis(150),
+            ),
+            now,
+        );
+
+        session.tick(now);
+        session.tick(now + Duration::from_millis(30));
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            session.tick(Instant::now());
+            if renders
+                .lock()
+                .unwrap()
+                .last()
+                .map(|r| r == &vec!["Nice weather today.".to_string()])
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            renders.lock().unwrap().last(),
+            Some(&vec!["Nice weather today.".to_string()])
+        );
+
+        *shared_frame.lock().unwrap() =
+            frame_with_dark_box(640, 360, [200, 200, 200], frame_rect, [10, 10, 10]);
+        *shared_lines.lock().unwrap() = vec![sample_line("これはとても遅い翻訳です。")];
+
+        session.tick(Instant::now());
+        session.tick(Instant::now());
+        slow_started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("slow translation should start");
+
+        *shared_frame.lock().unwrap() = solid_frame(640, 360, [40, 40, 40]);
+        *shared_lines.lock().unwrap() = Vec::new();
+
+        let clear_started = Instant::now();
+        session.tick(Instant::now());
+        let clear_elapsed = clear_started.elapsed();
+
+        assert!(
+            clear_elapsed < Duration::from_millis(250),
+            "scene clear took {:?}, expected < 250ms",
+            clear_elapsed
+        );
+        assert_eq!(
+            renders.lock().unwrap().last(),
+            Some(&Vec::<String>::new()),
+            "overlay should clear immediately on scene change"
+        );
+        assert_eq!(session.state().phase, LivePhase::Idle);
+
+        slow_done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("delayed worker reply should complete");
+        thread::sleep(Duration::from_millis(30));
+        session.tick(Instant::now());
+        session.tick(Instant::now());
+
+        let all_renders = renders.lock().unwrap();
+        assert!(
+            !all_renders
+                .iter()
+                .flatten()
+                .any(|t| t == "STALE SLOW TRANSLATION"),
+            "stale delayed translation must never render after scene clear"
+        );
+        session.shutdown();
+    }
+
+    #[test]
+    fn skips_masking_and_peeks_when_overlay_excluded_and_runs_them_when_captured() {
+        let text_rect = Rect::from_xywh(80, 220, 320, 32);
+
+        let run_scenario = |captures_overlay: bool| -> (bool, Vec<bool>, Vec<usize>) {
+            let shared_frame = Arc::new(Mutex::new(frame_with_dark_box(
+                640,
+                360,
+                [240, 240, 240],
+                text_rect,
+                [10, 10, 10],
+            )));
+            let shared_lines = Arc::new(Mutex::new(vec![sample_line("今日はいい天気ですね。")]));
+            let observed_dark = Arc::new(Mutex::new(Vec::new()));
+            let renders = Arc::new(Mutex::new(Vec::new()));
+            let visibility = Arc::new(Mutex::new(Vec::new()));
+
+            let worker = TranslationWorker::spawn_with_fn(|_| vec!["Nice weather today.".into()]);
+
+            let t0 = Instant::now();
+            let mut session = LiveSession::with_worker(
+                FakeCapture {
+                    frame: Arc::clone(&shared_frame),
+                    captures_overlay,
+                    geom: (0, 0, 640, 360),
+                },
+                FakeOcr {
+                    lines: Arc::clone(&shared_lines),
+                    observed_dark_pixels: Arc::clone(&observed_dark),
+                },
+                FakeOverlay {
+                    renders: Arc::clone(&renders),
+                    visibility_events: Arc::clone(&visibility),
+                    mask_to_return: text_rect,
+                },
+                worker,
+                None,
+                LiveSessionConfig::new(
+                    "ja",
+                    "en",
+                    6,
+                    OverlayStyle::Inplace,
+                    Duration::from_millis(150),
+                ),
+                t0,
+            );
+
+            let has_guard = session.has_self_capture_guard();
+            session.tick(t0);
+            session.tick(t0 + Duration::from_millis(30));
+
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                session.tick(t0 + Duration::from_millis(60));
+                if !renders.lock().unwrap().is_empty() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                renders.lock().unwrap().last(),
+                Some(&vec!["Nice weather today.".to_string()])
+            );
+
+            observed_dark.lock().unwrap().clear();
+
+            *shared_frame.lock().unwrap() =
+                frame_with_dark_box(640, 360, [180, 180, 180], text_rect, [10, 10, 10]);
+
+            session.tick(t0 + Duration::from_millis(1000));
+            let vis = visibility.lock().unwrap().clone();
+            let dark = observed_dark.lock().unwrap().clone();
+            session.shutdown();
+            (has_guard, vis, dark)
+        };
+
+        let (excluded_guard, excluded_vis, excluded_dark) = run_scenario(false);
+        assert!(!excluded_guard);
+        assert!(
+            excluded_vis.is_empty(),
+            "overlay-excluding backend must never hide overlay to peek"
+        );
+        assert!(
+            excluded_dark.iter().all(|&count| count > 0),
+            "overlay-excluding backend must never mask out source pixels before OCR"
+        );
+
+        let (captured_guard, captured_vis, _captured_dark) = run_scenario(true);
+        assert!(captured_guard);
+        assert!(
+            captured_vis.contains(&false) && captured_vis.contains(&true),
+            "self-capturing backend must hide and restore overlay during inplace peek"
+        );
+    }
+
+    #[test]
+    fn pause_resume_and_style_switch_clear_state_and_toggle_overlay() {
+        let text_rect = Rect::from_xywh(80, 220, 320, 32);
+        let shared_frame = Arc::new(Mutex::new(frame_with_dark_box(
+            640,
+            360,
+            [240, 240, 240],
+            text_rect,
+            [10, 10, 10],
+        )));
+        let shared_lines = Arc::new(Mutex::new(vec![sample_line("今日はいい天気ですね。")]));
+        let observed_dark = Arc::new(Mutex::new(Vec::new()));
+        let renders = Arc::new(Mutex::new(Vec::new()));
+        let visibility = Arc::new(Mutex::new(Vec::new()));
+        let worker = TranslationWorker::spawn_with_fn(|_| vec!["Nice weather today.".into()]);
+
+        let t0 = Instant::now();
+        let mut session = LiveSession::with_worker(
+            FakeCapture {
+                frame: Arc::clone(&shared_frame),
+                captures_overlay: false,
+                geom: (0, 0, 640, 360),
+            },
+            FakeOcr {
+                lines: Arc::clone(&shared_lines),
+                observed_dark_pixels: Arc::clone(&observed_dark),
+            },
+            FakeOverlay {
+                renders: Arc::clone(&renders),
+                visibility_events: Arc::clone(&visibility),
+                mask_to_return: text_rect,
+            },
+            worker,
+            None,
+            LiveSessionConfig::new(
+                "ja",
+                "en",
+                6,
+                OverlayStyle::Inplace,
+                Duration::from_millis(150),
+            ),
+            t0,
+        );
+
+        assert!(session.set_paused(true));
+        assert!(!session.set_paused(true));
+        assert_eq!(session.state().phase, LivePhase::Paused);
+        assert_eq!(session.tick(t0), Duration::from_millis(100));
+        assert_eq!(*visibility.lock().unwrap(), vec![false]);
+
+        assert!(session.set_paused(false));
+        assert_eq!(session.state().phase, LivePhase::Idle);
+        assert_eq!(*visibility.lock().unwrap(), vec![false, true]);
+
+        assert!(session.set_style(OverlayStyle::Above));
+        assert!(!session.set_style(OverlayStyle::Above));
+        assert_eq!(session.state().active_style, OverlayStyle::Above);
+        session.shutdown();
+    }
+
+    #[test]
+    fn drops_stale_generation_translation_after_scene_clear() {
+        let now = Instant::now();
+        let mut state = LiveLoopState::new(OverlayStyle::Inplace);
+        let gen1 = state.begin_translation("line-1".to_string()).unwrap();
+        assert_eq!(gen1, 1);
+        assert_eq!(state.phase, LivePhase::Translating { scene_gen: 1 });
+
+        state.on_scene_cleared();
+        assert_eq!(state.scene_gen, 2);
+        assert_eq!(state.phase, LivePhase::Idle);
+        assert!(state.in_flight_key.is_none());
+        assert!(!state.accept_translation(gen1, false, true, now));
+
+        let worker = TranslationWorker::spawn_with_fn(|req| {
+            thread::sleep(Duration::from_millis(60));
+            vec![format!("tx:{}", req.context_blocks[0].combined_text)]
+        });
+        worker.submit(sample_request(gen1, "おはよう"));
+        thread::sleep(Duration::from_millis(15));
+        worker.cancel_below(state.scene_gen);
+        thread::sleep(Duration::from_millis(80));
+        assert!(worker.try_recv_latest().is_none());
+        worker.shutdown_and_join();
+    }
+
+    #[test]
+    fn transitions_live_loop_state_without_stuck_flags() {
+        let now = Instant::now();
+        let mut state = LiveLoopState::new(OverlayStyle::Inplace);
+        assert_eq!(state.phase, LivePhase::Idle);
+
+        state.update_after_reconcile(true, false, false);
+        assert_eq!(state.phase, LivePhase::Stabilizing);
+        assert!(state.must_scan(now));
+
+        let gen = state.begin_translation("sig-a".to_string()).unwrap();
+        assert!(state.begin_translation("sig-a".to_string()).is_none());
+        state.update_after_reconcile(false, false, false);
+        assert_eq!(state.phase, LivePhase::Translating { scene_gen: gen });
+        assert_eq!(
+            state.next_poll_delay(Duration::from_millis(150)),
+            Duration::from_millis(30)
+        );
+
+        assert!(state.accept_translation(gen, false, true, now));
+        assert_eq!(state.phase, LivePhase::Displaying);
+        assert!(state.in_flight_key.is_none());
+        assert!(state.next_retry_at.is_none());
+
+        assert!(state.pause());
+        assert!(state.is_paused());
+        assert!(!state.pause());
+        assert!(state.resume());
+        assert_eq!(state.phase, LivePhase::Idle);
+
+        assert!(state.set_style(OverlayStyle::Above));
+        assert_eq!(state.active_style, OverlayStyle::Above);
+        assert!(!state.pending_scan);
+        assert!(!state.needs_followup_scan);
+        assert!(state.next_retry_at.is_none());
+        assert!(state.in_flight_key.is_none());
+    }
+
+    #[test]
+    fn worker_latest_wins_skips_superseded_requests() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+
+        let worker = TranslationWorker::spawn_with_fn(move |req| {
+            if req.scene_gen == 1 {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            vec![format!("gen-{}", req.scene_gen)]
+        });
+
+        worker.submit(sample_request(1, "first"));
+        started_rx.recv().unwrap();
+
+        worker.submit(sample_request(2, "second"));
+        worker.submit(sample_request(3, "third"));
+        release_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut received = Vec::new();
+        while Instant::now() < deadline {
+            if let Some(resp) = worker.try_recv_latest() {
+                received.push(resp);
+                if received.last().map(|r| r.scene_gen) == Some(3) {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].scene_gen, 3);
+        assert_eq!(received[0].translations, vec!["gen-3"]);
+        worker.shutdown_and_join();
+    }
+}

@@ -43,5 +43,13 @@
   "no_text_room": {
     "contains": [],
     "max_blocks": 0
+  },
+  "dialogue_variety_show": {
+    "contains": [
+      "花村陽介",
+      "しかもなんか、バラエティ番組みたいな",
+      "何だコレ、今までのもこうだったのか"
+    ],
+    "max_blocks": 3
   }
 }

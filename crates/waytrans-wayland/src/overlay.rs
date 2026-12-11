@@ -48,6 +48,7 @@ struct PreparedDraw {
     font_size: f32,
     text: String,
     style: OverlayStyle,
+    bg_rgba: Option<[u8; 4]>,
 }
 
 struct WaylandApp {
@@ -65,6 +66,7 @@ struct WaylandApp {
     current_items: Vec<PreparedDraw>,
     font_system: FontSystem,
     swash_cache: SwashCache,
+    font_family: Option<String>,
 }
 
 impl WaylandApp {
@@ -100,6 +102,7 @@ impl WaylandApp {
                     &mut self.font_system,
                     &mut self.swash_cache,
                     item,
+                    self.font_family.as_deref(),
                 );
             }
             let src = pixmap.data();
@@ -181,12 +184,18 @@ fn measure_text(
     text: &str,
     font_size: f32,
     max_width: Option<f32>,
+    font_family: Option<&str>,
 ) -> (Buffer, f32, f32) {
     let line_h = (font_size * 1.28).ceil();
     let mut buf = Buffer::new(font_system, Metrics::new(font_size, line_h));
     buf.set_wrap(font_system, if max_width.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
     buf.set_size(font_system, max_width, None);
-    let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
+    let family = font_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Family::Name)
+        .unwrap_or(Family::SansSerif);
+    let attrs = Attrs::new().family(family).weight(Weight::BOLD);
     buf.set_text(font_system, text, attrs, Shaping::Advanced);
     buf.shape_until_scroll(font_system, false);
 
@@ -204,17 +213,36 @@ fn measure_text(
     (buf, max_w.ceil(), total_h.ceil())
 }
 
+pub fn inplace_palette(bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
+    let bg = bg_rgba.unwrap_or([14, 15, 22, 245]);
+    let luma = (299 * bg[0] as u32 + 587 * bg[1] as u32 + 114 * bg[2] as u32) / 1000;
+    let fg = if luma > 150 {
+        [18, 20, 28]
+    } else {
+        [245, 247, 255]
+    };
+    (bg, fg)
+}
+
 fn render_item_to_pixmap(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     item: &PreparedDraw,
+    font_family: Option<&str>,
 ) {
     let pad_x = if item.style == OverlayStyle::Inplace { 6.0 } else { 2.0 };
     let text_max_w = (item.w as f32 - pad_x * 2.0).max(20.0);
-    let (buf, _tw, th) = measure_text(font_system, &item.text, item.font_size, Some(text_max_w));
+    let (buf, _tw, th) = measure_text(
+        font_system,
+        &item.text,
+        item.font_size,
+        Some(text_max_w),
+        font_family,
+    );
 
     if item.style == OverlayStyle::Inplace {
+        let ([bg_r, bg_g, bg_b, bg_a], [fg_r, fg_g, fg_b]) = inplace_palette(item.bg_rgba);
         fill_rounded_rect(
             pixmap,
             item.x as f32,
@@ -222,7 +250,7 @@ fn render_item_to_pixmap(
             item.w as f32,
             item.h as f32,
             4.0,
-            Color::from_rgba8(14, 15, 22, 245),
+            Color::from_rgba8(bg_r, bg_g, bg_b, bg_a),
         );
         let text_y = item.y + ((item.h as f32 - th) / 2.0).max(1.0) as i32;
         render_text_glyphs(
@@ -232,7 +260,7 @@ fn render_item_to_pixmap(
             &buf,
             item.x + pad_x as i32,
             text_y,
-            TextColor::rgb(245, 247, 255),
+            TextColor::rgb(fg_r, fg_g, fg_b),
         );
     } else {
         let tx = item.x + pad_x as i32;
@@ -348,11 +376,12 @@ pub struct WaylandLayerOverlay {
     mon_w: i32,
     mon_h: i32,
     font_system: FontSystem,
+    font_family: Option<String>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl WaylandLayerOverlay {
-    pub fn new(mon_w: u32, mon_h: u32) -> Result<Self> {
+    pub fn new(mon_w: u32, mon_h: u32, font_family: Option<String>) -> Result<Self> {
         let conn = Connection::connect_to_env()
             .map_err(|e| WaytransError::Overlay(format!("Wayland connection failed: {e}")))?;
         let (globals, mut event_queue) = registry_queue_init(&conn)
@@ -399,6 +428,7 @@ impl WaylandLayerOverlay {
             current_items: Vec::new(),
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
+            font_family: font_family.clone(),
         };
 
         // Wait for initial configure so surface is immediately drawable
@@ -439,6 +469,7 @@ impl WaylandLayerOverlay {
             mon_w: mon_w as i32,
             mon_h: mon_h as i32,
             font_system: FontSystem::new(),
+            font_family,
             worker: Some(worker),
         })
     }
@@ -455,7 +486,9 @@ impl OverlayRenderer for WaylandLayerOverlay {
         let items_snapshot = items.to_vec();
         for item in items.iter_mut() {
             let font_px = item.font_size as f32 * 1.15;
-            let (_, nat_w, nat_h) = measure_text(&mut self.font_system, &item.trans, font_px, None);
+            let font_name = self.font_family.as_deref();
+            let (_, nat_w, nat_h) =
+                measure_text(&mut self.font_system, &item.trans, font_px, None, font_name);
             let avail_w = (self.mon_w - item.pos_x - 10).max(80);
             let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
 
@@ -473,6 +506,7 @@ impl OverlayRenderer for WaylandLayerOverlay {
                         &item.trans,
                         font_px,
                         Some((col_limit - 12).max(40) as f32),
+                        font_name,
                     );
                     (col_limit, wrap_h as i32 + 6)
                 } else {
@@ -489,6 +523,7 @@ impl OverlayRenderer for WaylandLayerOverlay {
                         &item.trans,
                         font_px,
                         Some((rw - 4).max(40) as f32),
+                        font_name,
                     );
                     (rw, wrap_h as i32 + 2)
                 } else {
@@ -555,6 +590,7 @@ impl OverlayRenderer for WaylandLayerOverlay {
                 font_size: item.font_size as f32 * 1.15,
                 text: item.trans.clone(),
                 style,
+                bg_rgba: item.bg_rgba,
             });
             masks.push(Rect::from_xywh(
                 item.pos_x - scan_offset.0,
@@ -594,5 +630,23 @@ impl OverlayRenderer for WaylandLayerOverlay {
 impl Drop for WaylandLayerOverlay {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_contrasting_text_for_sampled_backgrounds() {
+        assert_eq!(inplace_palette(None), ([14, 15, 22, 245], [245, 247, 255]));
+        assert_eq!(
+            inplace_palette(Some([240, 235, 220, 240])),
+            ([240, 235, 220, 240], [18, 20, 28])
+        );
+        assert_eq!(
+            inplace_palette(Some([20, 24, 34, 240])),
+            ([20, 24, 34, 240], [245, 247, 255])
+        );
     }
 }

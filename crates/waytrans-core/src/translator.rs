@@ -33,25 +33,6 @@ static LLM_LEADING_TAG_RE: Lazy<Regex> =
 
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
-const GAME_GLOSSARY_JA_EN: &[(&str, &str)] = &[
-    ("マヨナカテレビ", "the Midnight Channel"),
-    ("セーブポイント", "Save Point"),
-    ("セーポイント", "Save Point"),
-    ("ベルベットルーム", "the Velvet Room"),
-    ("ジュネス", "Junes"),
-    ("八十神高校", "Yasogami High"),
-    ("八十稲羽", "Yasoinaba"),
-    ("稲羽市", "Inaba"),
-    ("特別捜査隊", "the Investigation Team"),
-    ("自称特別捜査隊", "the Investigation Team"),
-    ("コミュ", "Social Link"),
-    ("ペルソナ", "Persona"),
-    ("シャドウ", "Shadow"),
-    ("総攻撃", "All-Out Attack"),
-    ("ペルソナ全書", "the Persona Compendium"),
-    ("アルカナ", "Arcana"),
-];
-
 pub struct BoundedLruCache {
     maxsize: usize,
     inner: Mutex<LruState>,
@@ -122,32 +103,48 @@ fn default_glossary_path() -> PathBuf {
         .join("glossary.json")
 }
 
+fn default_profiles_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("waytrans")
+        .join("profiles")
+}
+
 fn normalize_cache_text(text: &str) -> String {
     CACHE_TRAILING_PUNCT_RE.replace(text.trim(), "").into_owned()
 }
 
-pub fn apply_game_glossary(text: &str, source_lang: &str, target_lang: &str) -> String {
-    if !source_lang.to_ascii_lowercase().starts_with("ja")
-        || !target_lang.to_ascii_lowercase().starts_with("en")
-    {
+pub fn apply_glossary(text: &str, glossary: &HashMap<String, String>) -> String {
+    if glossary.is_empty() {
         return text.to_string();
     }
+    let mut entries: Vec<(&String, &String)> = glossary.iter().collect();
+    entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
     let mut out = text.to_string();
-    for &(jp, en) in GAME_GLOSSARY_JA_EN {
-        if out.contains(jp) {
-            out = out.replace(jp, en);
+    for (src, dst) in entries {
+        if out.contains(src.as_str()) {
+            out = out.replace(src.as_str(), dst.as_str());
         }
     }
     out
 }
 
-pub fn prepare_source_text(text: &str, source_lang: &str, target_lang: &str) -> String {
-    let out = apply_game_glossary(text, source_lang, target_lang);
+pub fn prepare_source_text_with_glossary(
+    text: &str,
+    source_lang: &str,
+    glossary: &HashMap<String, String>,
+) -> String {
+    let out = apply_glossary(text, glossary);
     if source_lang.to_ascii_lowercase().starts_with("ja") {
         JA_HESITANT_QUESTION_RE.replace(&out, "${1}？...").into_owned()
     } else {
         out
     }
+}
+
+pub fn prepare_source_text(text: &str, source_lang: &str, _target_lang: &str) -> String {
+    let empty = HashMap::new();
+    prepare_source_text_with_glossary(text, source_lang, &empty)
 }
 
 pub fn clean_translated_text(text: &str) -> String {
@@ -171,36 +168,318 @@ fn strip_outer_quotes(s: &str) -> &str {
     }
 }
 
-pub fn load_user_glossary(path: Option<&Path>) -> HashMap<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharacterEntry {
+    pub name: String,
+    pub pronouns: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlossaryData {
+    pub characters: HashMap<String, CharacterEntry>,
+    pub terms: HashMap<String, String>,
+    pub window_match: Vec<String>,
+}
+
+impl GlossaryData {
+    pub fn to_flat_map(&self) -> HashMap<String, String> {
+        let mut out = self.terms.clone();
+        for (k, entry) in &self.characters {
+            out.insert(k.clone(), entry.name.clone());
+        }
+        out
+    }
+
+    pub fn extend(&mut self, other: GlossaryData) {
+        self.terms.extend(other.terms);
+        self.characters.extend(other.characters);
+        for pat in other.window_match {
+            if !self.window_match.contains(&pat) {
+                self.window_match.push(pat);
+            }
+        }
+    }
+}
+
+pub fn load_glossary_data(path: Option<&Path>) -> GlossaryData {
     let target = path.map(PathBuf::from).unwrap_or_else(default_glossary_path);
     let Ok(raw) = fs::read_to_string(&target) else {
-        return HashMap::new();
+        return GlossaryData::default();
     };
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
-        return HashMap::new();
+        return GlossaryData::default();
     };
-    let mut merged = HashMap::new();
-    for section in ["characters", "terms"] {
-        if let Some(Value::Object(sub)) = map.get(section) {
-            for (k, v) in sub {
-                if let Some(s) = v.as_str() {
-                    if !k.trim().is_empty() && !s.trim().is_empty() {
-                        merged.insert(k.trim().to_string(), s.trim().to_string());
+    let mut data = GlossaryData::default();
+    if let Some(Value::Array(arr)) = map.get("window_match") {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    data.window_match.push(t.to_string());
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(chars)) = map.get("characters") {
+        for (k, v) in chars {
+            let key = k.trim();
+            if key.is_empty() {
+                continue;
+            }
+            match v {
+                Value::String(s) => {
+                    let name = s.trim();
+                    if !name.is_empty() {
+                        data.characters.insert(
+                            key.to_string(),
+                            CharacterEntry {
+                                name: name.to_string(),
+                                pronouns: None,
+                                note: None,
+                            },
+                        );
                     }
+                }
+                Value::Object(obj) => {
+                    let name = obj
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let pronouns = obj
+                        .get("pronouns")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let note = obj
+                        .get("note")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    data.characters.insert(
+                        key.to_string(),
+                        CharacterEntry {
+                            name: name.to_string(),
+                            pronouns,
+                            note,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(Value::Object(terms)) = map.get("terms") {
+        for (k, v) in terms {
+            if let Some(s) = v.as_str() {
+                let key = k.trim();
+                let val = s.trim();
+                if !key.is_empty() && !val.is_empty() {
+                    data.terms.insert(key.to_string(), val.to_string());
                 }
             }
         }
     }
     for (k, v) in map {
-        if k != "characters" && k != "terms" {
+        if k != "characters" && k != "terms" && k != "window_match" {
             if let Some(s) = v.as_str() {
-                if !k.trim().is_empty() && !s.trim().is_empty() {
-                    merged.insert(k.trim().to_string(), s.trim().to_string());
+                let key = k.trim();
+                let val = s.trim();
+                if !key.is_empty() && !val.is_empty() {
+                    data.terms.insert(key.to_string(), val.to_string());
                 }
             }
         }
     }
+    data
+}
+
+pub fn load_user_glossary(path: Option<&Path>) -> HashMap<String, String> {
+    load_glossary_data(path).to_flat_map()
+}
+
+pub fn load_glossary_profile_data(
+    profile_name: &str,
+    profiles_dir: Option<&Path>,
+) -> GlossaryData {
+    let trimmed = profile_name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return GlossaryData::default();
+    }
+    let dir = profiles_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(default_profiles_dir);
+    let file_name = if trimmed.ends_with(".json") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.json")
+    };
+    let path = dir.join(file_name);
+    load_glossary_data(Some(&path))
+}
+
+pub fn load_glossary_profile(
+    profile_name: &str,
+    profiles_dir: Option<&Path>,
+) -> HashMap<String, String> {
+    load_glossary_profile_data(profile_name, profiles_dir).to_flat_map()
+}
+
+pub fn load_combined_glossary_data(
+    glossary_path: Option<&Path>,
+    profile_name: Option<&str>,
+    profiles_dir: Option<&Path>,
+) -> GlossaryData {
+    let mut merged = load_glossary_data(glossary_path);
+    if let Some(name) = profile_name {
+        merged.extend(load_glossary_profile_data(name, profiles_dir));
+    }
     merged
+}
+
+pub fn load_combined_glossary(
+    glossary_path: Option<&Path>,
+    profile_name: Option<&str>,
+    profiles_dir: Option<&Path>,
+) -> HashMap<String, String> {
+    load_combined_glossary_data(glossary_path, profile_name, profiles_dir).to_flat_map()
+}
+
+pub fn pick_best_ollama_model(installed: &[String], preferred: Option<&str>) -> Option<String> {
+    if installed.is_empty() {
+        return None;
+    }
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(exact) = installed.iter().find(|m| m.as_str() == pref) {
+            return Some(exact.clone());
+        }
+        let pref_base = pref.split(':').next().unwrap_or(pref);
+        if let Some(base_match) = installed
+            .iter()
+            .find(|m| m.split(':').next().unwrap_or(m) == pref_base)
+        {
+            return Some(base_match.clone());
+        }
+        return Some(pref.to_string());
+    }
+    let priority = [
+        "qwen2.5:7b",
+        "qwen2.5:14b",
+        "gemma3:12b",
+        "gemma3:4b",
+        "qwen2.5:3b",
+    ];
+    for candidate in priority {
+        if let Some(found) = installed.iter().find(|m| m.as_str() == candidate) {
+            return Some(found.clone());
+        }
+    }
+    installed.first().cloned()
+}
+
+pub fn detect_local_ollama_model(preferred: Option<&str>) -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(300))
+        .timeout_read(Duration::from_millis(400))
+        .build();
+    let resp = agent.get("http://127.0.0.1:11434/api/tags").call().ok()?;
+    let val: Value = resp.into_json().ok()?;
+    let models = val.get("models")?.as_array()?;
+    let names: Vec<String> = models
+        .iter()
+        .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(str::to_string))
+        .filter(|n| !n.is_empty())
+        .collect();
+    pick_best_ollama_model(&names, preferred)
+}
+
+pub fn is_local_ollama_url(api_url: Option<&str>) -> bool {
+    let Some(url) = api_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    url.starts_with("http://127.0.0.1:11434") || url.starts_with("http://localhost:11434")
+}
+
+pub fn unload_local_ollama_model(api_url: Option<&str>, model: Option<&str>) {
+    if !is_local_ollama_url(api_url) {
+        return;
+    }
+    let model_name = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("WAYTRANS_MODEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "qwen2.5:3b".to_string());
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(300))
+        .timeout_read(Duration::from_millis(1000))
+        .build();
+    let _ = agent
+        .post("http://127.0.0.1:11434/api/generate")
+        .send_json(serde_json::json!({
+            "model": model_name,
+            "keep_alive": 0
+        }));
+}
+
+pub fn find_profile_for_window(
+    window_title: &str,
+    window_class: &str,
+    profiles_dir: Option<&Path>,
+) -> Option<String> {
+    let title_low = window_title.to_ascii_lowercase();
+    let class_low = window_class.to_ascii_lowercase();
+    if title_low.is_empty() && class_low.is_empty() {
+        return None;
+    }
+    let dir = profiles_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(default_profiles_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return None;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let data = load_glossary_data(Some(&path));
+        if !data.window_match.is_empty() {
+            let matched = data.window_match.iter().any(|pat| {
+                let p = pat.to_ascii_lowercase();
+                !p.is_empty() && (title_low.contains(&p) || class_low.contains(&p))
+            });
+            if matched {
+                return Some(stem.to_string());
+            }
+        } else if stem.len() >= 3 {
+            let s = stem.to_ascii_lowercase();
+            if title_low.contains(&s) || class_low.contains(&s) {
+                return Some(stem.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +720,7 @@ pub struct TranslatorService {
     pub api_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    pub profile: Option<String>,
 }
 
 impl TranslatorService {
@@ -467,7 +747,21 @@ impl TranslatorService {
             api_url,
             model,
             api_key,
+            profile: None,
         }
+    }
+
+    pub fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    fn active_glossary(&self) -> HashMap<String, String> {
+        load_combined_glossary(None, self.profile.as_deref(), None)
+    }
+
+    fn active_glossary_data(&self) -> GlossaryData {
+        load_combined_glossary_data(None, self.profile.as_deref(), None)
     }
 
     pub fn load_persistent_cache(&self) -> usize {
@@ -747,7 +1041,97 @@ impl TranslatorService {
             Engine::Google => None,
         }
     }
+}
 
+pub fn build_llm_prompts(
+    metas: &[BlockMeta],
+    recent_history: &[&DialogueTurn],
+    glossary_data: &GlossaryData,
+    source_lang: &str,
+    target_lang: &str,
+) -> (String, String) {
+    let mut corpus = String::new();
+    for m in metas {
+        corpus.push_str(&m.text);
+        corpus.push(' ');
+        corpus.push_str(&m.speaker);
+        corpus.push(' ');
+    }
+    for h in recent_history {
+        corpus.push_str(&h.source);
+        corpus.push(' ');
+        corpus.push_str(&h.speaker);
+        corpus.push(' ');
+    }
+
+    let mut glossary_lines: Vec<(String, String)> = Vec::new();
+    for (k, entry) in &glossary_data.characters {
+        if corpus.contains(k.as_str()) || recent_history.iter().any(|h| &h.speaker == k) {
+            let mut desc = entry.name.clone();
+            match (&entry.pronouns, &entry.note) {
+                (Some(p), Some(n)) => desc.push_str(&format!(" (pronouns: {p}; {n})")),
+                (Some(p), None) => desc.push_str(&format!(" (pronouns: {p})")),
+                (None, Some(n)) => desc.push_str(&format!(" ({n})")),
+                (None, None) => {}
+            }
+            glossary_lines.push((k.clone(), desc));
+        }
+    }
+    for (k, v) in &glossary_data.terms {
+        if corpus.contains(k.as_str()) || recent_history.iter().any(|h| &h.speaker == k) {
+            glossary_lines.push((k.clone(), v.clone()));
+        }
+    }
+    glossary_lines.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let system_prompt = format!(
+        "You translate numbered {source_lang} game lines into natural {target_lang}. \
+         Use Glossary, Recent Dialogue, and any [Speaker] tag to resolve omitted pronouns (I, you, he, she, we, they). \
+         Follow each character's listed pronouns strictly when resolving omitted Japanese subjects. \
+         Return ONLY valid JSON of the form {{\"translations\": [\"...\"]}} with exactly {} translated strings. \
+         Never include {source_lang} text, JSON keys, or explanations inside the strings.",
+        metas.len()
+    );
+
+    let mut user_prompt = String::new();
+    if !glossary_lines.is_empty() {
+        user_prompt.push_str("Glossary:\n");
+        for (k, v) in glossary_lines {
+            user_prompt.push_str(&format!("- {k} = {v}\n"));
+        }
+        user_prompt.push('\n');
+    }
+    if !recent_history.is_empty() {
+        user_prompt.push_str("Recent Dialogue:\n");
+        for h in recent_history {
+            if h.speaker.is_empty() {
+                user_prompt.push_str(&format!("- {} => {}\n", h.source, h.translation));
+            } else {
+                user_prompt.push_str(&format!(
+                    "- [{}] {} => {}\n",
+                    h.speaker, h.source, h.translation
+                ));
+            }
+        }
+        user_prompt.push('\n');
+    }
+    user_prompt.push_str(&format!("Lines to translate ({}):\n", metas.len()));
+    for (idx, m) in metas.iter().enumerate() {
+        let clean_line = MULTI_NL_RE.replace_all(&m.text, " ");
+        let mut prefix = String::new();
+        if m.role == "choice" {
+            prefix.push_str("[choice] ");
+        }
+        if !m.speaker.is_empty() {
+            prefix.push_str(&format!("[{}] ", m.speaker));
+        }
+        user_prompt.push_str(&format!("{}. {}{}\n", idx + 1, prefix, clean_line));
+    }
+
+    (system_prompt, user_prompt)
+}
+
+impl TranslatorService {
     pub fn translate_blocks_llm(
         &self,
         metas: &[BlockMeta],
@@ -766,81 +1150,9 @@ impl TranslatorService {
         let start = filtered_hist.len().saturating_sub(8);
         let recent_history = &filtered_hist[start..];
 
-        let user_glossary = load_user_glossary(None);
-        let mut corpus = String::new();
-        for m in metas {
-            corpus.push_str(&m.text);
-            corpus.push(' ');
-            corpus.push_str(&m.speaker);
-            corpus.push(' ');
-        }
-        for h in recent_history {
-            corpus.push_str(&h.source);
-            corpus.push(' ');
-            corpus.push_str(&h.speaker);
-            corpus.push(' ');
-        }
-
-        let mut glossary: Vec<(&str, &str)> = Vec::new();
-        if source_lang.to_ascii_lowercase().starts_with("ja")
-            && target_lang.to_ascii_lowercase().starts_with("en")
-        {
-            for &(jp, en) in GAME_GLOSSARY_JA_EN {
-                if corpus.contains(jp) {
-                    glossary.push((jp, en));
-                }
-            }
-        }
-        for (k, v) in &user_glossary {
-            if corpus.contains(k.as_str())
-                || recent_history.iter().any(|h| &h.speaker == k)
-            {
-                glossary.push((k.as_str(), v.as_str()));
-            }
-        }
-
-        let system_prompt = format!(
-            "You translate numbered {source_lang} game lines into natural {target_lang}. \
-             Use Glossary, Recent Dialogue, and any [Speaker] tag to resolve omitted pronouns (I, you, he, she, we, they). \
-             Return ONLY valid JSON of the form {{\"translations\": [\"...\"]}} with exactly {} translated strings. \
-             Never include {source_lang} text, JSON keys, or explanations inside the strings.",
-            metas.len()
-        );
-
-        let mut user_prompt = String::new();
-        if !glossary.is_empty() {
-            user_prompt.push_str("Glossary:\n");
-            for (k, v) in glossary {
-                user_prompt.push_str(&format!("- {k} = {v}\n"));
-            }
-            user_prompt.push('\n');
-        }
-        if !recent_history.is_empty() {
-            user_prompt.push_str("Recent Dialogue:\n");
-            for h in recent_history {
-                if h.speaker.is_empty() {
-                    user_prompt.push_str(&format!("- {} => {}\n", h.source, h.translation));
-                } else {
-                    user_prompt.push_str(&format!(
-                        "- [{}] {} => {}\n",
-                        h.speaker, h.source, h.translation
-                    ));
-                }
-            }
-            user_prompt.push('\n');
-        }
-        user_prompt.push_str(&format!("Lines to translate ({}):\n", metas.len()));
-        for (idx, m) in metas.iter().enumerate() {
-            let clean_line = MULTI_NL_RE.replace_all(&m.text, " ");
-            let mut prefix = String::new();
-            if m.role == "choice" {
-                prefix.push_str("[choice] ");
-            }
-            if !m.speaker.is_empty() {
-                prefix.push_str(&format!("[{}] ", m.speaker));
-            }
-            user_prompt.push_str(&format!("{}. {}{}\n", idx + 1, prefix, clean_line));
-        }
+        let glossary_data = self.active_glossary_data();
+        let (system_prompt, user_prompt) =
+            build_llm_prompts(metas, recent_history, &glossary_data, source_lang, target_lang);
 
         let raw = self.request_llm(&system_prompt, &user_prompt)?;
         let mut parsed = parse_llm_json_array(&raw, metas.len())?;
@@ -882,7 +1194,8 @@ impl TranslatorService {
         if let Some(hit) = self.cache.get(&format!("{source_lang}:{target_lang}:{cleaned}")) {
             return Ok(hit);
         }
-        let prepared = prepare_source_text(cleaned, source_lang, target_lang);
+        let active_glossary = self.active_glossary();
+        let prepared = prepare_source_text_with_glossary(cleaned, source_lang, &active_glossary);
         if let Some(raw) = self.fast_google_request(&prepared, source_lang, target_lang) {
             let out = clean_translated_text(&raw);
             self.cache.set(format!("{source_lang}:{target_lang}:{cleaned}"), out.clone());
@@ -925,9 +1238,10 @@ impl TranslatorService {
             return results;
         }
 
+        let active_glossary = self.active_glossary();
         let prepared: Vec<String> = missing_texts
             .iter()
-            .map(|t| prepare_source_text(t, source_lang, target_lang))
+            .map(|t| prepare_source_text_with_glossary(t, source_lang, &active_glossary))
             .collect();
         let payload = prepared.join(" ||| ");
         if let Some(raw) = self.fast_google_request(&payload, source_lang, target_lang) {
@@ -948,7 +1262,11 @@ impl TranslatorService {
             }
             if matched < missing_texts.len() {
                 for i in matched..missing_texts.len() {
-                    let p = prepare_source_text(&missing_texts[i], source_lang, target_lang);
+                    let p = prepare_source_text_with_glossary(
+                        &missing_texts[i],
+                        source_lang,
+                        &active_glossary,
+                    );
                     if let Some(single) = self.fast_google_request(&p, source_lang, target_lang) {
                         let cleaned = clean_translated_text(&single);
                         results[missing_indices[i]] = cleaned.clone();
@@ -961,7 +1279,7 @@ impl TranslatorService {
             }
         } else if missing_texts.len() > 1 {
             for (idx, orig) in missing_indices.iter().zip(missing_texts.iter()) {
-                let p = prepare_source_text(orig, source_lang, target_lang);
+                let p = prepare_source_text_with_glossary(orig, source_lang, &active_glossary);
                 if let Some(single) = self.fast_google_request(&p, source_lang, target_lang) {
                     let cleaned = clean_translated_text(&single);
                     results[*idx] = cleaned.clone();
@@ -1097,6 +1415,7 @@ impl TranslatorService {
         let hist_start = hist_candidates.len().saturating_sub(2);
         let hist_tail = &hist_candidates[hist_start..];
 
+        let active_glossary = self.active_glossary();
         let mut script_lines = Vec::new();
         let mut line_to_block_idx: Vec<Option<usize>> = Vec::new();
         for (idx, h_text) in hist_tail.iter().enumerate() {
@@ -1104,17 +1423,17 @@ impl TranslatorService {
             script_lines.push(format!(
                 "文脈{}：{}",
                 idx + 1,
-                prepare_source_text(&c, source_lang, target_lang)
+                prepare_source_text_with_glossary(&c, source_lang, &active_glossary)
             ));
             line_to_block_idx.push(None);
         }
 
         if has_choices_and_prompt {
             for (p_num, &blk_i) in prompt_indices.iter().enumerate() {
-                let raw_t = prepare_source_text(
+                let raw_t = prepare_source_text_with_glossary(
                     &collapse_nl(blocks[blk_i].combined_text.trim()),
                     source_lang,
-                    target_lang,
+                    &active_glossary,
                 );
                 let label = if prompt_indices.len() == 1 {
                     "質問".to_string()
@@ -1125,24 +1444,28 @@ impl TranslatorService {
                 line_to_block_idx.push(Some(blk_i));
             }
             for (c_num, &blk_i) in choice_indices.iter().enumerate() {
-                let raw_t = prepare_source_text(
+                let raw_t = prepare_source_text_with_glossary(
                     &collapse_nl(blocks[blk_i].combined_text.trim()),
                     source_lang,
-                    target_lang,
+                    &active_glossary,
                 );
                 script_lines.push(format!("選択肢{}：{raw_t}", c_num + 1));
                 line_to_block_idx.push(Some(blk_i));
             }
         } else if blocks.len() == 1 && hist_tail.is_empty() {
-            let raw_t = prepare_source_text(blocks[0].combined_text.trim(), source_lang, target_lang);
+            let raw_t = prepare_source_text_with_glossary(
+                blocks[0].combined_text.trim(),
+                source_lang,
+                &active_glossary,
+            );
             script_lines.push(raw_t);
             line_to_block_idx.push(Some(0));
         } else {
             for (d_num, b) in blocks.iter().enumerate() {
-                let raw_t = prepare_source_text(
+                let raw_t = prepare_source_text_with_glossary(
                     &collapse_nl(b.combined_text.trim()),
                     source_lang,
-                    target_lang,
+                    &active_glossary,
                 );
                 script_lines.push(format!("台詞{}：{raw_t}", d_num + 1));
                 line_to_block_idx.push(Some(d_num));
@@ -1260,12 +1583,45 @@ mod tests {
 
     #[test]
     fn hesitant_question_and_glossary() {
-        let p = prepare_source_text("マヨナカテレビを見てみようか・・・", "ja", "en");
+        let mut glossary = HashMap::new();
+        glossary.insert("マヨナカテレビ".into(), "the Midnight Channel".into());
+        let p = prepare_source_text_with_glossary("マヨナカテレビを見てみようか・・・", "ja", &glossary);
         assert_eq!(p, "the Midnight Channelを見てみようか？...");
         assert_eq!(
             clean_translated_text("Shall we watch the the Midnight Channel? ..."),
             "Shall we watch the Midnight Channel?..."
         );
+    }
+
+    #[test]
+    fn loads_glossary_profile_without_hardcoded_terms() {
+        let bare = prepare_source_text("マヨナカテレビ", "ja", "en");
+        assert_eq!(bare, "マヨナカテレビ");
+
+        let dir = std::env::temp_dir().join(format!("waytrans-profile-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let base_path = dir.join("glossary.json");
+        let profile_path = dir.join("p4g.json");
+        fs::write(&base_path, r#"{"terms":{"ジュネス":"Junes"}}"#).unwrap();
+        fs::write(
+            &profile_path,
+            r#"{"characters":{"花村陽介":"Yosuke Hanamura"},"terms":{"マヨナカテレビ":"the Midnight Channel"}}"#,
+        )
+        .unwrap();
+
+        let combined = load_combined_glossary(Some(&base_path), Some("p4g"), Some(&dir));
+        assert_eq!(combined.get("ジュネス").map(String::as_str), Some("Junes"));
+        assert_eq!(
+            combined.get("花村陽介").map(String::as_str),
+            Some("Yosuke Hanamura")
+        );
+        assert_eq!(
+            combined.get("マヨナカテレビ").map(String::as_str),
+            Some("the Midnight Channel")
+        );
+        assert!(load_glossary_profile("../escape", Some(&dir)).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1279,5 +1635,70 @@ mod tests {
         let mut ok = vec!["1. [Yosuke] \"Should we watch the Midnight Channel?...\"".to_string()];
         assert!(validate_llm_translations(&mut ok, "ja", "en"));
         assert_eq!(ok[0], "Should we watch the Midnight Channel?...");
+    }
+
+    #[test]
+    fn loads_structured_character_pronouns_and_matches_window_profile() {
+        let dir = std::env::temp_dir().join(format!("waytrans-winprof-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(
+            dir.join("persona4.json"),
+            r#"{
+              "window_match": ["Persona 4 Golden", "steam_app_1113000"],
+              "characters": {
+                "花村陽介": {"name": "Yosuke Hanamura", "pronouns": "he/him"},
+                "天城": {"name": "Yukiko Amagi", "pronouns": "she/her", "note": "female classmate"}
+              }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            find_profile_for_window("Persona 4 Golden", "steam_app_1113000", Some(&dir)).as_deref(),
+            Some("persona4")
+        );
+        assert!(find_profile_for_window("Firefox", "firefox", Some(&dir)).is_none());
+
+        let data = load_glossary_profile_data("persona4", Some(&dir));
+        let metas = vec![BlockMeta {
+            index: 0,
+            text: "天城だよな！".into(),
+            role: "dialogue",
+            speaker: "花村陽介".into(),
+        }];
+        let (sys, usr) = build_llm_prompts(&metas, &[], &data, "ja", "en");
+        assert!(sys.contains("listed pronouns strictly"));
+        assert!(usr.contains("天城 = Yukiko Amagi (pronouns: she/her; female classmate)"));
+        assert!(usr.contains("花村陽介 = Yosuke Hanamura (pronouns: he/him)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picks_best_installed_ollama_model() {
+        let installed = vec!["qwen2.5:3b".to_string(), "qwen2.5:7b".to_string()];
+        assert_eq!(
+            pick_best_ollama_model(&installed, None).as_deref(),
+            Some("qwen2.5:7b")
+        );
+        assert_eq!(
+            pick_best_ollama_model(&installed, Some("qwen2.5:3b")).as_deref(),
+            Some("qwen2.5:3b")
+        );
+        assert!(pick_best_ollama_model(&[], None).is_none());
+    }
+
+    #[test]
+    fn recognizes_local_ollama_urls() {
+        assert!(is_local_ollama_url(None));
+        assert!(is_local_ollama_url(Some(
+            "http://127.0.0.1:11434/v1/chat/completions"
+        )));
+        assert!(is_local_ollama_url(Some(
+            "http://localhost:11434/v1/chat/completions"
+        )));
+        assert!(!is_local_ollama_url(Some(
+            "https://api.openai.com/v1/chat/completions"
+        )));
     }
 }
