@@ -20,9 +20,9 @@ use waytrans_ocr::{read_blocks_from_frame, setup_japanese_models, TesseractOcr};
 
 #[cfg(target_os = "linux")]
 use waytrans_wayland::{
-    check_capture_dependencies, copy_to_clipboard, get_active_monitor_geometry,
-    get_active_window_identity, notify_fallback, select_region_slurp, GrimCapture,
-    WaylandLayerOverlay,
+    check_slurp_dependency, copy_to_clipboard, get_active_monitor_geometry,
+    get_active_window_identity, notify_fallback, select_region_slurp, CaptureBackendPreference,
+    GrimCapture, WaylandCapture, WaylandLayerOverlay,
 };
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -43,6 +43,24 @@ enum CliEngine {
     Google,
     Openai,
     Gemini,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliCaptureBackend {
+    Auto,
+    Portal,
+    Grim,
+}
+
+#[cfg(target_os = "linux")]
+impl From<CliCaptureBackend> for CaptureBackendPreference {
+    fn from(b: CliCaptureBackend) -> Self {
+        match b {
+            CliCaptureBackend::Auto => CaptureBackendPreference::Auto,
+            CliCaptureBackend::Portal => CaptureBackendPreference::Portal,
+            CliCaptureBackend::Grim => CaptureBackendPreference::Grim,
+        }
+    }
 }
 
 impl From<CliStyle> for OverlayStyle {
@@ -170,6 +188,15 @@ struct Args {
         help = "Glossary profile name loaded from ~/.config/waytrans/profiles/<name>.json"
     )]
     profile: Option<String>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_CAPTURE_BACKEND",
+        value_enum,
+        default_value_t = CliCaptureBackend::Auto,
+        help = "Wayland live capture backend ('auto', 'portal', or 'grim')"
+    )]
+    capture_backend: CliCaptureBackend,
 
     /// Disable system tray icon in live mode
     #[arg(long)]
@@ -302,10 +329,12 @@ fn run_live_loop(args: &Args) -> i32 {
     let _ = fs::write(&pid_path, std::process::id().to_string());
 
     let use_fullscreen = !args.region;
-    if let Err(e) = check_capture_dependencies(!use_fullscreen) {
-        notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
-        let _ = fs::remove_file(&pid_path);
-        return 1;
+    if !use_fullscreen {
+        if let Err(e) = check_slurp_dependency() {
+            notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(&pid_path);
+            return 1;
+        }
     }
 
     let ocr = TesseractOcr::new(true, true);
@@ -359,15 +388,39 @@ fn run_live_loop(args: &Args) -> i32 {
         OverlayStyle::Above => "above original text (learning mode)",
         OverlayStyle::Inplace => "in-place overlay",
     };
+    let capture = match WaylandCapture::open(
+        args.capture_backend.into(),
+        scan_x,
+        scan_y,
+        scan_w,
+        scan_h,
+        mon_x,
+        mon_y,
+        mon_w,
+        mon_h,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            notify_fallback("Capture Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(&pid_path);
+            return 1;
+        }
+    };
+    let capture_backend_name = capture.backend_name();
+    info!(
+        "Live capture backend: {} (captures_own_overlay={})",
+        capture_backend_name,
+        capture.captures_own_overlay()
+    );
+
     notify_fallback(
         "Game HUD Mode Active",
         &format!(
-            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc}].\nPress Super+Alt+L to stop."
+            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
         ),
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
 
-    let capture = GrimCapture::new(scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h);
     let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, args.font_family.clone()) {
         Ok(o) => o,
         Err(e) => {
@@ -637,4 +690,23 @@ fn main() {
         run_oneshot(&args)
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_capture_backend_flag_with_auto_default() {
+        let default_args = Args::try_parse_from(["waytrans", "--live"]).unwrap();
+        assert_eq!(default_args.capture_backend, CliCaptureBackend::Auto);
+
+        let portal_args =
+            Args::try_parse_from(["waytrans", "--live", "--capture-backend", "portal"]).unwrap();
+        assert_eq!(portal_args.capture_backend, CliCaptureBackend::Portal);
+
+        let grim_args =
+            Args::try_parse_from(["waytrans", "--live", "--capture-backend", "grim"]).unwrap();
+        assert_eq!(grim_args.capture_backend, CliCaptureBackend::Grim);
+    }
 }

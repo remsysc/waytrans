@@ -4,10 +4,13 @@ use serde::Deserialize;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::{delegate_output, delegate_registry, registry_handlers};
+use tracing::warn;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_output;
 use wayland_client::{Connection, QueueHandle};
 use waytrans_core::{Frame, Result, ScreenCapture, WaytransError};
+
+use crate::portal::PipeWirePortalCapture;
 
 #[derive(Deserialize)]
 struct HyprMonitor {
@@ -197,6 +200,16 @@ fn hyprland_monitors() -> Vec<HyprMonitor> {
         return Vec::new();
     }
     serde_json::from_slice::<Vec<HyprMonitor>>(&out.stdout).unwrap_or_default()
+}
+
+pub fn check_slurp_dependency() -> Result<()> {
+    if !which_exists("slurp") {
+        return Err(WaytransError::Capture(
+            "Missing required Wayland capture tool: slurp. Install it via your package manager."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn check_capture_dependencies(need_slurp: bool) -> Result<()> {
@@ -409,6 +422,137 @@ impl ScreenCapture for GrimCapture {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CaptureBackendPreference {
+    Auto,
+    Portal,
+    Grim,
+}
+
+/// Active Wayland capture backend: overlay-excluding PipeWire portal or `grim` fallback.
+pub enum WaylandCapture {
+    Portal(PipeWirePortalCapture),
+    Grim(GrimCapture),
+}
+
+impl WaylandCapture {
+    pub fn open(
+        preference: CaptureBackendPreference,
+        scan_x: i32,
+        scan_y: i32,
+        scan_w: u32,
+        scan_h: u32,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+    ) -> Result<Self> {
+        Self::open_with(
+            preference,
+            scan_x,
+            scan_y,
+            scan_w,
+            scan_h,
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h,
+            PipeWirePortalCapture::connect,
+            || check_capture_dependencies(false),
+        )
+    }
+
+    fn open_with<F, G>(
+        preference: CaptureBackendPreference,
+        scan_x: i32,
+        scan_y: i32,
+        scan_w: u32,
+        scan_h: u32,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+        connect_portal: F,
+        check_grim: G,
+    ) -> Result<Self>
+    where
+        F: FnOnce(i32, i32, u32, u32, i32, i32, u32, u32) -> Result<PipeWirePortalCapture>,
+        G: FnOnce() -> Result<()>,
+    {
+        match preference {
+            CaptureBackendPreference::Grim => {
+                check_grim()?;
+                Ok(Self::Grim(GrimCapture::new(
+                    scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h,
+                )))
+            }
+            CaptureBackendPreference::Portal => {
+                let portal = connect_portal(
+                    scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h,
+                )?;
+                Ok(Self::Portal(portal))
+            }
+            CaptureBackendPreference::Auto => {
+                match connect_portal(
+                    scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h,
+                ) {
+                    Ok(portal) => Ok(Self::Portal(portal)),
+                    Err(portal_err) => {
+                        warn!(
+                            "Portal PipeWire capture unavailable ({portal_err}); falling back to grim"
+                        );
+                        check_grim().map_err(|grim_err| {
+                            WaytransError::Capture(format!(
+                                "Portal capture failed ({portal_err}) and grim fallback unavailable ({grim_err})"
+                            ))
+                        })?;
+                        Ok(Self::Grim(GrimCapture::new(
+                            scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h,
+                        )))
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Portal(_) => "portal",
+            Self::Grim(_) => "grim",
+        }
+    }
+}
+
+impl ScreenCapture for WaylandCapture {
+    fn capture(&mut self) -> Result<Frame> {
+        match self {
+            Self::Portal(c) => c.capture(),
+            Self::Grim(c) => c.capture(),
+        }
+    }
+
+    fn scan_geometry(&self) -> (i32, i32, u32, u32) {
+        match self {
+            Self::Portal(c) => c.scan_geometry(),
+            Self::Grim(c) => c.scan_geometry(),
+        }
+    }
+
+    fn monitor_geometry(&self) -> (i32, i32, u32, u32) {
+        match self {
+            Self::Portal(c) => c.monitor_geometry(),
+            Self::Grim(c) => c.monitor_geometry(),
+        }
+    }
+
+    fn captures_own_overlay(&self) -> bool {
+        match self {
+            Self::Portal(c) => c.captures_own_overlay(),
+            Self::Grim(c) => c.captures_own_overlay(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,5 +598,46 @@ mod tests {
             Some((0, 0, 2560, 1440))
         );
         assert_eq!(select_output_geometry(&[], None), None);
+    }
+
+    #[test]
+    fn auto_capture_falls_back_to_grim_when_portal_fails() {
+        let capture = WaylandCapture::open_with(
+            CaptureBackendPreference::Auto,
+            0,
+            0,
+            1920,
+            1080,
+            0,
+            0,
+            1920,
+            1080,
+            |_, _, _, _, _, _, _, _| Err(WaytransError::Capture("no portal".into())),
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(capture.backend_name(), "grim");
+        assert!(capture.captures_own_overlay());
+        assert_eq!(capture.scan_geometry(), (0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn portal_only_mode_does_not_fallback_to_grim() {
+        let err = WaylandCapture::open_with(
+            CaptureBackendPreference::Portal,
+            0,
+            0,
+            1920,
+            1080,
+            0,
+            0,
+            1920,
+            1080,
+            |_, _, _, _, _, _, _, _| Err(WaytransError::Capture("portal rejected".into())),
+            || Ok(()),
+        )
+        .err()
+        .expect("portal-only mode should fail");
+        assert!(matches!(err, WaytransError::Capture(_)));
     }
 }
