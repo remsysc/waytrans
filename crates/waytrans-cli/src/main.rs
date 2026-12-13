@@ -16,7 +16,7 @@ use waytrans_core::translator::{
     TranslatorService,
 };
 use waytrans_core::{Engine, OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture};
-use waytrans_ocr::{read_blocks_from_frame, setup_japanese_models, TesseractOcr};
+use waytrans_ocr::{read_blocks_from_frame, setup_japanese_models, DynamicOcr, OcrBackendKind};
 
 #[cfg(target_os = "linux")]
 use waytrans_wayland::{
@@ -50,6 +50,21 @@ enum CliCaptureBackend {
     Auto,
     Portal,
     Grim,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliOcrEngine {
+    Tesseract,
+    Onnx,
+}
+
+impl From<CliOcrEngine> for OcrBackendKind {
+    fn from(e: CliOcrEngine) -> Self {
+        match e {
+            CliOcrEngine::Tesseract => OcrBackendKind::Tesseract,
+            CliOcrEngine::Onnx => OcrBackendKind::Onnx,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -198,6 +213,22 @@ struct Args {
     )]
     capture_backend: CliCaptureBackend,
 
+    #[arg(
+        long,
+        env = "WAYTRANS_OCR_ENGINE",
+        value_enum,
+        default_value_t = CliOcrEngine::Tesseract,
+        help = "OCR backend engine ('tesseract' or 'onnx')"
+    )]
+    ocr_engine: CliOcrEngine,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_ONNX_MODEL_DIR",
+        help = "Directory containing ONNX OCR models (det.onnx, rec.onnx, dict.txt)"
+    )]
+    onnx_model_dir: Option<PathBuf>,
+
     /// Disable system tray icon in live mode
     #[arg(long)]
     no_tray: bool,
@@ -337,8 +368,9 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     }
 
-    let ocr = TesseractOcr::new(true, true);
+    let ocr = DynamicOcr::new(args.ocr_engine.into(), true, true, args.onnx_model_dir.clone());
     if let Err(e) = ocr.check_available() {
+        eprintln!("OCR engine '{}' unavailable: {e}", ocr.backend_name());
         notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
         let _ = fs::remove_file(&pid_path);
         return 1;
@@ -544,7 +576,7 @@ fn run_oneshot(args: &Args) -> i32 {
         }
     };
 
-    let ocr = TesseractOcr::new(false, false);
+    let ocr = DynamicOcr::new(args.ocr_engine.into(), false, false, args.onnx_model_dir.clone());
     let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0) {
         Ok(b) => b,
         Err(e) => {

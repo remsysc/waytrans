@@ -208,17 +208,15 @@ pub trait OverlayRenderer: Send {
     fn shutdown(&mut self) {}
 }
 
-/// Cross-platform OCR backend operating on binarized grayscale buffers.
+/// Cross-platform OCR backend operating on raw RGB frames and optional mask rectangles.
 pub trait OcrEngine: Send + Sync {
     fn read_lines(
         &self,
-        gray_pixels: &[u8],
-        width: u32,
-        height: u32,
+        frame: &Frame,
+        mask_rects: &[Rect],
         lang: &str,
         psm: i32,
         min_confidence: f32,
         min_line_confidence: f32,
-        coord_scale: f64,
     ) -> Result<Vec<OcrLine>>;
 }
