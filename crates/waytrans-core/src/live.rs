@@ -1255,16 +1255,15 @@ mod tests {
     impl OcrEngine for FakeOcr {
         fn read_lines(
             &self,
-            gray_pixels: &[u8],
-            _width: u32,
-            _height: u32,
+            frame: &Frame,
+            mask_rects: &[Rect],
             _lang: &str,
             _psm: i32,
             _min_confidence: f32,
             _min_line_confidence: f32,
-            _coord_scale: f64,
         ) -> CoreResult<Vec<OcrLine>> {
-            let dark_count = gray_pixels.iter().filter(|&&p| p < 128).count();
+            let pre = crate::preprocess::preprocess_frame(frame, mask_rects);
+            let dark_count = pre.pixels.iter().filter(|&&p| p < 128).count();
             self.observed_dark_pixels.lock().unwrap().push(dark_count);
             Ok(self.lines.lock().unwrap().clone())
         }
