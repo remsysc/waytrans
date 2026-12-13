@@ -25,5 +25,6 @@ Preconditions:
 
 ## Gotchas
 
-- `fixtures_test` uses `TesseractOcr::new(true, true)` (`fast_mode = true`), which checks `WAYTRANS_TESSDATA_FAST_DIR` and `~/.local/share/tessdata_fast` before falling back to `~/.local/share/tessdata` or system `tessdata`.
+- `fixtures_test` uses `TesseractOcr::new(true, true)` (`fast_mode = true`) through the raw-RGB `read_blocks_from_frame` seam, checking `WAYTRANS_TESSDATA_FAST_DIR` and `~/.local/share/tessdata_fast` before falling back to `~/.local/share/tessdata` or system `tessdata`.
 - Without `--strict-fixtures`, `validate.sh` skips `fixtures_test` when `jpn.traineddata` is missing. Always pass `--strict-fixtures` when claiming OCR fixture coverage.
+- Runtime `--ocr-engine onnx` selection (`DynamicOcr`) requires `libonnxruntime.so` and `det.onnx`, `rec.onnx`, and `dict.txt` (via `--onnx-model-dir` or default model path); `fixtures_test` covers the Tesseract backend only.

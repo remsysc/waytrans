@@ -310,6 +310,7 @@ cmd_start_live() {
 	fi
 
 	mkdir -p "$RUN_DIR/cache" "$RUN_DIR/config" "$(dirname "$log_file")"
+	WAYTRANS_CAPTURE_BACKEND="${WAYTRANS_CAPTURE_BACKEND:-grim}" \
 	XDG_CACHE_HOME="$RUN_DIR/cache" \
 	XDG_CONFIG_HOME="$RUN_DIR/config" \
 		"$BIN_PATH" --live --no-tray -V "$@" > "$log_file" 2>&1 &
