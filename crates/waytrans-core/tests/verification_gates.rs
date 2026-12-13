@@ -39,14 +39,12 @@ struct CountingOcr {
 impl OcrEngine for CountingOcr {
     fn read_lines(
         &self,
-        _gray_pixels: &[u8],
-        _width: u32,
-        _height: u32,
+        _frame: &Frame,
+        _mask_rects: &[Rect],
         _lang: &str,
         _psm: i32,
         _min_confidence: f32,
         _min_line_confidence: f32,
-        _coord_scale: f64,
     ) -> Result<Vec<OcrLine>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(Vec::new())

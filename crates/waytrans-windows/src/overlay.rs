@@ -6,7 +6,7 @@ use tiny_skia::{Color, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Transfo
 use waytrans_core::layout::{compute_inplace_wrap_width, resolve_subtitle_collisions};
 #[cfg(not(target_os = "windows"))]
 use waytrans_core::WaytransError;
-use waytrans_core::{OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result};
+use waytrans_core::{OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result};
 
 /// Win32 extended window styles for click-through topmost layered overlay:
 /// `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
@@ -584,31 +584,46 @@ pub struct WindowsOverlay {
     mon_w: i32,
     mon_h: i32,
     font_system: FontSystem,
-    font_family: Option<String>,
+    appearance: OverlayAppearance,
 }
 
 impl WindowsOverlay {
-    pub fn new(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32, font_family: Option<String>) -> Result<Self> {
+    pub fn new(
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+        appearance: OverlayAppearance,
+    ) -> Result<Self> {
         #[cfg(target_os = "windows")]
         {
-            let (tx, worker) =
-                win_window::spawn_overlay_thread(mon_x, mon_y, mon_w, mon_h, font_family.clone())?;
+            let (tx, worker) = win_window::spawn_overlay_thread(
+                mon_x,
+                mon_y,
+                mon_w,
+                mon_h,
+                appearance.font_family.clone(),
+            )?;
             return Ok(Self {
                 tx,
                 worker: Some(worker),
                 mon_w: mon_w as i32,
                 mon_h: mon_h as i32,
                 font_system: FontSystem::new(),
-                font_family,
+                appearance,
             });
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (mon_x, mon_y, mon_w, mon_h, font_family);
+            let _ = (mon_x, mon_y, mon_w, mon_h, appearance);
             Err(WaytransError::Overlay(
                 "WindowsOverlay requires running on Windows".into(),
             ))
         }
+    }
+
+    pub fn appearance(&self) -> &OverlayAppearance {
+        &self.appearance
     }
 }
 
@@ -628,7 +643,7 @@ impl OverlayRenderer for WindowsOverlay {
             self.mon_w,
             self.mon_h,
             &mut self.font_system,
-            self.font_family.as_deref(),
+            self.appearance.font_family.as_deref(),
         );
         #[cfg(target_os = "windows")]
         {
