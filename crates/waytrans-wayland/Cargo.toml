@@ -7,12 +7,16 @@ authors.workspace = true
 
 [dependencies]
 waytrans-core = { path = "../waytrans-core" }
+dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }
+futures-lite = "2.7"
+pipewire = "0.10"
 smithay-client-toolkit = "0.19"
 wayland-client = "0.31"
 tiny-skia = "0.11"

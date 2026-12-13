@@ -20,9 +20,11 @@ use smithay_client_toolkit::{
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect as SkiaRect, Transform};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Transform};
 use waytrans_core::layout::{compute_inplace_wrap_width, resolve_subtitle_collisions};
-use waytrans_core::{OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result, WaytransError};
+use waytrans_core::{
+    OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result, WaytransError,
+};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
@@ -66,7 +68,7 @@ struct WaylandApp {
     current_items: Vec<PreparedDraw>,
     font_system: FontSystem,
     swash_cache: SwashCache,
-    font_family: Option<String>,
+    appearance: OverlayAppearance,
 }
 
 impl WaylandApp {
@@ -102,7 +104,7 @@ impl WaylandApp {
                     &mut self.font_system,
                     &mut self.swash_cache,
                     item,
-                    self.font_family.as_deref(),
+                    &self.appearance,
                 );
             }
             let src = pixmap.data();
@@ -152,6 +154,24 @@ fn fill_rounded_rect(
     }
 }
 
+#[inline]
+fn blend_pixel_premul(dst: &mut PremultipliedColorU8, sr: u8, sg: u8, sb: u8, sa: u8) {
+    let sa_u32 = sa as u32;
+    let inv_a = 255 - sa_u32;
+    let src_r = (sr as u32 * sa_u32 + 127) / 255;
+    let src_g = (sg as u32 * sa_u32 + 127) / 255;
+    let src_b = (sb as u32 * sa_u32 + 127) / 255;
+
+    let out_r = (src_r + (dst.red() as u32 * inv_a + 127) / 255).min(255) as u8;
+    let out_g = (src_g + (dst.green() as u32 * inv_a + 127) / 255).min(255) as u8;
+    let out_b = (src_b + (dst.blue() as u32 * inv_a + 127) / 255).min(255) as u8;
+    let out_a = (sa_u32 + (dst.alpha() as u32 * inv_a + 127) / 255).min(255) as u8;
+
+    if let Some(px) = PremultipliedColorU8::from_rgba(out_r, out_g, out_b, out_a) {
+        *dst = px;
+    }
+}
+
 fn render_text_glyphs(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
@@ -161,20 +181,28 @@ fn render_text_glyphs(
     origin_y: i32,
     color: TextColor,
 ) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let pixels = pixmap.pixels_mut();
     buf.draw(font_system, swash_cache, color, |gx, gy, gw, gh, c| {
         let a = c.a();
         if a == 0 || gw == 0 || gh == 0 {
             return;
         }
-        let px = origin_x + gx;
-        let py = origin_y + gy;
-        if px < 0 || py < 0 || px >= pixmap.width() as i32 || py >= pixmap.height() as i32 {
+        let x0 = (origin_x + gx).max(0);
+        let y0 = (origin_y + gy).max(0);
+        let x1 = (origin_x + gx + gw as i32).min(pw);
+        let y1 = (origin_y + gy + gh as i32).min(ph);
+        if x0 >= x1 || y0 >= y1 {
             return;
         }
-        if let Some(rect) = SkiaRect::from_xywh(px as f32, py as f32, gw as f32, gh as f32) {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(c.r(), c.g(), c.b(), a);
-            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        let (r, g, b) = (c.r(), c.g(), c.b());
+        let stride = pw as usize;
+        for py in y0..y1 {
+            let row = py as usize * stride;
+            for px in x0..x1 {
+                blend_pixel_premul(&mut pixels[row + px as usize], r, g, b, a);
+            }
         }
     });
 }
@@ -214,14 +242,7 @@ fn measure_text(
 }
 
 pub fn inplace_palette(bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
-    let bg = bg_rgba.unwrap_or([14, 15, 22, 245]);
-    let luma = (299 * bg[0] as u32 + 587 * bg[1] as u32 + 114 * bg[2] as u32) / 1000;
-    let fg = if luma > 150 {
-        [18, 20, 28]
-    } else {
-        [245, 247, 255]
-    };
-    (bg, fg)
+    OverlayAppearance::default().resolve_inplace_palette(bg_rgba)
 }
 
 fn render_item_to_pixmap(
@@ -229,7 +250,7 @@ fn render_item_to_pixmap(
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     item: &PreparedDraw,
-    font_family: Option<&str>,
+    appearance: &OverlayAppearance,
 ) {
     let pad_x = if item.style == OverlayStyle::Inplace { 6.0 } else { 2.0 };
     let text_max_w = (item.w as f32 - pad_x * 2.0).max(20.0);
@@ -238,11 +259,12 @@ fn render_item_to_pixmap(
         &item.text,
         item.font_size,
         Some(text_max_w),
-        font_family,
+        appearance.font_family.as_deref(),
     );
 
     if item.style == OverlayStyle::Inplace {
-        let ([bg_r, bg_g, bg_b, bg_a], [fg_r, fg_g, fg_b]) = inplace_palette(item.bg_rgba);
+        let ([bg_r, bg_g, bg_b, bg_a], [fg_r, fg_g, fg_b]) =
+            appearance.resolve_inplace_palette(item.bg_rgba);
         fill_rounded_rect(
             pixmap,
             item.x as f32,
@@ -265,9 +287,12 @@ fn render_item_to_pixmap(
     } else {
         let tx = item.x + pad_x as i32;
         let ty = item.y;
-        let outline = TextColor::rgb(0, 0, 0);
-        for (ox, oy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
-            render_text_glyphs(pixmap, font_system, swash_cache, &buf, tx + ox, ty + oy, outline);
+        let ([fg_r, fg_g, fg_b], [out_r, out_g, out_b, out_a]) = appearance.resolve_above_colors();
+        if out_a > 0 {
+            let outline = TextColor::rgba(out_r, out_g, out_b, out_a);
+            for (ox, oy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                render_text_glyphs(pixmap, font_system, swash_cache, &buf, tx + ox, ty + oy, outline);
+            }
         }
         render_text_glyphs(
             pixmap,
@@ -276,7 +301,7 @@ fn render_item_to_pixmap(
             &buf,
             tx,
             ty,
-            TextColor::rgb(255, 255, 255),
+            TextColor::rgb(fg_r, fg_g, fg_b),
         );
     }
 }
@@ -376,12 +401,12 @@ pub struct WaylandLayerOverlay {
     mon_w: i32,
     mon_h: i32,
     font_system: FontSystem,
-    font_family: Option<String>,
+    appearance: OverlayAppearance,
     worker: Option<JoinHandle<()>>,
 }
 
 impl WaylandLayerOverlay {
-    pub fn new(mon_w: u32, mon_h: u32, font_family: Option<String>) -> Result<Self> {
+    pub fn new(mon_w: u32, mon_h: u32, appearance: OverlayAppearance) -> Result<Self> {
         let conn = Connection::connect_to_env()
             .map_err(|e| WaytransError::Overlay(format!("Wayland connection failed: {e}")))?;
         let (globals, mut event_queue) = registry_queue_init(&conn)
@@ -428,7 +453,7 @@ impl WaylandLayerOverlay {
             current_items: Vec::new(),
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
-            font_family: font_family.clone(),
+            appearance: appearance.clone(),
         };
 
         // Wait for initial configure so surface is immediately drawable
@@ -469,7 +494,7 @@ impl WaylandLayerOverlay {
             mon_w: mon_w as i32,
             mon_h: mon_h as i32,
             font_system: FontSystem::new(),
-            font_family,
+            appearance,
             worker: Some(worker),
         })
     }
@@ -485,8 +510,8 @@ impl OverlayRenderer for WaylandLayerOverlay {
     ) -> Result<Vec<Rect>> {
         let items_snapshot = items.to_vec();
         for item in items.iter_mut() {
-            let font_px = item.font_size as f32 * 1.15;
-            let font_name = self.font_family.as_deref();
+            let font_px = self.appearance.scaled_font_px(item.font_size);
+            let font_name = self.appearance.font_family.as_deref();
             let (_, nat_w, nat_h) =
                 measure_text(&mut self.font_system, &item.trans, font_px, None, font_name);
             let avail_w = (self.mon_w - item.pos_x - 10).max(80);
@@ -587,7 +612,7 @@ impl OverlayRenderer for WaylandLayerOverlay {
                 y: item.pos_y,
                 w: item.actual_w,
                 h: item.est_height,
-                font_size: item.font_size as f32 * 1.15,
+                font_size: self.appearance.scaled_font_px(item.font_size),
                 text: item.trans.clone(),
                 style,
                 bg_rgba: item.bg_rgba,
@@ -636,6 +661,8 @@ impl Drop for WaylandLayerOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+    use waytrans_core::ContrastMode;
 
     #[test]
     fn selects_contrasting_text_for_sampled_backgrounds() {
@@ -647,6 +674,61 @@ mod tests {
         assert_eq!(
             inplace_palette(Some([20, 24, 34, 240])),
             ([20, 24, 34, 240], [245, 247, 255])
+        );
+    }
+
+    #[test]
+    fn renders_custom_appearance_and_stays_under_15ms_per_update() {
+        let appearance = OverlayAppearance {
+            font_family: None,
+            font_scale: 1.2,
+            outline_color: [16, 24, 48, 255],
+            contrast: ContrastMode::High,
+        };
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let items = vec![
+            PreparedDraw {
+                x: 120,
+                y: 820,
+                w: 760,
+                h: 64,
+                font_size: appearance.scaled_font_px(20),
+                text: "We should head back before sunset.".to_string(),
+                style: OverlayStyle::Inplace,
+                bg_rgba: Some([118, 120, 124, 240]),
+            },
+            PreparedDraw {
+                x: 120,
+                y: 740,
+                w: 520,
+                h: 48,
+                font_size: appearance.scaled_font_px(18),
+                text: "Let's check the courtyard first.".to_string(),
+                style: OverlayStyle::Above,
+                bg_rgba: None,
+            },
+        ];
+
+        // Warm up font cache on first call, then measure steady-state rasterization.
+        let mut warmup = Pixmap::new(1920, 1080).unwrap();
+        for item in &items {
+            render_item_to_pixmap(&mut warmup, &mut font_system, &mut swash_cache, item, &appearance);
+        }
+
+        let mut pixmap = Pixmap::new(1920, 1080).unwrap();
+        let start = Instant::now();
+        for item in &items {
+            render_item_to_pixmap(&mut pixmap, &mut font_system, &mut swash_cache, item, &appearance);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            pixmap.data().iter().any(|&b| b != 0),
+            "rasterization should draw visible subtitle pixels"
+        );
+        assert!(
+            elapsed_ms < 15.0,
+            "overlay rasterization took {elapsed_ms:.2} ms (budget < 15 ms)"
         );
     }
 }

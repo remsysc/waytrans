@@ -13,7 +13,10 @@ The table below covers every documentation, specification, and website page in t
 | [docs/README.md](README.md) | Reference | Documentation map, crate inventory, and stale-doc audit | Current |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Explanation | System architecture, trait boundaries, threads, and Mermaid diagrams | Current |
 | [docs/FEATURES.md](FEATURES.md) | Reference | Execution modes, feature behavior, CLI flags, env vars, and local files | Current |
+| [docs/PRD.md](PRD.md) | Specification | Game HUD Mode requirements, observable behavior, and verification gates | Current |
 | [docs/UPGRADE_PLAN.md](UPGRADE_PLAN.md) | Plan | Phased Linux Wayland and Windows architecture upgrade PR checklist | Current |
+| [docs/versioning.md](versioning.md) | Reference | SemVer policy, build stamp, and release bump workflow | Current |
+| [CHANGELOG.md](../CHANGELOG.md) | Reference | Audited release history across Python v0 and Rust v2 milestones | Current |
 | [.agents/skills/validate-waytrans/SKILL.md](../.agents/skills/validate-waytrans/SKILL.md) | Skill | Workspace validation gates and rerunnable check script | Current |
 | [.agents/skills/verify-waytrans/SKILL.md](../.agents/skills/verify-waytrans/SKILL.md) | Skill | User-facing CLI, live HUD, mock LLM, and OCR fixture verification harness | Current |
 | [packages/website/README.md](../packages/website/README.md) | Reference | Astro website structure, components, and build commands | Partially stale (lists Node.js 18+ vs `>=22.12.0` in `package.json`) |

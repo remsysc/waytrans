@@ -9,33 +9,29 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
-use tracing::{info, warn};
-use waytrans_core::diff::{
-    border_ring_signature, compute_image_signature, has_significant_change, region_patch_signature,
-    sample_local_background_rgba,
-};
-use waytrans_core::layout::compute_smart_placement;
-use waytrans_core::live::{
-    LiveLoopState, PendingTranslationBlock, TranslationRequest, TranslationWorker,
-};
-use waytrans_core::tracking::{
-    same_row_superset, StableReadTracker, StickySubtitle, SubtitleReconciler,
-};
+use tracing::info;
+use waytrans_core::live::{LiveSession, LiveSessionConfig};
 use waytrans_core::translator::{
-    detect_block_roles_and_speakers, detect_local_ollama_model, find_profile_for_window,
-    unload_local_ollama_model, TranslatorService,
+    detect_local_ollama_model, find_profile_for_window, unload_local_ollama_model,
+    TranslatorService,
 };
 use waytrans_core::{
-    boxes_overlap, significant_overlap, DialogueBlock, DialogueTurn, Engine, Frame, OverlayItem,
-    OverlayRenderer, OverlayStyle, Rect, ScreenCapture,
+    load_appearance_config, AppearanceOverrides, ContrastMode, Engine, OverlayAppearance,
+    OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture,
 };
-use waytrans_ocr::{read_blocks_from_frame, setup_japanese_models, TesseractOcr};
+use waytrans_ocr::{read_blocks_from_frame, setup_japanese_models, DynamicOcr, OcrBackendKind};
 
 #[cfg(target_os = "linux")]
 use waytrans_wayland::{
-    check_capture_dependencies, copy_to_clipboard, get_active_monitor_geometry,
-    get_active_window_identity, notify_fallback, select_region_slurp, GrimCapture,
-    WaylandLayerOverlay,
+    check_slurp_dependency, copy_to_clipboard, get_active_monitor_geometry,
+    get_active_window_identity, notify_fallback, select_region_slurp, CaptureBackendPreference,
+    GrimCapture, WaylandCapture, WaylandLayerOverlay,
+};
+
+#[cfg(target_os = "windows")]
+use waytrans_windows::{
+    copy_to_clipboard, get_active_monitor_geometry, get_active_window_identity, notify_fallback,
+    signal_stop_live, WindowsCapture, WindowsLiveInstance, WindowsOverlay,
 };
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -56,6 +52,58 @@ enum CliEngine {
     Google,
     Openai,
     Gemini,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliCaptureBackend {
+    Auto,
+    Portal,
+    Grim,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliContrast {
+    Auto,
+    High,
+    Light,
+    Dark,
+}
+
+impl From<CliContrast> for ContrastMode {
+    fn from(c: CliContrast) -> Self {
+        match c {
+            CliContrast::Auto => ContrastMode::Auto,
+            CliContrast::High => ContrastMode::High,
+            CliContrast::Light => ContrastMode::Light,
+            CliContrast::Dark => ContrastMode::Dark,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliOcrEngine {
+    Tesseract,
+    Onnx,
+}
+
+impl From<CliOcrEngine> for OcrBackendKind {
+    fn from(e: CliOcrEngine) -> Self {
+        match e {
+            CliOcrEngine::Tesseract => OcrBackendKind::Tesseract,
+            CliOcrEngine::Onnx => OcrBackendKind::Onnx,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<CliCaptureBackend> for CaptureBackendPreference {
+    fn from(b: CliCaptureBackend) -> Self {
+        match b {
+            CliCaptureBackend::Auto => CaptureBackendPreference::Auto,
+            CliCaptureBackend::Portal => CaptureBackendPreference::Portal,
+            CliCaptureBackend::Grim => CaptureBackendPreference::Grim,
+        }
+    }
 }
 
 impl From<CliStyle> for OverlayStyle {
@@ -179,10 +227,64 @@ struct Args {
 
     #[arg(
         long,
+        env = "WAYTRANS_FONT_SCALE",
+        help = "Subtitle font size multiplier (0.5 to 2.5)"
+    )]
+    font_scale: Option<f32>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_OUTLINE_COLOR",
+        help = "Subtitle outline color in #RRGGBB or #RRGGBBAA hex"
+    )]
+    outline_color: Option<String>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_CONTRAST",
+        value_enum,
+        help = "Subtitle contrast mode ('auto', 'high', 'light', or 'dark')"
+    )]
+    contrast: Option<CliContrast>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_CONFIG",
+        help = "Path to JSON appearance config file (default: ~/.config/waytrans/config.json)"
+    )]
+    config: Option<PathBuf>,
+
+    #[arg(
+        long,
         env = "WAYTRANS_PROFILE",
         help = "Glossary profile name loaded from ~/.config/waytrans/profiles/<name>.json"
     )]
     profile: Option<String>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_CAPTURE_BACKEND",
+        value_enum,
+        default_value_t = CliCaptureBackend::Auto,
+        help = "Wayland live capture backend ('auto', 'portal', or 'grim')"
+    )]
+    capture_backend: CliCaptureBackend,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_OCR_ENGINE",
+        value_enum,
+        default_value_t = CliOcrEngine::Tesseract,
+        help = "OCR backend engine ('tesseract' or 'onnx')"
+    )]
+    ocr_engine: CliOcrEngine,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_ONNX_MODEL_DIR",
+        help = "Directory containing ONNX OCR models (det.onnx, rec.onnx, dict.txt)"
+    )]
+    onnx_model_dir: Option<PathBuf>,
 
     /// Disable system tray icon in live mode
     #[arg(long)]
@@ -296,129 +398,6 @@ fn stop_live() -> bool {
     true
 }
 
-fn intrusion_signature(
-    style: OverlayStyle,
-    sticky: &[StickySubtitle],
-    raw_blocks: &[DialogueBlock],
-) -> String {
-    if style != OverlayStyle::Inplace || sticky.is_empty() || raw_blocks.is_empty() {
-        return String::new();
-    }
-    let mut hits = Vec::new();
-    for rb in raw_blocks {
-        for s in sticky {
-            let horiz_reach = if s.src_rect.height() >= 28 { 500 } else { 180 };
-            if rb.top < s.src_rect.bottom + 12
-                && rb.bottom > s.src_rect.top - 12
-                && rb.left <= s.src_rect.right + horiz_reach
-                && rb.right >= s.src_rect.left - 80
-            {
-                hits.push(format!(
-                    "{}@{},{}",
-                    rb.combined_text.trim(),
-                    rb.left / 16,
-                    rb.top / 16
-                ));
-                break;
-            }
-        }
-    }
-    hits.join("|")
-}
-
-fn inplace_border_unchanged(
-    frame: &Frame,
-    sub: &StickySubtitle,
-    active_masks: &[Rect],
-) -> bool {
-    let Some(ref prev_sig) = sub.border_sig else {
-        return false;
-    };
-    let Some(curr_sig) = border_ring_signature(frame, sub.src_rect, 20, active_masks) else {
-        return false;
-    };
-    !has_significant_change(prev_sig, &curr_sig, 420, 14, 8)
-}
-
-fn source_patch_unchanged(frame: &Frame, sub: &StickySubtitle) -> bool {
-    let Some(ref prev_sig) = sub.src_patch_sig else {
-        return false;
-    };
-    let Some(curr_sig) = region_patch_signature(frame, sub.src_rect) else {
-        return false;
-    };
-    !has_significant_change(prev_sig, &curr_sig, 200, 12, 6)
-}
-
-fn capture_unmasked_inplace_frame(
-    capture: &mut dyn ScreenCapture,
-    overlay: &mut dyn OverlayRenderer,
-    sticky: &[StickySubtitle],
-) -> Option<Frame> {
-    if sticky.is_empty() {
-        return capture.capture().ok();
-    }
-    let frame_before = capture.capture().ok()?;
-    let pre_sigs: Vec<(&StickySubtitle, Vec<u8>)> = sticky
-        .iter()
-        .filter_map(|s| region_patch_signature(&frame_before, s.src_rect).map(|sig| (s, sig)))
-        .collect();
-
-    let _ = overlay.set_visible(false);
-    let mut revealed_frame: Option<Frame> = None;
-    for _ in 0..2 {
-        thread::sleep(Duration::from_millis(25));
-        let Ok(candidate) = capture.capture() else {
-            continue;
-        };
-        if pre_sigs.is_empty()
-            || pre_sigs.iter().any(|(s, pre_sig)| {
-                region_patch_signature(&candidate, s.src_rect)
-                    .map(|curr| has_significant_change(pre_sig, &curr, 120, 8, 3))
-                    .unwrap_or(false)
-            })
-        {
-            revealed_frame = Some(candidate);
-            break;
-        }
-    }
-    let _ = overlay.set_visible(true);
-    revealed_frame
-}
-
-fn push_dialogue_history(
-    dialogue_history: &mut Vec<DialogueTurn>,
-    context_blocks: &[DialogueBlock],
-    all_translated: &[String],
-    viewport_height: i32,
-) {
-    let metas = detect_block_roles_and_speakers(context_blocks, viewport_height);
-    for (meta, tr) in metas.iter().zip(all_translated.iter()) {
-        if meta.role == "speaker" || meta.text.chars().count() < 4 || tr.trim().is_empty() {
-            continue;
-        }
-        let already_last = dialogue_history
-            .last()
-            .map(|h| h.source == meta.text)
-            .unwrap_or(false);
-        let in_recent = dialogue_history
-            .iter()
-            .rev()
-            .take(3)
-            .any(|h| h.source == meta.text);
-        if !already_last && !in_recent {
-            dialogue_history.push(DialogueTurn {
-                speaker: meta.speaker.clone(),
-                source: meta.text.clone(),
-                translation: tr.trim().to_string(),
-            });
-        }
-    }
-    if dialogue_history.len() > 10 {
-        let drop_n = dialogue_history.len() - 10;
-        dialogue_history.drain(0..drop_n);
-    }
-}
 
 #[cfg(target_os = "linux")]
 fn run_live_loop(args: &Args) -> i32 {
@@ -438,14 +417,17 @@ fn run_live_loop(args: &Args) -> i32 {
     let _ = fs::write(&pid_path, std::process::id().to_string());
 
     let use_fullscreen = !args.region;
-    if let Err(e) = check_capture_dependencies(!use_fullscreen) {
-        notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
-        let _ = fs::remove_file(&pid_path);
-        return 1;
+    if !use_fullscreen {
+        if let Err(e) = check_slurp_dependency() {
+            notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(&pid_path);
+            return 1;
+        }
     }
 
-    let ocr = TesseractOcr::new(true, true);
+    let ocr = DynamicOcr::new(args.ocr_engine.into(), true, true, args.onnx_model_dir.clone());
     if let Err(e) = ocr.check_available() {
+        eprintln!("OCR engine '{}' unavailable: {e}", ocr.backend_name());
         notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
         let _ = fs::remove_file(&pid_path);
         return 1;
@@ -495,16 +477,49 @@ fn run_live_loop(args: &Args) -> i32 {
         OverlayStyle::Above => "above original text (learning mode)",
         OverlayStyle::Inplace => "in-place overlay",
     };
+    let capture = match WaylandCapture::open(
+        args.capture_backend.into(),
+        scan_x,
+        scan_y,
+        scan_w,
+        scan_h,
+        mon_x,
+        mon_y,
+        mon_w,
+        mon_h,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            notify_fallback("Capture Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(&pid_path);
+            return 1;
+        }
+    };
+    let capture_backend_name = capture.backend_name();
+    info!(
+        "Live capture backend: {} (captures_own_overlay={})",
+        capture_backend_name,
+        capture.captures_own_overlay()
+    );
+
     notify_fallback(
         "Game HUD Mode Active",
         &format!(
-            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc}].\nPress Super+Alt+L to stop."
+            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
         ),
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
 
-    let mut capture = GrimCapture::new(scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h);
-    let mut overlay = match WaylandLayerOverlay::new(mon_w, mon_h, args.font_family.clone()) {
+    let appearance = match resolve_overlay_appearance(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Appearance config error: {e}");
+            notify_fallback("Config Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(&pid_path);
+            return 1;
+        }
+    };
+    let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
         Ok(o) => o,
         Err(e) => {
             notify_fallback("Overlay Error", &e.to_string(), "waytrans");
@@ -533,7 +548,6 @@ fn run_live_loop(args: &Args) -> i32 {
         .with_profile(resolved_profile),
     );
     translator.load_persistent_cache();
-    let translation_worker = TranslationWorker::spawn(Arc::clone(&translator));
 
     let running = Arc::new(AtomicBool::new(true));
     {
@@ -561,432 +575,42 @@ fn run_live_loop(args: &Args) -> i32 {
         11
     };
 
-    let mut tracker = StableReadTracker::new(2, 0.85);
-    let reconciler = SubtitleReconciler::new(2);
-    let mut sticky_subtitles: Vec<StickySubtitle> = Vec::new();
-    let mut dialogue_history: Vec<DialogueTurn> = Vec::new();
-    let mut active_mask_rects: Vec<Rect> = Vec::new();
-    let mut last_raw_blocks: Vec<DialogueBlock> = Vec::new();
-    let mut loop_state = LiveLoopState::new(style, Instant::now())
-        .with_captures_own_overlay(capture.captures_own_overlay());
-
-    let scan_offset = (scan_x - mon_x, scan_y - mon_y);
+    let config = LiveSessionConfig::new(
+        args.source.clone(),
+        args.target.clone(),
+        effective_psm,
+        style,
+        base_interval,
+    );
+    let mut session = LiveSession::new(
+        capture,
+        ocr,
+        overlay,
+        Arc::clone(&translator),
+        config,
+        Instant::now(),
+    );
 
     while running.load(Ordering::SeqCst) {
         let is_enabled = tray_state.enabled.load(Ordering::Relaxed);
-        if !is_enabled {
-            if loop_state.pause() {
-                translation_worker.cancel_below(loop_state.scene_gen);
-                let _ = overlay.set_visible(false);
-                if let Some(ref tg) = tray_guard {
-                    tg.refresh();
-                }
-            }
-            thread::sleep(Duration::from_millis(100));
-            continue;
-        } else if loop_state.resume() {
-            let _ = overlay.set_visible(true);
+        if session.set_paused(!is_enabled) {
             if let Some(ref tg) = tray_guard {
                 tg.refresh();
             }
         }
+        if !is_enabled {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
 
         let current_style = *tray_state.style.lock().unwrap();
-        if loop_state.set_style(current_style) {
-            translation_worker.cancel_below(loop_state.scene_gen);
-            sticky_subtitles.clear();
-            active_mask_rects.clear();
-            last_raw_blocks.clear();
-        }
-        let style = loop_state.active_style;
+        session.set_style(current_style);
 
-        let mut applied_async_translation = false;
-        if let Some(resp) = translation_worker.try_recv_latest() {
-            if resp.scene_gen == loop_state.scene_gen && resp.style == style {
-                push_dialogue_history(
-                    &mut dialogue_history,
-                    &resp.context_blocks,
-                    &resp.translations,
-                    resp.viewport_height,
-                );
-                let mut any_failed = false;
-                for pending in resp.new_blocks {
-                    let trans = resp
-                        .context_blocks
-                        .iter()
-                        .zip(resp.translations.iter())
-                        .find(|(cb, _)| {
-                            cb.combined_text == pending.block.combined_text
-                                && cb.top == pending.block.top
-                        })
-                        .map(|(_, tr)| tr.as_str())
-                        .unwrap_or("");
-                    if trans.trim().is_empty() {
-                        any_failed = true;
-                        continue;
-                    }
-                    let (pos_x, pos_y, font_size, max_w, est_h) = compute_smart_placement(
-                        &pending.block,
-                        trans,
-                        mon_w as i32,
-                        mon_h as i32,
-                        scan_offset,
-                        style,
-                    );
-                    sticky_subtitles.retain(|s| {
-                        !significant_overlap(s.src_rect, pending.block.rect(), 0.3)
-                            && !same_row_superset(
-                                s.src_rect,
-                                pending.block.rect(),
-                                &s.source_text,
-                                &pending.block.combined_text,
-                            )
-                    });
-                    sticky_subtitles.push(StickySubtitle {
-                        source_text: pending.block.combined_text.clone(),
-                        trans: trans.to_string(),
-                        src_rect: pending.block.rect(),
-                        pos_x,
-                        pos_y,
-                        font_size,
-                        max_width: max_w,
-                        est_height: est_h,
-                        src_patch_sig: pending.patch_sig,
-                        border_sig: pending.border_sig,
-                        bg_rgba: pending.bg_rgba,
-                        miss_count: 0,
-                    });
-                }
-                loop_state.accept_translation(
-                    resp.scene_gen,
-                    any_failed,
-                    !sticky_subtitles.is_empty(),
-                    Instant::now(),
-                );
-                if !any_failed {
-                    translator.save_persistent_cache();
-                }
-                applied_async_translation = true;
-            }
-        }
-
-        let mut current_masks = if loop_state.should_mask_overlay() {
-            active_mask_rects.clone()
-        } else {
-            Vec::new()
-        };
-        let now = Instant::now();
-        let frame_opt = capture.capture().ok();
-        if frame_opt.is_none() && !applied_async_translation {
-            thread::sleep(loop_state.next_poll_delay(base_interval));
-            continue;
-        }
-
-        let mut frame_changed = false;
-        let mut maybe_frame = frame_opt;
-        if let Some(ref frame) = maybe_frame {
-            let img_sig = compute_image_signature(frame, &current_masks);
-            frame_changed = loop_state
-                .last_img_sig
-                .as_ref()
-                .map(|prev| has_significant_change(prev, &img_sig, 450, 12, 8))
-                .unwrap_or(true);
-            if !frame_changed && !loop_state.must_scan(now) && !applied_async_translation {
-                thread::sleep(loop_state.next_poll_delay(base_interval));
-                continue;
-            }
-            loop_state.last_img_sig = Some(img_sig);
-        }
-
-        let mut attempted_inplace_peek = false;
-        let raw_blocks = if let Some(mut frame) = maybe_frame.take().filter(|_| frame_changed || loop_state.must_scan(now)) {
-            let mut hid_for_inplace = false;
-            if loop_state.should_peek_inplace(!sticky_subtitles.is_empty(), Instant::now())
-                && !sticky_subtitles
-                    .iter()
-                    .all(|s| inplace_border_unchanged(&frame, s, &current_masks))
-            {
-                attempted_inplace_peek = true;
-                if let Some(clean_frame) =
-                    capture_unmasked_inplace_frame(&mut capture, &mut overlay, &sticky_subtitles)
-                {
-                    frame = clean_frame;
-                    hid_for_inplace = true;
-                    current_masks.clear();
-                }
-            }
-
-            let build_ocr_masks = |masks: &[Rect]| -> Vec<Rect> {
-                let mut out = masks.to_vec();
-                if style == OverlayStyle::Inplace && !out.is_empty() {
-                    for s in &sticky_subtitles {
-                        out.push(s.src_rect);
-                    }
-                }
-                out
-            };
-
-            let ocr_masks = if hid_for_inplace {
-                Vec::new()
-            } else {
-                build_ocr_masks(&current_masks)
-            };
-
-            let mut raw_blocks = match read_blocks_from_frame(
-                &ocr,
-                &frame,
-                &args.source,
-                effective_psm,
-                &ocr_masks,
-                30.0,
-                62.0,
-            ) {
-                Ok(b) => b,
-                Err(e) => {
-                    warn!("OCR failed: {e}");
-                    thread::sleep(loop_state.next_poll_delay(base_interval));
-                    continue;
-                }
-            };
-
-            let (mut stable_blocks, mut p_scan) = tracker.update(&raw_blocks, |b| {
-                let txt = b.combined_text.trim();
-                txt.chars().count() >= 4
-                    && translator.is_translation_cached(txt, &args.source, &args.target)
-            });
-
-            let mut rec = reconciler.reconcile(
-                &sticky_subtitles,
-                &raw_blocks,
-                &stable_blocks,
-                if loop_state.should_mask_overlay()
-                    && !hid_for_inplace
-                    && style == OverlayStyle::Inplace
-                {
-                    Some(|s: &StickySubtitle| inplace_border_unchanged(&frame, s, &current_masks))
-                } else {
-                    None
-                },
-                Some(|s: &StickySubtitle| source_patch_unchanged(&frame, s)),
-                Some(|s: &StickySubtitle| region_patch_signature(&frame, s.src_rect)),
-            );
-
-            let intr_sig = intrusion_signature(style, &sticky_subtitles, &raw_blocks);
-            if loop_state.should_mask_overlay()
-                && !hid_for_inplace
-                && !intr_sig.is_empty()
-                && (intr_sig != loop_state.last_intrusion_sig
-                    || Instant::now() >= loop_state.next_inplace_peek_at)
-            {
-                loop_state.last_intrusion_sig = intr_sig;
-                attempted_inplace_peek = true;
-                if let Some(clean_frame) =
-                    capture_unmasked_inplace_frame(&mut capture, &mut overlay, &sticky_subtitles)
-                {
-                    frame = clean_frame;
-                    current_masks.clear();
-                    if let Ok(rb) = read_blocks_from_frame(
-                        &ocr,
-                        &frame,
-                        &args.source,
-                        effective_psm,
-                        &[],
-                        30.0,
-                        62.0,
-                    ) {
-                        raw_blocks = rb;
-                        let (sb, p2) = tracker.update(&raw_blocks, |b| {
-                            let txt = b.combined_text.trim();
-                            txt.chars().count() >= 4
-                                && translator.is_translation_cached(txt, &args.source, &args.target)
-                        });
-                        stable_blocks = sb;
-                        p_scan = p2;
-                        rec = reconciler.reconcile(
-                            &sticky_subtitles,
-                            &raw_blocks,
-                            &stable_blocks,
-                            None::<fn(&StickySubtitle) -> bool>,
-                            Some(|s: &StickySubtitle| source_patch_unchanged(&frame, s)),
-                            Some(|s: &StickySubtitle| region_patch_signature(&frame, s.src_rect)),
-                        );
-                    }
-                }
-            }
-
-            sticky_subtitles = rec.surviving;
-            if rec.removed_any
-                || (sticky_subtitles.is_empty()
-                    && raw_blocks.is_empty()
-                    && loop_state.in_flight_key.is_some())
-            {
-                loop_state.on_scene_cleared();
-                translation_worker.cancel_below(loop_state.scene_gen);
-            }
-
-            if !rec.new_blocks.is_empty() {
-                let request_sig: String = rec
-                    .new_blocks
-                    .iter()
-                    .map(|b| format!("{}@{}", b.combined_text, b.top))
-                    .collect::<Vec<_>>()
-                    .join("|");
-                if let Some(scene_gen) = loop_state.begin_translation(request_sig) {
-                    let context_blocks = if stable_blocks.len() >= rec.new_blocks.len() {
-                        stable_blocks.clone()
-                    } else {
-                        rec.new_blocks.clone()
-                    };
-                    let pending_blocks: Vec<PendingTranslationBlock> = rec
-                        .new_blocks
-                        .iter()
-                        .map(|block| PendingTranslationBlock {
-                            patch_sig: region_patch_signature(&frame, block.rect()),
-                            border_sig: if loop_state.should_mask_overlay()
-                                && style == OverlayStyle::Inplace
-                            {
-                                border_ring_signature(&frame, block.rect(), 20, &[])
-                            } else {
-                                None
-                            },
-                            bg_rgba: sample_local_background_rgba(&frame, block.rect()),
-                            block: block.clone(),
-                        })
-                        .collect();
-                    translation_worker.submit(TranslationRequest {
-                        scene_gen,
-                        context_blocks,
-                        new_blocks: pending_blocks,
-                        viewport_height: scan_h as i32,
-                        dialogue_history: dialogue_history.clone(),
-                        source_lang: args.source.clone(),
-                        target_lang: args.target.clone(),
-                        style,
-                    });
-                }
-            }
-
-            loop_state.update_after_reconcile(
-                p_scan,
-                rec.needs_followup_scan,
-                !sticky_subtitles.is_empty(),
-            );
-            last_raw_blocks = raw_blocks.clone();
-            raw_blocks
-        } else {
-            last_raw_blocks.clone()
-        };
-
-        let mut source_obstacles: Vec<Rect> = sticky_subtitles
-            .iter()
-            .map(|s| {
-                Rect::from_xywh(
-                    scan_offset.0 + s.src_rect.left,
-                    scan_offset.1 + s.src_rect.top,
-                    s.src_rect.width(),
-                    s.src_rect.height(),
-                )
-            })
-            .collect();
-        for rb in &raw_blocks {
-            source_obstacles.push(Rect::from_xywh(
-                scan_offset.0 + rb.left,
-                scan_offset.1 + rb.top,
-                rb.width(),
-                rb.height(),
-            ));
-        }
-
-        let mask_hits_source = style == OverlayStyle::Above
-            && !current_masks.is_empty()
-            && current_masks
-                .iter()
-                .any(|&m| raw_blocks.iter().any(|rb| boxes_overlap(m, rb.rect(), 12)));
-
-        let text_sig: String = sticky_subtitles
-            .iter()
-            .map(|s| format!("{}@{},{}:{}", s.source_text, s.pos_x / 8, s.pos_y / 8, s.trans))
-            .collect::<Vec<_>>()
-            .join("|");
-
-        if text_sig == loop_state.last_text_hash && !mask_hits_source {
-            if attempted_inplace_peek {
-                thread::sleep(Duration::from_millis(85));
-                if let Ok(post_frame) = capture.capture() {
-                    loop_state.last_img_sig =
-                        Some(compute_image_signature(&post_frame, &active_mask_rects));
-                    if style == OverlayStyle::Inplace {
-                        for s in &mut sticky_subtitles {
-                            s.border_sig = border_ring_signature(
-                                &post_frame,
-                                s.src_rect,
-                                20,
-                                &active_mask_rects,
-                            );
-                        }
-                    }
-                }
-                loop_state.record_peek_backoff(Instant::now());
-            }
-            thread::sleep(loop_state.next_poll_delay(base_interval));
-            continue;
-        }
-
-        if mask_hits_source {
-            loop_state.needs_followup_scan = true;
-        }
-        loop_state.last_text_hash = text_sig;
-        loop_state.record_render_committed(Instant::now(), !sticky_subtitles.is_empty());
-
-        let mut items_to_render: Vec<OverlayItem> = sticky_subtitles
-            .iter()
-            .map(|s| OverlayItem {
-                pos_x: s.pos_x,
-                pos_y: s.pos_y,
-                font_size: s.font_size,
-                max_width: s.max_width,
-                est_height: s.est_height,
-                actual_w: s.max_width,
-                trans: s.trans.clone(),
-                src_left_mon: scan_offset.0 + s.src_rect.left,
-                src_w: s.src_rect.width(),
-                src_top_mon: scan_offset.1 + s.src_rect.top,
-                src_bottom_mon: scan_offset.1 + s.src_rect.bottom,
-                bg_rgba: s.bg_rgba,
-            })
-            .collect();
-
-        let prev_mask_count = current_masks.len();
-        if let Ok(new_masks) =
-            overlay.update_subtitles(&mut items_to_render, &source_obstacles, style, scan_offset)
-        {
-            if loop_state.should_mask_overlay() {
-                active_mask_rects = new_masks;
-            }
-        }
-
-        if let Some(settle_delay) = loop_state.post_render_settle_delay() {
-            thread::sleep(settle_delay);
-            if let Ok(post_frame) = capture.capture() {
-                loop_state.last_img_sig =
-                    Some(compute_image_signature(&post_frame, &active_mask_rects));
-                if style == OverlayStyle::Inplace {
-                    for s in &mut sticky_subtitles {
-                        s.border_sig =
-                            border_ring_signature(&post_frame, s.src_rect, 20, &active_mask_rects);
-                    }
-                }
-            }
-            if active_mask_rects.len() < prev_mask_count {
-                loop_state.needs_followup_scan = true;
-            }
-        }
-
-        thread::sleep(loop_state.next_poll_delay(base_interval));
+        let next_delay = session.tick(Instant::now());
+        thread::sleep(next_delay);
     }
 
-    translation_worker.signal_shutdown();
-    overlay.shutdown();
+    session.shutdown();
     translator.save_persistent_cache();
     if engine == Engine::OpenAi {
         unload_local_ollama_model(resolved_api_url.as_deref(), resolved_model.as_deref());
@@ -1018,7 +642,7 @@ fn run_oneshot(args: &Args) -> i32 {
         }
     };
 
-    let ocr = TesseractOcr::new(false, false);
+    let ocr = DynamicOcr::new(args.ocr_engine.into(), false, false, args.onnx_model_dir.clone());
     let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0) {
         Ok(b) => b,
         Err(e) => {
@@ -1074,7 +698,8 @@ fn run_oneshot(args: &Args) -> i32 {
         );
     }
     if !args.no_overlay {
-        if let Ok(mut overlay) = WaylandLayerOverlay::new(mon_w, mon_h, args.font_family.clone()) {
+        let appearance = resolve_overlay_appearance(args).unwrap_or_default();
+        if let Ok(mut overlay) = WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
             let mut items = vec![OverlayItem {
                 pos_x: (rx - mon_x).max(8),
                 pos_y: (ry - mon_y).max(8),
@@ -1101,21 +726,237 @@ fn run_oneshot(args: &Args) -> i32 {
     0
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn stop_live() -> bool {
+    signal_stop_live()
+}
+
+#[cfg(target_os = "windows")]
+fn run_live_loop(args: &Args) -> i32 {
+    let Some(instance) = WindowsLiveInstance::acquire() else {
+        signal_stop_live();
+        println!("Live translation stopped.");
+        return 0;
+    };
+
+    let ocr = DynamicOcr::new(args.ocr_engine.into(), true, true, args.onnx_model_dir.clone());
+    if let Err(e) = ocr.check_available() {
+        notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
+        return 1;
+    }
+
+    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+    let (scan_x, scan_y, scan_w, scan_h) = match args.zone {
+        CliZone::Bottom => {
+            let sh = ((mon_h as f64 * 0.35) as u32).max(1);
+            (mon_x, mon_y + (mon_h - sh) as i32, mon_w, sh)
+        }
+        CliZone::All => (mon_x, mon_y, mon_w, mon_h),
+    };
+
+    let style: OverlayStyle = args.style.into();
+    let (engine, resolved_api_url, resolved_model) =
+        resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
+
+    let capture = match WindowsCapture::new(
+        scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            notify_fallback("Capture Error", &e.to_string(), "waytrans");
+            return 1;
+        }
+    };
+
+    let appearance = match resolve_overlay_appearance(args) {
+        Ok(a) => a,
+        Err(e) => {
+            notify_fallback("Config Error", &e.to_string(), "waytrans");
+            return 1;
+        }
+    };
+    let overlay = match WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, appearance) {
+        Ok(o) => o,
+        Err(e) => {
+            notify_fallback("Overlay Error", &e.to_string(), "waytrans");
+            return 1;
+        }
+    };
+
+    let resolved_profile = args.profile.clone().or_else(|| {
+        get_active_window_identity()
+            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
+    });
+    let translator = Arc::new(
+        TranslatorService::new(
+            engine,
+            resolved_api_url.clone(),
+            resolved_model.clone(),
+            None,
+        )
+        .with_profile(resolved_profile),
+    );
+    translator.load_persistent_cache();
+
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let r = Arc::clone(&running);
+        let _ = ctrlc::set_handler(move || {
+            r.store(false, Ordering::SeqCst);
+        });
+    }
+
+    let tray_state = tray::TrayState {
+        enabled: Arc::new(AtomicBool::new(true)),
+        running: Arc::clone(&running),
+        style: Arc::new(Mutex::new(style)),
+    };
+    let _tray_guard = if !args.no_tray {
+        tray::start_tray(tray_state.clone())
+    } else {
+        None
+    };
+
+    let base_interval = Duration::from_secs_f64(args.interval.max(0.05));
+    let effective_psm = if matches!(args.zone, CliZone::Bottom) { 6 } else { 11 };
+    let config = LiveSessionConfig::new(
+        args.source.clone(),
+        args.target.clone(),
+        effective_psm,
+        style,
+        base_interval,
+    );
+    let mut session = LiveSession::new(
+        capture,
+        ocr,
+        overlay,
+        Arc::clone(&translator),
+        config,
+        Instant::now(),
+    );
+
+    while running.load(Ordering::SeqCst) && !instance.stop_requested() {
+        let is_enabled = tray_state.enabled.load(Ordering::Relaxed);
+        session.set_paused(!is_enabled);
+        if !is_enabled {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let current_style = *tray_state.style.lock().unwrap();
+        session.set_style(current_style);
+        let next_delay = session.tick(Instant::now());
+        thread::sleep(next_delay);
+    }
+
+    session.shutdown();
+    translator.save_persistent_cache();
+    if engine == Engine::OpenAi {
+        unload_local_ollama_model(resolved_api_url.as_deref(), resolved_model.as_deref());
+    }
+    info!("Windows live translation stopped cleanly");
+    0
+}
+
+#[cfg(target_os = "windows")]
+fn run_oneshot(args: &Args) -> i32 {
+    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+    let mut capture = match WindowsCapture::new(mon_x, mon_y, mon_w, mon_h, mon_x, mon_y, mon_w, mon_h) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Capture error: {e}");
+            return 1;
+        }
+    };
+    let frame = match capture.capture() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Capture error: {e}");
+            return 1;
+        }
+    };
+    let ocr = DynamicOcr::new(args.ocr_engine.into(), false, false, args.onnx_model_dir.clone());
+    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("OCR error: {e}");
+            return 1;
+        }
+    };
+    if blocks.is_empty() {
+        return 0;
+    }
+    let source_text: String = blocks
+        .iter()
+        .map(|b| b.combined_text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (engine, resolved_api_url, resolved_model) =
+        resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
+    let translator = TranslatorService::new(engine, resolved_api_url, resolved_model, None);
+    match translator.translate_single(&source_text, &args.source, &args.target) {
+        Ok(translated) if !translated.trim().is_empty() => {
+            if !args.no_clipboard {
+                copy_to_clipboard(&translated);
+            }
+            if !args.no_overlay {
+                let appearance = resolve_overlay_appearance(args).unwrap_or_default();
+                if let Ok(mut overlay) = WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, appearance) {
+                    let mut items = vec![OverlayItem {
+                        pos_x: 32,
+                        pos_y: 32,
+                        font_size: 16,
+                        max_width: mon_w.min(850) as i32,
+                        est_height: 40,
+                        actual_w: mon_w.min(850) as i32,
+                        trans: translated,
+                        src_left_mon: 32,
+                        src_w: mon_w.min(850) as i32,
+                        src_top_mon: 32,
+                        src_bottom_mon: 72,
+                        bg_rgba: None,
+                    }];
+                    let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (0, 0));
+                    let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
+                    thread::sleep(Duration::from_secs(wait_secs));
+                    overlay.shutdown();
+                }
+            }
+            0
+        }
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("Translation error: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn run_live_loop(_args: &Args) -> i32 {
-    eprintln!("Windows live capture/overlay backend is not yet implemented.");
+    eprintln!("Live capture/overlay backend is not yet implemented on this platform.");
     1
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn run_oneshot(_args: &Args) -> i32 {
-    eprintln!("Windows oneshot capture/overlay backend is not yet implemented.");
+    eprintln!("Oneshot capture/overlay backend is not yet implemented on this platform.");
     1
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn stop_live() -> bool {
     false
+}
+
+fn resolve_overlay_appearance(args: &Args) -> waytrans_core::Result<OverlayAppearance> {
+    let file_overrides = load_appearance_config(args.config.as_deref())?;
+    let cli_overrides = AppearanceOverrides {
+        font_family: args.font_family.clone(),
+        font_scale: args.font_scale,
+        outline_color: args.outline_color.clone(),
+        contrast: args.contrast.map(Into::into),
+    };
+    OverlayAppearance::resolve(file_overrides.as_ref(), &cli_overrides)
 }
 
 fn main() {
@@ -1164,4 +1005,23 @@ fn main() {
         run_oneshot(&args)
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_capture_backend_flag_with_auto_default() {
+        let default_args = Args::try_parse_from(["waytrans", "--live"]).unwrap();
+        assert_eq!(default_args.capture_backend, CliCaptureBackend::Auto);
+
+        let portal_args =
+            Args::try_parse_from(["waytrans", "--live", "--capture-backend", "portal"]).unwrap();
+        assert_eq!(portal_args.capture_backend, CliCaptureBackend::Portal);
+
+        let grim_args =
+            Args::try_parse_from(["waytrans", "--live", "--capture-backend", "grim"]).unwrap();
+        assert_eq!(grim_args.capture_backend, CliCaptureBackend::Grim);
+    }
 }

@@ -1,6 +1,6 @@
 # Waytrans architecture
 
-`waytrans` separates platform-agnostic OCR, image processing, layout, tracking, and translation logic from OS capture and overlay backends. The codebase is organized as a five-crate Rust workspace (`edition = "2021"`, `version = "1.0.0-alpha.1"`) in [Cargo.toml](../Cargo.toml).
+`waytrans` separates platform-agnostic OCR, image processing, layout, tracking, and translation logic from OS capture and overlay backends. The codebase is organized as a five-crate Rust workspace (`edition = "2021"`, `version = "1.0.0-alpha.2"`) in [Cargo.toml](../Cargo.toml).
 
 ## Workspace boundaries and core traits
 

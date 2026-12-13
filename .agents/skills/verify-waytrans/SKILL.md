@@ -21,7 +21,7 @@ export WAYTRANS_VERIFY_EVIDENCE_DIR="/tmp/waytrans-evidence-$RUN_ID"
 ./.agents/skills/verify-waytrans/scripts/control-waytrans.sh build
 ```
 
-For short-lived CLI checks, `control-waytrans.sh run-cli` launches `target/debug/waytrans` with `XDG_CACHE_HOME=$WAYTRANS_VERIFY_RUN_DIR/cache` and `XDG_CONFIG_HOME=$WAYTRANS_VERIFY_RUN_DIR/config`. For live HUD runs, `control-waytrans.sh start-live` starts `waytrans --live --no-tray -V` in the background and waits until `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` exists and matches the spawned PID.
+For short-lived CLI checks, `control-waytrans.sh run-cli` launches `target/debug/waytrans` with `XDG_CACHE_HOME=$WAYTRANS_VERIFY_RUN_DIR/cache` and `XDG_CONFIG_HOME=$WAYTRANS_VERIFY_RUN_DIR/config`. For live HUD runs, `control-waytrans.sh start-live` starts `waytrans --live --no-tray -V` in the background with `WAYTRANS_CAPTURE_BACKEND=grim` by default (so isolated runs do not trigger an interactive XDG Desktop Portal ScreenCast picker; explicit `--capture-backend` flags or `WAYTRANS_CAPTURE_BACKEND` overrides still win) and waits until `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` exists and matches the spawned PID.
 
 ## Doctor
 
