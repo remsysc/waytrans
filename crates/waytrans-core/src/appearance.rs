@@ -9,7 +9,7 @@ pub const MIN_FONT_SCALE: f32 = 0.5;
 pub const MAX_FONT_SCALE: f32 = 2.5;
 pub const DEFAULT_FONT_SCALE: f32 = 1.0;
 pub const DEFAULT_OUTLINE_COLOR: [u8; 4] = [0, 0, 0, 255];
-pub const DEFAULT_INPLACE_BG: [u8; 4] = [14, 15, 22, 245];
+pub const DEFAULT_INPLACE_BG: [u8; 4] = [14, 15, 22, 255];
 pub const LIGHT_FG: [u8; 3] = [245, 247, 255];
 pub const DARK_FG: [u8; 3] = [18, 20, 28];
 
@@ -205,9 +205,11 @@ impl OverlayAppearance {
         (base_font_size.max(8) as f32 * 1.15 * self.font_scale).clamp(10.0, 96.0)
     }
 
-    /// Select pill background RGBA and foreground RGB according to `self.contrast`.
+    /// Select opaque replacement background RGBA and contrasting foreground RGB.
     pub fn resolve_inplace_palette(&self, bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
         let mut bg = bg_rgba.unwrap_or(DEFAULT_INPLACE_BG);
+        // Always render in-place replacement patches at 100% opacity so original text never ghosts through.
+        bg[3] = 255;
         let bg_rgb = [bg[0], bg[1], bg[2]];
         let light_ratio = contrast_ratio(bg_rgb, LIGHT_FG);
         let dark_ratio = contrast_ratio(bg_rgb, DARK_FG);
@@ -222,30 +224,29 @@ impl OverlayAppearance {
                 (bg, fg)
             }
             ContrastMode::High => {
-                // Guarantee WCAG AAA (>= 7.0) by snapping low-contrast midtones to a solid dark/light pill.
+                // Guarantee WCAG AAA (>= 7.0) by snapping low-contrast midtones to a solid dark/light patch.
                 let (best_fg, best_ratio) = if dark_ratio > light_ratio {
                     (DARK_FG, dark_ratio)
                 } else {
                     (LIGHT_FG, light_ratio)
                 };
                 if best_ratio >= 7.0 {
-                    bg[3] = bg[3].max(245);
                     (bg, best_fg)
                 } else if dark_ratio > light_ratio {
-                    ([245, 246, 250, 252], [10, 12, 18])
+                    ([245, 246, 250, 255], [10, 12, 18])
                 } else {
-                    ([10, 12, 18, 252], [255, 255, 255])
+                    ([10, 12, 18, 255], [255, 255, 255])
                 }
             }
             ContrastMode::Light => {
                 if light_ratio < 4.5 {
-                    bg = [14, 15, 22, bg[3].max(245)];
+                    bg = [14, 15, 22, 255];
                 }
                 (bg, [255, 255, 255])
             }
             ContrastMode::Dark => {
                 if dark_ratio < 4.5 {
-                    bg = [242, 244, 248, bg[3].max(245)];
+                    bg = [242, 244, 248, 255];
                 }
                 (bg, [16, 18, 24])
             }
@@ -309,9 +310,11 @@ mod tests {
     #[test]
     fn selects_high_contrast_text_on_dark_light_and_midtone_scenes() {
         let auto = OverlayAppearance::default();
-        let (_, dark_scene_fg) = auto.resolve_inplace_palette(Some([16, 18, 28, 240]));
+        let (dark_bg, dark_scene_fg) = auto.resolve_inplace_palette(Some([16, 18, 28, 200]));
+        assert_eq!(dark_bg[3], 255);
         assert_eq!(dark_scene_fg, LIGHT_FG);
-        let (_, light_scene_fg) = auto.resolve_inplace_palette(Some([238, 240, 245, 240]));
+        let (light_bg, light_scene_fg) = auto.resolve_inplace_palette(Some([238, 240, 245, 200]));
+        assert_eq!(light_bg[3], 255);
         assert_eq!(light_scene_fg, DARK_FG);
 
         let high = OverlayAppearance {
@@ -319,6 +322,7 @@ mod tests {
             ..Default::default()
         };
         let (mid_bg, mid_fg) = high.resolve_inplace_palette(Some([120, 120, 120, 200]));
+        assert_eq!(mid_bg[3], 255);
         assert!(
             contrast_ratio([mid_bg[0], mid_bg[1], mid_bg[2]], mid_fg) >= 7.0,
             "high contrast mode must achieve >= 7.0 contrast ratio"

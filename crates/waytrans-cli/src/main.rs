@@ -10,14 +10,16 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use tracing::info;
+use waytrans_core::diff::sample_local_background_rgba;
+use waytrans_core::layout::compute_smart_placement;
 use waytrans_core::live::{LiveSession, LiveSessionConfig};
 use waytrans_core::translator::{
     detect_local_ollama_model, find_profile_for_window, unload_local_ollama_model,
     TranslatorService,
 };
 use waytrans_core::{
-    load_appearance_config, AppearanceOverrides, ContrastMode, Engine, OverlayAppearance,
-    OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture,
+    load_appearance_config, AppearanceOverrides, ContrastMode, DialogueBlock, Engine, Frame,
+    OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture,
 };
 use waytrans_ocr::{read_blocks_from_frame, setup_japanese_models, DynamicOcr, OcrBackendKind};
 
@@ -674,16 +676,27 @@ fn run_oneshot(args: &Args) -> i32 {
         None,
     )
     .with_profile(resolved_profile);
-    let translated = match translator.translate_single(&source_text, &args.source, &args.target) {
-        Ok(t) if !t.trim().is_empty() => t,
-        Ok(_) => {
-            notify_fallback(&source_text, "Translation returned empty result.", "waytrans");
-            return 0;
-        }
-        Err(e) => {
-            eprintln!("Translation error: {e}");
-            notify_fallback("Translation Error", &e.to_string(), "waytrans");
-            return 1;
+    let translations =
+        translator.translate_contextual_blocks(&blocks, rh as i32, &[], &args.source, &args.target);
+    let translated_lines: Vec<&str> = translations
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let translated = if !translated_lines.is_empty() {
+        translated_lines.join("\n")
+    } else {
+        match translator.translate_single(&source_text, &args.source, &args.target) {
+            Ok(t) if !t.trim().is_empty() => t,
+            Ok(_) => {
+                notify_fallback(&source_text, "Translation returned empty result.", "waytrans");
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("Translation error: {e}");
+                notify_fallback("Translation Error", &e.to_string(), "waytrans");
+                return 1;
+            }
         }
     };
 
@@ -700,21 +713,17 @@ fn run_oneshot(args: &Args) -> i32 {
     if !args.no_overlay {
         let appearance = resolve_overlay_appearance(args).unwrap_or_default();
         if let Ok(mut overlay) = WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
-            let mut items = vec![OverlayItem {
-                pos_x: (rx - mon_x).max(8),
-                pos_y: (ry - mon_y).max(8),
-                font_size: 16,
-                max_width: rw.min(850) as i32,
-                est_height: 40,
-                actual_w: rw.min(850) as i32,
-                trans: translated,
-                src_left_mon: rx - mon_x,
-                src_w: rw as i32,
-                src_top_mon: ry - mon_y,
-                src_bottom_mon: (ry - mon_y) + rh as i32,
-                bg_rgba: None,
-            }];
-            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (rx - mon_x, ry - mon_y));
+            let scan_offset = (rx - mon_x, ry - mon_y);
+            let mut items = build_oneshot_overlay_items(
+                &frame,
+                &blocks,
+                &translations,
+                &translated,
+                mon_w as i32,
+                mon_h as i32,
+                scan_offset,
+            );
+            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, scan_offset);
             let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
             thread::sleep(Duration::from_secs(wait_secs));
             overlay.shutdown();
@@ -890,45 +899,60 @@ fn run_oneshot(args: &Args) -> i32 {
         .map(|b| b.combined_text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    let resolved_profile = args.profile.clone().or_else(|| {
+        get_active_window_identity()
+            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
+    });
     let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
-    let translator = TranslatorService::new(engine, resolved_api_url, resolved_model, None);
-    match translator.translate_single(&source_text, &args.source, &args.target) {
-        Ok(translated) if !translated.trim().is_empty() => {
-            if !args.no_clipboard {
-                copy_to_clipboard(&translated);
+    let translator = TranslatorService::new(engine, resolved_api_url, resolved_model, None)
+        .with_profile(resolved_profile);
+    let translations = translator.translate_contextual_blocks(
+        &blocks,
+        frame.height as i32,
+        &[],
+        &args.source,
+        &args.target,
+    );
+    let translated_lines: Vec<&str> = translations
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let translated = if !translated_lines.is_empty() {
+        translated_lines.join("\n")
+    } else {
+        match translator.translate_single(&source_text, &args.source, &args.target) {
+            Ok(t) if !t.trim().is_empty() => t,
+            Ok(_) => return 0,
+            Err(e) => {
+                eprintln!("Translation error: {e}");
+                return 1;
             }
-            if !args.no_overlay {
-                let appearance = resolve_overlay_appearance(args).unwrap_or_default();
-                if let Ok(mut overlay) = WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, appearance) {
-                    let mut items = vec![OverlayItem {
-                        pos_x: 32,
-                        pos_y: 32,
-                        font_size: 16,
-                        max_width: mon_w.min(850) as i32,
-                        est_height: 40,
-                        actual_w: mon_w.min(850) as i32,
-                        trans: translated,
-                        src_left_mon: 32,
-                        src_w: mon_w.min(850) as i32,
-                        src_top_mon: 32,
-                        src_bottom_mon: 72,
-                        bg_rgba: None,
-                    }];
-                    let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (0, 0));
-                    let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
-                    thread::sleep(Duration::from_secs(wait_secs));
-                    overlay.shutdown();
-                }
-            }
-            0
         }
-        Ok(_) => 0,
-        Err(e) => {
-            eprintln!("Translation error: {e}");
-            1
+    };
+    if !args.no_clipboard {
+        copy_to_clipboard(&translated);
+    }
+    if !args.no_overlay {
+        let appearance = resolve_overlay_appearance(args).unwrap_or_default();
+        if let Ok(mut overlay) = WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, appearance) {
+            let mut items = build_oneshot_overlay_items(
+                &frame,
+                &blocks,
+                &translations,
+                &translated,
+                mon_w as i32,
+                mon_h as i32,
+                (0, 0),
+            );
+            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (0, 0));
+            let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
+            thread::sleep(Duration::from_secs(wait_secs));
+            overlay.shutdown();
         }
     }
+    0
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -946,6 +970,67 @@ fn run_oneshot(_args: &Args) -> i32 {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn stop_live() -> bool {
     false
+}
+
+fn build_oneshot_overlay_items(
+    frame: &Frame,
+    blocks: &[DialogueBlock],
+    translations: &[String],
+    fallback_translation: &str,
+    mon_w: i32,
+    mon_h: i32,
+    scan_offset: (i32, i32),
+) -> Vec<OverlayItem> {
+    let mut items = Vec::new();
+    for (block, trans) in blocks.iter().zip(translations.iter()) {
+        let trimmed = trans.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
+            block,
+            trimmed,
+            mon_w,
+            mon_h,
+            scan_offset,
+            OverlayStyle::Inplace,
+        );
+        items.push(OverlayItem {
+            pos_x,
+            pos_y,
+            font_size,
+            max_width,
+            est_height,
+            actual_w: 0,
+            trans: trimmed.to_string(),
+            src_left_mon: scan_offset.0 + block.left,
+            src_w: block.width(),
+            src_top_mon: scan_offset.1 + block.top,
+            src_bottom_mon: scan_offset.1 + block.bottom,
+            bg_rgba: sample_local_background_rgba(frame, block.rect()),
+        });
+    }
+    if items.is_empty() && !fallback_translation.trim().is_empty() {
+        let bg = sample_local_background_rgba(
+            frame,
+            waytrans_core::Rect::from_xywh(0, 0, frame.width as i32, frame.height as i32),
+        );
+        items.push(OverlayItem {
+            pos_x: scan_offset.0.max(8),
+            pos_y: scan_offset.1.max(8),
+            font_size: 16,
+            max_width: (frame.width as i32).min(850),
+            est_height: (frame.height as i32).max(40),
+            actual_w: (frame.width as i32).min(850),
+            trans: fallback_translation.trim().to_string(),
+            src_left_mon: scan_offset.0,
+            src_w: frame.width as i32,
+            src_top_mon: scan_offset.1,
+            src_bottom_mon: scan_offset.1 + frame.height as i32,
+            bg_rgba: bg,
+        });
+    }
+    items
 }
 
 fn resolve_overlay_appearance(args: &Args) -> waytrans_core::Result<OverlayAppearance> {

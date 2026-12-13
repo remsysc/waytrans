@@ -27,14 +27,7 @@ pub struct PreparedOverlayItem {
 }
 
 pub fn inplace_palette(bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
-    let bg = bg_rgba.unwrap_or([14, 15, 22, 245]);
-    let luma = (299 * bg[0] as u32 + 587 * bg[1] as u32 + 114 * bg[2] as u32) / 1000;
-    let fg = if luma > 150 {
-        [18, 20, 28]
-    } else {
-        [245, 247, 255]
-    };
-    (bg, fg)
+    OverlayAppearance::default().resolve_inplace_palette(bg_rgba)
 }
 
 #[inline]
@@ -178,7 +171,7 @@ pub fn rasterize_subtitles_bgra(
     };
 
     for item in items {
-        let pad_x = if item.style == OverlayStyle::Inplace { 6.0 } else { 2.0 };
+        let pad_x = if item.style == OverlayStyle::Inplace { 10.0 } else { 2.0 };
         let text_max_w = (item.w as f32 - pad_x * 2.0).max(20.0);
         let (buf, _tw, th) =
             measure_text(font_system, &item.text, item.font_size, Some(text_max_w), font_family);
@@ -191,10 +184,10 @@ pub fn rasterize_subtitles_bgra(
                 item.y as f32,
                 item.w as f32,
                 item.h as f32,
-                4.0,
+                3.0,
                 Color::from_rgba8(bg_r, bg_g, bg_b, bg_a),
             );
-            let text_y = item.y + ((item.h as f32 - th) / 2.0).max(1.0) as i32;
+            let text_y = item.y + ((item.h as f32 - th) / 2.0).max(2.0).round() as i32;
             render_text_glyphs(
                 &mut pixmap,
                 font_system,
@@ -242,35 +235,131 @@ pub fn prepare_layout_items(
     font_family: Option<&str>,
 ) -> (Vec<PreparedOverlayItem>, Vec<Rect>) {
     let items_snapshot = items.to_vec();
-    for item in items.iter_mut() {
-        let font_px = item.font_size as f32 * 1.15;
-        let (_, nat_w, nat_h) = measure_text(font_system, &item.trans, font_px, None, font_family);
-        let avail_w = (mon_w - item.pos_x - 10).max(80);
-        let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
+    let mut resolved_fonts = Vec::with_capacity(items.len());
 
-        let (render_w, measured_h) = if style == OverlayStyle::Inplace {
+    for item in items.iter_mut() {
+        let mut font_px = (item.font_size.max(8) as f32 * 1.15).clamp(10.0, 96.0);
+        let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
+        let src_w = item.src_w.max(0);
+
+        if style == OverlayStyle::Inplace {
+            let pad_x: i32 = 10;
+            let pad_y: i32 = 6;
+            let cover_pad_x = ((src_h as f32 * 0.14).round() as i32).clamp(6, 14);
+            let cover_pad_y = ((src_h as f32 * 0.12).round() as i32).clamp(5, 10);
+
+            let item_x0 = item.src_left_mon;
+            let item_x1 = item_x0 + src_w.max(item.max_width);
+
+            let prev_above_bottom = items_snapshot
+                .iter()
+                .filter(|other| {
+                    other.src_top_mon < item.src_top_mon - 8
+                        && other.src_bottom_mon <= item.src_top_mon + 4
+                        && {
+                            let ox0 = other.src_left_mon;
+                            let ox1 = ox0 + other.src_w.max(other.max_width);
+                            item_x0 < ox1 && ox0 < item_x1
+                        }
+                })
+                .map(|other| other.src_bottom_mon)
+                .max();
+
+            let next_below_top = items_snapshot
+                .iter()
+                .filter(|other| {
+                    other.src_top_mon > item.src_top_mon + 8
+                        && other.src_top_mon >= item.src_bottom_mon - 4
+                        && {
+                            let ox0 = other.src_left_mon;
+                            let ox1 = ox0 + other.src_w.max(other.max_width);
+                            item_x0 < ox1 && ox0 < item_x1
+                        }
+                })
+                .map(|other| other.src_top_mon)
+                .min();
+
+            let prev_left_right = items_snapshot
+                .iter()
+                .filter(|other| {
+                    other.src_top_mon < item.src_bottom_mon + 4
+                        && other.src_bottom_mon > item.src_top_mon - 4
+                        && other.src_left_mon + other.src_w <= item.src_left_mon + 4
+                })
+                .map(|other| other.src_left_mon + other.src_w)
+                .max();
+
+            let mut cover_left = (item.src_left_mon - cover_pad_x).max(4);
+            if let Some(lr) = prev_left_right {
+                cover_left = cover_left.max(lr + 2).min(item.src_left_mon.max(4));
+            }
+            let cover_right = (item.src_left_mon + src_w + cover_pad_x).min(mon_w - 4);
+
+            let mut cover_top = (item.src_top_mon - cover_pad_y).max(4);
+            if let Some(ab) = prev_above_bottom {
+                cover_top = cover_top.max(ab + 2).min(item.src_top_mon.max(4));
+            }
+            let mut cover_bottom = (item.src_bottom_mon + cover_pad_y).min(mon_h - 4);
+            if let Some(nt) = next_below_top {
+                cover_bottom = cover_bottom.min((nt - 2).max(cover_top));
+            }
+
+            let avail_w = (mon_w - cover_left - 4).max(80);
+            let mut probe = item.clone();
+            probe.pos_x = cover_left;
             let col_limit =
-                compute_inplace_wrap_width(item, avail_w, &items_snapshot, source_obstacles);
-            let target_min_w = if item.src_w > 0 {
-                col_limit.min(item.src_w + 6)
+                compute_inplace_wrap_width(&probe, avail_w, &items_snapshot, source_obstacles);
+            let min_cover_w = if src_w > 0 {
+                col_limit.min((cover_right - cover_left).max(src_w))
             } else {
                 0
             };
-            if (nat_w as i32 + 14) > col_limit {
-                let (_, _, wrap_h) = measure_text(
-                    font_system,
-                    &item.trans,
-                    font_px,
-                    Some((col_limit - 12).max(40) as f32),
-                    font_family,
-                );
-                (col_limit, wrap_h as i32 + 6)
-            } else {
-                (avail_w.min(target_min_w.max(nat_w as i32 + 14)), nat_h as i32 + 6)
+            let min_cover_h = (cover_bottom - cover_top).max(0);
+            let max_allowed_h = next_below_top
+                .map(|nt| (nt - cover_top - 2).max(24))
+                .or_else(|| Some((mon_h - cover_top - 4).max(40)));
+
+            let measure_box = |fs: &mut FontSystem, fpx: f32| -> (i32, i32) {
+                let (_, nat_w, nat_h) = measure_text(fs, &item.trans, fpx, None, font_family);
+                if (nat_w as i32 + pad_x * 2) > col_limit {
+                    let (_, _, wrap_h) = measure_text(
+                        fs,
+                        &item.trans,
+                        fpx,
+                        Some((col_limit - pad_x * 2).max(40) as f32),
+                        font_family,
+                    );
+                    (col_limit, wrap_h as i32 + pad_y * 2)
+                } else {
+                    (
+                        avail_w.min(min_cover_w.max(nat_w as i32 + pad_x * 2)),
+                        nat_h as i32 + pad_y * 2,
+                    )
+                }
+            };
+
+            let (mut render_w, mut measured_h) = measure_box(font_system, font_px);
+            if let Some(max_h) = max_allowed_h {
+                while measured_h > max_h && font_px > 12.0 {
+                    font_px = (font_px * 0.9).max(12.0);
+                    let (rw, mh) = measure_box(font_system, font_px);
+                    render_w = rw;
+                    measured_h = mh;
+                }
             }
+
+            let label_h = measured_h.max(min_cover_h);
+            item.est_height = label_h;
+            item.actual_w = render_w;
+            item.pos_x = cover_left.clamp(4, (mon_w - render_w - 4).max(4));
+            item.pos_y = cover_top.clamp(4, (mon_h - label_h - 4).max(4));
+            resolved_fonts.push(font_px);
         } else {
+            let (_, nat_w, nat_h) =
+                measure_text(font_system, &item.trans, font_px, None, font_family);
+            let avail_w = (mon_w - item.pos_x - 10).max(80);
             let rw = avail_w.min(item.max_width.max(nat_w as i32 + 6));
-            if (nat_w as i32 + 6) > avail_w {
+            let measured_h = if (nat_w as i32 + 6) > avail_w {
                 let (_, _, wrap_h) = measure_text(
                     font_system,
                     &item.trans,
@@ -278,29 +367,21 @@ pub fn prepare_layout_items(
                     Some((rw - 4).max(40) as f32),
                     font_family,
                 );
-                (rw, wrap_h as i32 + 2)
+                wrap_h as i32 + 2
             } else {
-                (rw, nat_h as i32 + 2)
-            }
-        };
-
-        let label_h = if style == OverlayStyle::Inplace {
-            measured_h.max(src_h.min(measured_h + 24))
-        } else {
-            item.est_height.max(measured_h)
-        };
-        item.est_height = label_h;
-        item.actual_w = render_w;
-        item.pos_x = item.pos_x.clamp(4, (mon_w - render_w - 4).max(4));
-        if style == OverlayStyle::Above {
+                nat_h as i32 + 2
+            };
+            let label_h = item.est_height.max(measured_h);
+            item.est_height = label_h;
+            item.actual_w = rw;
+            item.pos_x = item.pos_x.clamp(4, (mon_w - rw - 4).max(4));
             let above_y = item.src_top_mon - label_h - 5;
             item.pos_y = if above_y >= 8 {
                 above_y.clamp(4, (mon_h - label_h - 8).max(4))
             } else {
                 (item.src_bottom_mon + 5).clamp(4, (mon_h - label_h - 8).max(4))
             };
-        } else {
-            item.pos_y = item.src_top_mon.clamp(4, (mon_h - label_h - 8).max(4));
+            resolved_fonts.push(font_px);
         }
     }
 
@@ -311,13 +392,13 @@ pub fn prepare_layout_items(
 
     let mut prepared = Vec::with_capacity(items.len());
     let mut masks = Vec::with_capacity(items.len());
-    for item in items.iter() {
+    for (item, font_px) in items.iter().zip(resolved_fonts.into_iter()) {
         prepared.push(PreparedOverlayItem {
             x: item.pos_x,
             y: item.pos_y,
             w: item.actual_w,
             h: item.est_height,
-            font_size: item.font_size as f32 * 1.15,
+            font_size: font_px,
             text: item.trans.clone(),
             style,
             bg_rgba: item.bg_rgba,
@@ -719,10 +800,11 @@ mod tests {
         let bgra = rasterize_subtitles_bgra(320, 120, &items, &mut font_system, &mut swash_cache, None);
         assert_eq!(bgra.len(), 320 * 120 * 4);
         assert!(bgra.iter().any(|&b| b != 0));
-        // Inside pill background (before text glyphs), blue channel (index 0) should exceed red (index 2).
+        // Inside pill background (before text glyphs), blue channel (index 0) should exceed red (index 2),
+        // and alpha must be fully opaque (255) so original text never bleeds through.
         let corner = (22 * 320 + 20) * 4;
         assert!(bgra[corner] >= bgra[corner + 2]);
-        assert!(bgra[corner + 3] > 0);
+        assert_eq!(bgra[corner + 3], 255);
     }
 
     #[test]

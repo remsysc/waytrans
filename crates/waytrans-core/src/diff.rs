@@ -152,16 +152,19 @@ pub fn sample_local_background_rgba(frame: &Frame, rect: Rect) -> Option<[u8; 4]
         return None;
     }
 
-    let x0 = (rect.left - 2).clamp(0, fw as i32 - 1) as usize;
-    let y0 = (rect.top - 2).clamp(0, fh as i32 - 1) as usize;
-    let x1 = (rect.right + 1).clamp(0, fw as i32 - 1) as usize;
-    let y1 = (rect.bottom + 1).clamp(0, fh as i32 - 1) as usize;
+    // Sample a clean outer ring 4-6px outside the tight OCR bounding box so anti-aliased
+    // glyph edges and drop shadows do not contaminate the sampled dialogue-box color.
+    let pad = 5;
+    let x0 = (rect.left - pad).clamp(0, fw as i32 - 1) as usize;
+    let y0 = (rect.top - pad).clamp(0, fh as i32 - 1) as usize;
+    let x1 = (rect.right + pad).clamp(0, fw as i32 - 1) as usize;
+    let y1 = (rect.bottom + pad).clamp(0, fh as i32 - 1) as usize;
 
-    let mut rs = Vec::with_capacity(64);
-    let mut gs = Vec::with_capacity(64);
-    let mut bs = Vec::with_capacity(64);
+    let mut rs = Vec::with_capacity(96);
+    let mut gs = Vec::with_capacity(96);
+    let mut bs = Vec::with_capacity(96);
 
-    let step_x = ((x1.saturating_sub(x0)) / 16).max(1);
+    let step_x = ((x1.saturating_sub(x0)) / 20).max(1);
     for x in (x0..=x1).step_by(step_x) {
         for &y in &[y0, y1] {
             let idx = (y * fw + x) * 3;
@@ -170,7 +173,7 @@ pub fn sample_local_background_rgba(frame: &Frame, rect: Rect) -> Option<[u8; 4]
             bs.push(frame.rgb[idx + 2]);
         }
     }
-    let step_y = ((y1.saturating_sub(y0)) / 8).max(1);
+    let step_y = ((y1.saturating_sub(y0)) / 10).max(1);
     for y in (y0..=y1).step_by(step_y) {
         for &x in &[x0, x1] {
             let idx = (y * fw + x) * 3;
@@ -187,7 +190,8 @@ pub fn sample_local_background_rgba(frame: &Frame, rect: Rect) -> Option<[u8; 4]
     gs.sort_unstable();
     bs.sort_unstable();
     let mid = rs.len() / 2;
-    Some([rs[mid], gs[mid], bs[mid], 240])
+    // Fully opaque so in-place replacement completely hides original text strokes.
+    Some([rs[mid], gs[mid], bs[mid], 255])
 }
 
 #[cfg(test)]
@@ -226,8 +230,9 @@ mod tests {
             px[1] = 235;
             px[2] = 220;
         }
-        for y in 25..45 {
-            for x in 20..70 {
+        // Simulate text + 2px dark drop-shadow halo immediately outside rect
+        for y in 23..47 {
+            for x in 18..72 {
                 let idx = (y * 100 + x) * 3;
                 rgb[idx] = 10;
                 rgb[idx + 1] = 10;
@@ -236,6 +241,6 @@ mod tests {
         }
         let frame = Frame::new(100, 80, rgb);
         let sampled = sample_local_background_rgba(&frame, Rect::from_xywh(20, 25, 50, 20));
-        assert_eq!(sampled, Some([240, 235, 220, 240]));
+        assert_eq!(sampled, Some([240, 235, 220, 255]));
     }
 }
