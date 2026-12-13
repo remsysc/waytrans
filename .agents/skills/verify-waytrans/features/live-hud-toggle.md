@@ -20,7 +20,7 @@ Preconditions:
 
 - `control-waytrans.sh doctor` reports `binary: OK`, `tool.grim: OK`, `wayland: OK`, `tessdata: OK`, and `user_live_session: IDLE`.
 
-- **Start live session.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh start-live --log "$WAYTRANS_VERIFY_EVIDENCE_DIR/live-hud-toggle/live.log" -- --zone bottom`. `start-live` prints `start-live ready pid=<pid>`, and `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` matches `<pid>`.
+- **Start live session.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh start-live --log "$WAYTRANS_VERIFY_EVIDENCE_DIR/live-hud-toggle/live.log" -- --zone bottom`. `start-live` prints `start-live ready pid=<pid>`, `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` matches `<pid>`, and `live.log` records `Live capture backend: grim (captures_own_overlay=true)`.
 - **Confirm running lock.** Inspect `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid.lock` and copy `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` into `$WAYTRANS_VERIFY_EVIDENCE_DIR/live-hud-toggle/live.pid.snapshot` so side-effect state survives cleanup.
 - **Toggle off via second --live.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/live-hud-toggle/toggle-off" -- --live --no-tray`. `exit_code.txt` is `0`, `stdout.txt` contains `Live translation stopped.`, and the original live PID exits.
 - **Alternate stop entry (--stop-live).** Start a fresh live session with `start-live`, then run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh stop-live --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/live-hud-toggle/stop-live"`. `exit_code.txt` is `0`, `stdout.txt` contains `Live translation stopped.`, and `live.pid` is removed.
@@ -28,4 +28,5 @@ Preconditions:
 ## Gotchas
 
 - If `doctor` prints `wayland: WARNING (... socket ... not accessible)` or `user_live_session: ACTIVE`, `waytrans --live` cannot bind `WaylandLayerOverlay` or should not overlap the user screen. Report the exact unmet precondition rather than mocking `WaylandLayerOverlay`.
+- `waytrans --live` defaults to `--capture-backend auto`, which tries `PipeWirePortalCapture` first and opens an interactive XDG Desktop Portal ScreenCast picker when no `portal_restore_token` exists in the isolated cache directory. `control-waytrans.sh start-live` sets `WAYTRANS_CAPTURE_BACKEND=grim` by default for non-interactive runs; pass `--capture-backend portal` or `--capture-backend auto` explicitly only when testing portal capture.
 - Always pass `--no-tray` in automated `start-live` runs unless D-Bus tray registration is the target under test, so headless sessions do not wait on StatusNotifierWatcher.
