@@ -212,28 +212,73 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
     let mut orange_mask = vec![0u8; n];
     let mut has_orange = false;
 
-    for dy in 0..h_s {
-        let sy = if w_s == w && h_s == h {
-            dy
-        } else {
-            (((dy as f64 + 0.5) * h as f64) / h_s as f64).floor().min((h - 1) as f64) as usize
-        };
-        for dx in 0..w_s {
-            let sx = if w_s == w && h_s == h {
-                dx
-            } else {
-                (((dx as f64 + 0.5) * w as f64) / w_s as f64).floor().min((w - 1) as f64) as usize
-            };
-            let sidx = (sy * w + sx) * 3;
+    if w_s == w && h_s == h {
+        for i in 0..n {
+            let sidx = i * 3;
             let r = frame.rgb[sidx];
             let g = frame.rgb[sidx + 1];
             let b = frame.rgb[sidx + 2];
-            let di = dy * w_s + dx;
-            gray[di] = ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32 + 500) / 1000) as u8;
-            max_rgb[di] = r.max(g).max(b);
+            gray[i] = ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32 + 500) / 1000) as u8;
+            max_rgb[i] = r.max(g).max(b);
             if r > 200 && g > 105 && g < 185 && b < 60 {
-                orange_mask[di] = 255;
+                orange_mask[i] = 255;
                 has_orange = true;
+            }
+        }
+    } else {
+        // Bilinear RGB downsampling preserves thin kanji strokes far better than nearest-neighbor.
+        let scale_x = w as f64 / w_s as f64;
+        let scale_y = h as f64 / h_s as f64;
+        for dy in 0..h_s {
+            let fy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (h - 1) as f64);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(h - 1);
+            let wy = fy - y0 as f64;
+            let inv_wy = 1.0 - wy;
+            for dx in 0..w_s {
+                let fx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (w - 1) as f64);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let wx = fx - x0 as f64;
+                let inv_wx = 1.0 - wx;
+
+                let w00 = inv_wx * inv_wy;
+                let w10 = wx * inv_wy;
+                let w01 = inv_wx * wy;
+                let w11 = wx * wy;
+
+                let i00 = (y0 * w + x0) * 3;
+                let i10 = (y0 * w + x1) * 3;
+                let i01 = (y1 * w + x0) * 3;
+                let i11 = (y1 * w + x1) * 3;
+
+                let r = (frame.rgb[i00] as f64 * w00
+                    + frame.rgb[i10] as f64 * w10
+                    + frame.rgb[i01] as f64 * w01
+                    + frame.rgb[i11] as f64 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = (frame.rgb[i00 + 1] as f64 * w00
+                    + frame.rgb[i10 + 1] as f64 * w10
+                    + frame.rgb[i01 + 1] as f64 * w01
+                    + frame.rgb[i11 + 1] as f64 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (frame.rgb[i00 + 2] as f64 * w00
+                    + frame.rgb[i10 + 2] as f64 * w10
+                    + frame.rgb[i01 + 2] as f64 * w01
+                    + frame.rgb[i11 + 2] as f64 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+
+                let di = dy * w_s + dx;
+                gray[di] =
+                    ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32 + 500) / 1000) as u8;
+                max_rgb[di] = r.max(g).max(b);
+                if r > 200 && g > 105 && g < 185 && b < 60 {
+                    orange_mask[di] = 255;
+                    has_orange = true;
+                }
             }
         }
     }
@@ -324,22 +369,67 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
         let min_gx = orange_rows.iter().map(|r| r.1).min().unwrap_or(0);
         let max_gx = orange_rows.iter().map(|r| r.2).max().unwrap_or(0);
 
-        let cy1 = (min_gy * 4).saturating_sub(45);
-        let cy2 = ((max_gy + 1) * 4 + 6).min(h_s);
+        let band_y1 = (min_gy * 4).saturating_sub(8);
+        let band_y2 = ((max_gy + 1) * 4 + 8).min(h_s);
         let cx1 = (min_gx * 16).saturating_sub(16);
         let cx2 = ((max_gx + 1) * 16 + 16).min(w_s);
-        for y in cy1..cy2 {
-            bw[y * w_s + cx1..y * w_s + cx2].fill(255);
+
+        // Compute per-column orange banner top/bottom bounds so tilted banners never
+        // clip white dialogue lines sitting below the higher side of the banner.
+        let mut raw_top = vec![usize::MAX; w_s];
+        let mut raw_bot = vec![0usize; w_s];
+        for x in cx1..cx2 {
+            let mut t = usize::MAX;
+            let mut b = 0usize;
+            for y in band_y1..band_y2 {
+                if orange_mask[y * w_s + x] > 0 {
+                    if t == usize::MAX {
+                        t = y;
+                    }
+                    b = y;
+                }
+            }
+            raw_top[x] = t;
+            raw_bot[x] = b;
         }
 
         let ox1 = (min_gx * 16 + 12).min(w_s);
-        let oy1 = (min_gy * 4 + 8).min(h_s);
-        let ox2 = (ox1 + ((w_s as f64 * 0.28) as usize).max(350)).min(w_s);
-        let oy2 = ((max_gy + 1) * 4).saturating_sub(4).min(h_s);
-        if ox2 > ox1 && oy2 > oy1 {
-            for y in oy1..oy2 {
-                for x in ox1..ox2 {
-                    bw[y * w_s + x] = if raw_gray[y * w_s + x] < 120 { 0 } else { 255 };
+        let ox2 = (ox1 + ((w_s as f64 * 0.30) as usize).max(350)).min(w_s);
+
+        for x in cx1..cx2 {
+            // Smooth bounds horizontally across dark glyph gaps inside the orange banner.
+            let win_l = x.saturating_sub(14).max(cx1);
+            let win_r = (x + 15).min(cx2);
+            let mut top_vals = Vec::with_capacity(30);
+            let mut bot_vals = Vec::with_capacity(30);
+            for nx in win_l..win_r {
+                if raw_top[nx] != usize::MAX && raw_bot[nx] >= raw_top[nx] {
+                    top_vals.push(raw_top[nx]);
+                    bot_vals.push(raw_bot[nx]);
+                }
+            }
+            if top_vals.is_empty() {
+                continue;
+            }
+            top_vals.sort_unstable();
+            bot_vals.sort_unstable();
+            let ot = top_vals[top_vals.len() / 2];
+            let ob = bot_vals[bot_vals.len() / 2];
+
+            // Clear yellow/orange decorative trim above and inside this column's banner only.
+            let col_cy1 = ot.saturating_sub(42);
+            let col_cy2 = (ob + 2).min(h_s);
+            for y in col_cy1..col_cy2 {
+                bw[y * w_s + x] = 255;
+            }
+
+            if x >= ox1 && x < ox2 {
+                let text_y1 = (ot + 4).min(h_s);
+                let text_y2 = ob.saturating_sub(2).min(h_s);
+                if text_y2 > text_y1 {
+                    for y in text_y1..text_y2 {
+                        bw[y * w_s + x] = if raw_gray[y * w_s + x] < 120 { 0 } else { 255 };
+                    }
                 }
             }
         }
@@ -394,5 +484,39 @@ mod tests {
         assert_eq!(px(150, 132), 0);
         assert_eq!(px(180, 283), 0);
         assert_eq!(px(200, 415), 255);
+    }
+
+    #[test]
+    fn tilted_orange_banner_does_not_erase_dialogue_line_below_left_side() {
+        let mut f = Frame::new(1140, 420, vec![0u8; 1140 * 420 * 3]);
+        // Dark room top + olive dialogue box bottom
+        fill_rect(&mut f, 0, 0, 1140, 210, [20, 18, 12]);
+        fill_rect(&mut f, 0, 210, 1140, 420, [112, 97, 68]);
+
+        // Tilted orange speaker banner: y=130..208 on left, tilting down to y=185..263 on right
+        for x in 40..1130 {
+            let slope = ((x - 40) as f64 / 1090.0 * 55.0) as usize;
+            for y in (130 + slope)..(208 + slope) {
+                let idx = (y * 1140 + x) * 3;
+                f.rgb[idx] = 250;
+                f.rgb[idx + 1] = 148;
+                f.rgb[idx + 2] = 5;
+            }
+        }
+        // Dark speaker glyph stroke inside left orange banner
+        fill_rect(&mut f, 90, 155, 190, 185, [30, 25, 20]);
+        // White Line 1 dialogue stroke right below left side of orange banner (y=232..262)
+        // Note: on the right side, the tilted orange banner extends down to y=263!
+        fill_rect(&mut f, 95, 232, 340, 262, [255, 255, 255]);
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        // Both speaker stroke and Line 1 dialogue stroke must survive!
+        assert_eq!(px(140, 170), 0, "speaker text on orange banner should be preserved");
+        assert_eq!(px(180, 246), 0, "Line 1 white dialogue text below tilted banner must not be erased");
     }
 }

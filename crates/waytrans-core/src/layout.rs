@@ -272,7 +272,7 @@ fn cluster_bounds(cluster: &[OcrLine]) -> (i32, i32, i32, i32, i32, String) {
 
 fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
     let (u_left, u_top, u_right, u_bottom, u_h, u_text) = cluster_bounds(upper);
-    let (l_left, l_top, l_right, l_bottom, l_h, _l_text) = cluster_bounds(lower);
+    let (l_left, l_top, l_right, l_bottom, l_h, l_text) = cluster_bounds(lower);
 
     let avg_h = (u_h as f64 + l_h as f64) / 2.0;
     let gap = l_top - u_bottom;
@@ -281,13 +281,13 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
     if (l_cy - u_cy).abs() <= avg_h * 0.55 {
         return false;
     }
-    let min_gap = -((avg_h * 0.20) as i32).max(4);
-    if gap < min_gap || (gap as f64) > avg_h * 0.55 {
+    let min_gap = -((avg_h * 0.42) as i32).max(6);
+    if gap < min_gap || (gap as f64) > avg_h * 0.72 {
         return false;
     }
 
     let height_ratio = u_h as f64 / l_h.max(1) as f64;
-    if !(0.75..=1.33).contains(&height_ratio) {
+    if !(0.66..=1.52).contains(&height_ratio) {
         return false;
     }
 
@@ -299,18 +299,36 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
     }
 
     let u_chars = u_text.chars().count();
+    let l_chars = l_text.chars().count();
     let u_last = match u_text.chars().last() {
         Some(c) => c,
         None => return false,
     };
+    let l_last = l_text.chars().last().unwrap_or(' ');
+    let u_ends_sentence = matches!(u_last, '。' | '！' | '？' | '!' | '?' | '…');
+    let l_ends_sentence = matches!(l_last, '。' | '！' | '？' | '!' | '?' | '…');
 
     let u_width = u_right - u_left;
-    if u_chars < 6 && (u_width as f64) < avg_h * 5.0 {
+    let l_width = l_right - l_left;
+
+    // Never merge a speaker nameplate (short, unpunctuated) into dialogue below it.
+    if !u_ends_sentence && u_chars < 6 && (u_width as f64) < avg_h * 5.0 {
         return false;
     }
-    if matches!(u_last, '。' | '！' | '？' | '!' | '?') {
-        return false;
+
+    // Two consecutive sentences inside the same dialogue box (e.g. "天城だよな！" followed by
+    // "顔本人だったし、つーか名乗ってたぜ！") should merge into a single unified dialogue block
+    // when the lower line is clearly dialogue, while avoiding merging short stacked UI badges.
+    if u_ends_sentence {
+        if u_chars < 3 {
+            return false;
+        }
+        let lower_is_dialogue =
+            l_chars >= 6 || l_ends_sentence || (l_width as f64) >= avg_h * 5.0;
+        return lower_is_dialogue;
     }
+
+    // Short unpunctuated lines without a continuation comma are usually stacked menu choices.
     if u_chars <= 10 && !matches!(u_last, '、' | ',') {
         return false;
     }
@@ -450,24 +468,28 @@ pub fn compute_smart_placement(
     style: OverlayStyle,
 ) -> (i32, i32, i32, i32, i32) {
     let font_size = match style {
-        OverlayStyle::Inplace => ((block.avg_line_height as f64 * 0.44).round() as i32).clamp(11, 26),
+        OverlayStyle::Inplace => ((block.avg_line_height as f64 * 0.48).round() as i32).clamp(12, 30),
         OverlayStyle::Above => ((block.avg_line_height as f64 * 0.65) as i32).clamp(13, 18),
     };
     let estimated_char_w = font_size as f64 * 0.68;
     let text_len = translated_text.chars().count().max(1) as f64;
-    let natural_w = (text_len * estimated_char_w) as i32 + 18;
+    let natural_w = (text_len * estimated_char_w) as i32 + 24;
 
     let abs_left = scan_offset.0 + block.left;
     let abs_top = scan_offset.1 + block.top;
     let abs_bottom = scan_offset.1 + block.bottom;
 
     if style == OverlayStyle::Inplace {
-        let col_cap = (block.width() + 90).max((block.width() as f64 * 1.55) as i32);
-        let max_w = (viewport_width - 20).min(60.max(col_cap.min(block.width().max(natural_w))));
+        let cover_pad_x = ((block.height() as f64 * 0.14).round() as i32).clamp(6, 14);
+        let cover_pad_y = ((block.height() as f64 * 0.12).round() as i32).clamp(5, 10);
+        let covered_w = block.width() + cover_pad_x * 2;
+        let covered_h = block.height() + cover_pad_y * 2;
+        let col_cap = (covered_w + 90).max((covered_w as f64 * 1.55) as i32);
+        let max_w = (viewport_width - 16).min(60.max(col_cap.min(covered_w.max(natural_w))));
         let lines_est = ((natural_w - 1) / max_w.max(1)) + 1;
-        let est_h = ((lines_est as f64 * font_size as f64 * 1.28) as i32 + 8).max(block.height());
-        let pos_x = abs_left.clamp(8, (viewport_width - max_w - 8).max(8));
-        let pos_y = abs_top.clamp(8, (viewport_height - est_h - 8).max(8));
+        let est_h = ((lines_est as f64 * font_size as f64 * 1.28) as i32 + 12).max(covered_h);
+        let pos_x = (abs_left - cover_pad_x).clamp(4, (viewport_width - max_w - 4).max(4));
+        let pos_y = (abs_top - cover_pad_y).clamp(4, (viewport_height - est_h - 4).max(4));
         return (pos_x, pos_y, font_size, max_w, est_h);
     }
 
@@ -866,5 +888,84 @@ mod tests {
         let blocks = cluster_text_lines(&lines);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].combined_text, "しかもなんか、バラエティ番組みたいな…");
+    }
+
+    #[test]
+    fn merges_two_sentence_dialogue_box_while_keeping_speaker_separate() {
+        let lines = vec![
+            OcrLine {
+                text: "花村陽介".into(),
+                left: 72,
+                top: 158,
+                width: 280,
+                height: 44,
+                conf: 91.0,
+            },
+            OcrLine {
+                text: "天城だよな！".into(),
+                left: 88,
+                top: 244,
+                width: 320,
+                height: 46,
+                conf: 92.0,
+            },
+            OcrLine {
+                text: "顔本人だったし、つーか名乗ってたぜ！".into(),
+                left: 88,
+                top: 308,
+                width: 940,
+                height: 46,
+                conf: 90.0,
+            },
+        ];
+        let blocks = cluster_text_lines(&lines);
+        let texts: Vec<&str> = blocks.iter().map(|b| b.combined_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "花村陽介",
+                "天城だよな！\n顔本人だったし、つーか名乗ってたぜ！",
+            ]
+        );
+        // Combined dialogue block covers from top of Line 1 to bottom of Line 2
+        assert_eq!(blocks[1].top, 244);
+        assert_eq!(blocks[1].bottom, 354);
+    }
+
+    #[test]
+    fn merges_multiline_dialogue_with_overlapping_ocr_box_padding_and_height_jitter() {
+        let lines = vec![
+            OcrLine {
+                text: "花村陽介".into(),
+                left: 42,
+                top: 60,
+                width: 216,
+                height: 40,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "しかもなんか、バラエティ番組みたいな・".into(),
+                left: 61,
+                top: 123,
+                width: 785,
+                height: 56,
+                conf: 88.0,
+            },
+            OcrLine {
+                text: "何だコレ、今までのもこうだったのか?".into(),
+                left: 58,
+                top: 159,
+                width: 752,
+                height: 76,
+                conf: 88.0,
+            },
+        ];
+        let blocks = cluster_text_lines(&lines);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].combined_text, "花村陽介");
+        assert_eq!(
+            blocks[1].combined_text,
+            "しかもなんか、バラエティ番組みたいな・\n何だコレ、今までのもこうだったのか?"
+        );
     }
 }

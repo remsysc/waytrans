@@ -16,7 +16,7 @@ static CACHE_TRAILING_PUNCT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[…・.。、\s]+$").expect("valid regex"));
 static CONTEXT_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)^(?:Context|Background|Question|Option|Choice|Line|Lines|Dialogue|Prompt|Speech|Serif|Subtitle|Speaker|Message|Text|Translation|Q|A)\s*\d*\s*[:：\-—]\s*",
+        r"(?i)^(?:Context|Background|Question|Option|Choice|Line|Lines|Dialogue|Prompt|Speech|Serif|Subtitle|Speaker|Message|Text|Translation|Q|A|話者|台詞|質問|選択肢|文脈)\s*\d*\s*[:：\-—]\s*",
     )
     .expect("valid regex")
 });
@@ -114,6 +114,30 @@ fn normalize_cache_text(text: &str) -> String {
     CACHE_TRAILING_PUNCT_RE.replace(text.trim(), "").into_owned()
 }
 
+fn compact_cjk_ws(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{3000}')
+        .collect()
+}
+
+fn replace_cjk_tolerant(haystack: &str, needle: &str, replacement: &str) -> String {
+    if haystack.contains(needle) {
+        return haystack.replace(needle, replacement);
+    }
+    if needle.chars().any(is_cjk_char) {
+        let compact_needle = compact_cjk_ws(needle);
+        if !compact_needle.is_empty() {
+            if haystack.contains(&compact_needle) {
+                return haystack.replace(&compact_needle, replacement);
+            }
+            if compact_cjk_ws(haystack) == compact_needle {
+                return replacement.to_string();
+            }
+        }
+    }
+    haystack.to_string()
+}
+
 pub fn apply_glossary(text: &str, glossary: &HashMap<String, String>) -> String {
     if glossary.is_empty() {
         return text.to_string();
@@ -122,8 +146,50 @@ pub fn apply_glossary(text: &str, glossary: &HashMap<String, String>) -> String 
     entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
     let mut out = text.to_string();
     for (src, dst) in entries {
-        if out.contains(src.as_str()) {
-            out = out.replace(src.as_str(), dst.as_str());
+        out = replace_cjk_tolerant(&out, src.as_str(), dst.as_str());
+    }
+    out
+}
+
+/// If glossary substitution resolves an entire CJK block (e.g. a character nameplate)
+/// into target-language text with no remaining CJK characters, return it directly
+/// so machine translation cannot corrupt or rename it.
+pub fn pure_glossary_translation(
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+    glossary: &HashMap<String, String>,
+) -> Option<String> {
+    if glossary.is_empty() || !is_cjk_lang(source_lang) || is_cjk_lang(target_lang) {
+        return None;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(is_cjk_char) {
+        return None;
+    }
+    let replaced = apply_glossary(trimmed, glossary);
+    let cleaned = clean_translated_text(&replaced);
+    if cleaned != trimmed && !cleaned.is_empty() && !cleaned.chars().any(is_cjk_char) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// Normalize unambiguous colloquial Japanese contractions before sending to Google MT
+/// (which often mangles spoken slang like `つーか`), without altering LLM inputs or cache keys.
+pub fn normalize_ja_for_mt(text: &str) -> String {
+    let mut out = text.to_string();
+    for (slang, std_form) in [
+        ("っつーか", "っていうか"),
+        ("つーか", "っていうか"),
+        ("っつーの", "っていうの"),
+        ("じゃねー", "じゃない"),
+        ("すげー", "すごい"),
+        ("やべー", "やばい"),
+    ] {
+        if out.contains(slang) {
+            out = out.replace(slang, std_form);
         }
     }
     out
@@ -139,6 +205,19 @@ pub fn prepare_source_text_with_glossary(
         JA_HESITANT_QUESTION_RE.replace(&out, "${1}？...").into_owned()
     } else {
         out
+    }
+}
+
+fn prepare_for_google_mt(
+    text: &str,
+    source_lang: &str,
+    glossary: &HashMap<String, String>,
+) -> String {
+    let base = prepare_source_text_with_glossary(text, source_lang, glossary);
+    if source_lang.to_ascii_lowercase().starts_with("ja") {
+        normalize_ja_for_mt(&base)
+    } else {
+        base
     }
 }
 
@@ -993,7 +1072,7 @@ impl TranslatorService {
                 let body = serde_json::json!({
                     "system_instruction": { "parts": [{ "text": system_prompt }] },
                     "contents": [{ "role": "user", "parts": [{ "text": user_payload }] }],
-                    "generationConfig": { "temperature": 0.2, "responseMimeType": "application/json" }
+                    "generationConfig": { "temperature": 0.1, "responseMimeType": "application/json" }
                 });
                 let resp = self
                     .agent
@@ -1019,7 +1098,7 @@ impl TranslatorService {
                         { "role": "system", "content": system_prompt },
                         { "role": "user", "content": user_payload }
                     ],
-                    "temperature": 0.2,
+                    "temperature": 0.1,
                     "response_format": { "type": "json_object" }
                 });
                 let mut req = self
@@ -1064,9 +1143,23 @@ pub fn build_llm_prompts(
         corpus.push(' ');
     }
 
+    let compact_corpus = compact_cjk_ws(&corpus);
+    let matches_corpus = |k: &str| -> bool {
+        if corpus.contains(k) || recent_history.iter().any(|h| h.speaker == k) {
+            return true;
+        }
+        if k.chars().any(is_cjk_char) {
+            let ck = compact_cjk_ws(k);
+            if !ck.is_empty() && compact_corpus.contains(&ck) {
+                return true;
+            }
+        }
+        false
+    };
+
     let mut glossary_lines: Vec<(String, String)> = Vec::new();
     for (k, entry) in &glossary_data.characters {
-        if corpus.contains(k.as_str()) || recent_history.iter().any(|h| &h.speaker == k) {
+        if matches_corpus(k.as_str()) {
             let mut desc = entry.name.clone();
             match (&entry.pronouns, &entry.note) {
                 (Some(p), Some(n)) => desc.push_str(&format!(" (pronouns: {p}; {n})")),
@@ -1078,16 +1171,19 @@ pub fn build_llm_prompts(
         }
     }
     for (k, v) in &glossary_data.terms {
-        if corpus.contains(k.as_str()) || recent_history.iter().any(|h| &h.speaker == k) {
+        if matches_corpus(k.as_str()) {
             glossary_lines.push((k.clone(), v.clone()));
         }
     }
     glossary_lines.sort_by(|a, b| a.0.cmp(&b.0));
 
     let system_prompt = format!(
-        "You translate numbered {source_lang} game lines into natural {target_lang}. \
+        "You localize numbered {source_lang} game lines into natural, idiomatic {target_lang} dialogue. \
          Use Glossary, Recent Dialogue, and any [Speaker] tag to resolve omitted pronouns (I, you, he, she, we, they). \
          Follow each character's listed pronouns strictly when resolving omitted Japanese subjects. \
+         Translate casual spoken slang and sentence-ending particles naturally into conversational {target_lang}, not stiffly or literally. \
+         For [speaker name] entries, output only the faithful romanized character name (using Glossary if listed; never invent an unrelated name). \
+         If a line contains a minor 1-character OCR glitch, infer the intended word from context rather than translating nonsense literally. \
          Return ONLY valid JSON of the form {{\"translations\": [\"...\"]}} with exactly {} translated strings. \
          Never include {source_lang} text, JSON keys, or explanations inside the strings.",
         metas.len()
@@ -1115,11 +1211,18 @@ pub fn build_llm_prompts(
         }
         user_prompt.push('\n');
     }
+    let cjk_src = is_cjk_lang(source_lang);
     user_prompt.push_str(&format!("Lines to translate ({}):\n", metas.len()));
     for (idx, m) in metas.iter().enumerate() {
-        let clean_line = MULTI_NL_RE.replace_all(&m.text, " ");
+        let clean_line = if cjk_src {
+            MULTI_NL_RE.replace_all(&m.text, "")
+        } else {
+            MULTI_NL_RE.replace_all(&m.text, " ")
+        };
         let mut prefix = String::new();
-        if m.role == "choice" {
+        if m.role == "speaker" {
+            prefix.push_str("[speaker name] ");
+        } else if m.role == "choice" {
             prefix.push_str("[choice] ");
         }
         if !m.speaker.is_empty() {
@@ -1171,6 +1274,13 @@ impl TranslatorService {
             return Ok(cleaned.to_string());
         }
 
+        let active_glossary = self.active_glossary();
+        if let Some(exact) =
+            pure_glossary_translation(cleaned, source_lang, target_lang, &active_glossary)
+        {
+            return Ok(exact);
+        }
+
         if self.engine != Engine::Google {
             if let Some(hit) = self.lookup_cached(cleaned, source_lang, target_lang, None, None) {
                 return Ok(hit);
@@ -1194,8 +1304,7 @@ impl TranslatorService {
         if let Some(hit) = self.cache.get(&format!("{source_lang}:{target_lang}:{cleaned}")) {
             return Ok(hit);
         }
-        let active_glossary = self.active_glossary();
-        let prepared = prepare_source_text_with_glossary(cleaned, source_lang, &active_glossary);
+        let prepared = prepare_for_google_mt(cleaned, source_lang, &active_glossary);
         if let Some(raw) = self.fast_google_request(&prepared, source_lang, target_lang) {
             let out = clean_translated_text(&raw);
             self.cache.set(format!("{source_lang}:{target_lang}:{cleaned}"), out.clone());
@@ -1217,6 +1326,7 @@ impl TranslatorService {
         let mut missing_indices = Vec::new();
         let mut missing_texts = Vec::new();
 
+        let active_glossary = self.active_glossary();
         for (i, t) in texts.iter().enumerate() {
             let cleaned = t.trim();
             if cleaned.is_empty() {
@@ -1224,6 +1334,12 @@ impl TranslatorService {
             }
             if source_lang.eq_ignore_ascii_case(target_lang) {
                 results[i] = cleaned.to_string();
+                continue;
+            }
+            if let Some(exact) =
+                pure_glossary_translation(cleaned, source_lang, target_lang, &active_glossary)
+            {
+                results[i] = exact;
                 continue;
             }
             if let Some(hit) = self.cache.get(&format!("{source_lang}:{target_lang}:{cleaned}")) {
@@ -1238,10 +1354,9 @@ impl TranslatorService {
             return results;
         }
 
-        let active_glossary = self.active_glossary();
         let prepared: Vec<String> = missing_texts
             .iter()
-            .map(|t| prepare_source_text_with_glossary(t, source_lang, &active_glossary))
+            .map(|t| prepare_for_google_mt(t, source_lang, &active_glossary))
             .collect();
         let payload = prepared.join(" ||| ");
         if let Some(raw) = self.fast_google_request(&payload, source_lang, target_lang) {
@@ -1262,7 +1377,7 @@ impl TranslatorService {
             }
             if matched < missing_texts.len() {
                 for i in matched..missing_texts.len() {
-                    let p = prepare_source_text_with_glossary(
+                    let p = prepare_for_google_mt(
                         &missing_texts[i],
                         source_lang,
                         &active_glossary,
@@ -1279,7 +1394,7 @@ impl TranslatorService {
             }
         } else if missing_texts.len() > 1 {
             for (idx, orig) in missing_indices.iter().zip(missing_texts.iter()) {
-                let p = prepare_source_text_with_glossary(orig, source_lang, &active_glossary);
+                let p = prepare_for_google_mt(orig, source_lang, &active_glossary);
                 if let Some(single) = self.fast_google_request(&p, source_lang, target_lang) {
                     let cleaned = clean_translated_text(&single);
                     results[*idx] = cleaned.clone();
@@ -1337,19 +1452,27 @@ impl TranslatorService {
             if !missing_llm {
                 return llm_results;
             }
+            let active_glossary = self.active_glossary();
             if let Some(out) = self.translate_blocks_llm(&metas, dialogue_history, source_lang, target_lang) {
                 for (i, (m, tr)) in metas.iter().zip(out.into_iter()).enumerate() {
-                    if !tr.is_empty() {
+                    let final_tr = pure_glossary_translation(
+                        &m.text,
+                        source_lang,
+                        target_lang,
+                        &active_glossary,
+                    )
+                    .unwrap_or(tr);
+                    if !final_tr.is_empty() {
                         let turn_ctx = format!("{}|{}", m.speaker, last_turn_key);
                         self.store_translation(
                             source_lang,
                             target_lang,
                             &m.text,
-                            &tr,
+                            &final_tr,
                             Some(&scene_sig),
                             Some(&turn_ctx),
                         );
-                        llm_results[i] = tr;
+                        llm_results[i] = final_tr;
                     }
                 }
                 return llm_results;
@@ -1378,6 +1501,7 @@ impl TranslatorService {
         }
         let has_choices_and_prompt = !prompt_indices.is_empty() && !choice_indices.is_empty();
 
+        let active_glossary = self.active_glossary();
         let mut results = vec![String::new(); blocks.len()];
         let mut missing = false;
         for (i, b) in blocks.iter().enumerate() {
@@ -1385,7 +1509,13 @@ impl TranslatorService {
             if txt.is_empty() {
                 continue;
             }
-            if let Some(hit) = self.lookup_cached(txt, source_lang, target_lang, Some(&scene_sig), None) {
+            if let Some(exact) =
+                pure_glossary_translation(txt, source_lang, target_lang, &active_glossary)
+            {
+                results[i] = exact;
+            } else if let Some(hit) =
+                self.lookup_cached(txt, source_lang, target_lang, Some(&scene_sig), None)
+            {
                 results[i] = hit;
             } else {
                 missing = true;
@@ -1415,7 +1545,6 @@ impl TranslatorService {
         let hist_start = hist_candidates.len().saturating_sub(2);
         let hist_tail = &hist_candidates[hist_start..];
 
-        let active_glossary = self.active_glossary();
         let mut script_lines = Vec::new();
         let mut line_to_block_idx: Vec<Option<usize>> = Vec::new();
         for (idx, h_text) in hist_tail.iter().enumerate() {
@@ -1423,14 +1552,14 @@ impl TranslatorService {
             script_lines.push(format!(
                 "文脈{}：{}",
                 idx + 1,
-                prepare_source_text_with_glossary(&c, source_lang, &active_glossary)
+                prepare_for_google_mt(&c, source_lang, &active_glossary)
             ));
             line_to_block_idx.push(None);
         }
 
         if has_choices_and_prompt {
             for (p_num, &blk_i) in prompt_indices.iter().enumerate() {
-                let raw_t = prepare_source_text_with_glossary(
+                let raw_t = prepare_for_google_mt(
                     &collapse_nl(blocks[blk_i].combined_text.trim()),
                     source_lang,
                     &active_glossary,
@@ -1444,7 +1573,7 @@ impl TranslatorService {
                 line_to_block_idx.push(Some(blk_i));
             }
             for (c_num, &blk_i) in choice_indices.iter().enumerate() {
-                let raw_t = prepare_source_text_with_glossary(
+                let raw_t = prepare_for_google_mt(
                     &collapse_nl(blocks[blk_i].combined_text.trim()),
                     source_lang,
                     &active_glossary,
@@ -1453,22 +1582,28 @@ impl TranslatorService {
                 line_to_block_idx.push(Some(blk_i));
             }
         } else if blocks.len() == 1 && hist_tail.is_empty() {
-            let raw_t = prepare_source_text_with_glossary(
-                blocks[0].combined_text.trim(),
+            let raw_t = prepare_for_google_mt(
+                &collapse_nl(blocks[0].combined_text.trim()),
                 source_lang,
                 &active_glossary,
             );
             script_lines.push(raw_t);
             line_to_block_idx.push(Some(0));
         } else {
-            for (d_num, b) in blocks.iter().enumerate() {
-                let raw_t = prepare_source_text_with_glossary(
+            let mut dialogue_num = 0usize;
+            for (blk_i, b) in blocks.iter().enumerate() {
+                let raw_t = prepare_for_google_mt(
                     &collapse_nl(b.combined_text.trim()),
                     source_lang,
                     &active_glossary,
                 );
-                script_lines.push(format!("台詞{}：{raw_t}", d_num + 1));
-                line_to_block_idx.push(Some(d_num));
+                if metas.get(blk_i).map(|m| m.role == "speaker").unwrap_or(false) {
+                    script_lines.push(format!("話者：{raw_t}"));
+                } else {
+                    dialogue_num += 1;
+                    script_lines.push(format!("台詞{dialogue_num}：{raw_t}"));
+                }
+                line_to_block_idx.push(Some(blk_i));
             }
         }
 
@@ -1476,17 +1611,19 @@ impl TranslatorService {
         let raw_out = self.fast_google_request(&payload, source_lang, target_lang);
         if let Some(ref raw) = raw_out {
             if blocks.len() == 1 && hist_tail.is_empty() && !has_choices_and_prompt {
-                let cleaned = clean_translated_text(strip_outer_quotes(raw));
-                let orig = blocks[0].combined_text.trim();
-                results[0] = cleaned.clone();
-                self.store_translation(
-                    source_lang,
-                    target_lang,
-                    orig,
-                    &cleaned,
-                    Some(&scene_sig),
-                    None,
-                );
+                if results[0].is_empty() {
+                    let cleaned = clean_translated_text(strip_outer_quotes(raw));
+                    let orig = blocks[0].combined_text.trim();
+                    results[0] = cleaned.clone();
+                    self.store_translation(
+                        source_lang,
+                        target_lang,
+                        orig,
+                        &cleaned,
+                        Some(&scene_sig),
+                        None,
+                    );
+                }
                 return results;
             }
 
@@ -1496,6 +1633,9 @@ impl TranslatorService {
                     let Some(blk_i) = blk_opt else {
                         continue;
                     };
+                    if !results[*blk_i].is_empty() {
+                        continue;
+                    }
                     let stripped_prefix = CONTEXT_PREFIX_RE.replace(out_line, "");
                     let cleaned = clean_translated_text(strip_outer_quotes(stripped_prefix.as_ref()));
                     results[*blk_i] = cleaned.clone();
@@ -1700,5 +1840,59 @@ mod tests {
         assert!(!is_local_ollama_url(Some(
             "https://api.openai.com/v1/chat/completions"
         )));
+    }
+
+    #[test]
+    fn matches_spaced_and_unspaced_cjk_glossary_and_bypasses_pure_name_mt() {
+        let mut glossary = HashMap::new();
+        glossary.insert("花村 陽介".into(), "Yosuke Hanamura".into());
+        assert_eq!(apply_glossary("花村陽介", &glossary), "Yosuke Hanamura");
+        assert_eq!(
+            pure_glossary_translation("花村陽介", "ja", "en", &glossary).as_deref(),
+            Some("Yosuke Hanamura")
+        );
+
+        let mut compact_glossary = HashMap::new();
+        compact_glossary.insert("花村陽介".into(), "Yosuke Hanamura".into());
+        assert_eq!(
+            apply_glossary("花村 陽介", &compact_glossary),
+            "Yosuke Hanamura"
+        );
+        assert_eq!(
+            normalize_ja_for_mt("顔本人だったし、つーか名乗ってたぜ！"),
+            "顔本人だったし、っていうか名乗ってたぜ！"
+        );
+    }
+
+    #[test]
+    fn llm_prompt_tags_speaker_names_and_joins_multiline_cjk_cleanly() {
+        let mut data = GlossaryData::default();
+        data.characters.insert(
+            "花村 陽介".into(),
+            CharacterEntry {
+                name: "Yosuke Hanamura".into(),
+                pronouns: Some("he/him".into()),
+                note: None,
+            },
+        );
+        let metas = vec![
+            BlockMeta {
+                index: 0,
+                text: "花村陽介".into(),
+                role: "speaker",
+                speaker: String::new(),
+            },
+            BlockMeta {
+                index: 1,
+                text: "天城だよな！\n顔本人だったし、つーか名乗ってたぜ！".into(),
+                role: "dialogue",
+                speaker: "花村陽介".into(),
+            },
+        ];
+        let (sys, usr) = build_llm_prompts(&metas, &[], &data, "ja", "en");
+        assert!(sys.contains("[speaker name]"));
+        assert!(usr.contains("花村 陽介 = Yosuke Hanamura (pronouns: he/him)"));
+        assert!(usr.contains("1. [speaker name] 花村陽介"));
+        assert!(usr.contains("2. [花村陽介] 天城だよな！顔本人だったし、つーか名乗ってたぜ！"));
     }
 }

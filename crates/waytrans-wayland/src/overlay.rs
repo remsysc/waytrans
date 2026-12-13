@@ -41,16 +41,16 @@ enum OverlayCmd {
     Shutdown,
 }
 
-#[derive(Clone)]
-struct PreparedDraw {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    font_size: f32,
-    text: String,
-    style: OverlayStyle,
-    bg_rgba: Option<[u8; 4]>,
+#[derive(Clone, Debug)]
+pub struct PreparedDraw {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub font_size: f32,
+    pub text: String,
+    pub style: OverlayStyle,
+    pub bg_rgba: Option<[u8; 4]>,
 }
 
 struct WaylandApp {
@@ -245,14 +245,14 @@ pub fn inplace_palette(bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
     OverlayAppearance::default().resolve_inplace_palette(bg_rgba)
 }
 
-fn render_item_to_pixmap(
+pub fn render_item_to_pixmap(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     item: &PreparedDraw,
     appearance: &OverlayAppearance,
 ) {
-    let pad_x = if item.style == OverlayStyle::Inplace { 6.0 } else { 2.0 };
+    let pad_x = if item.style == OverlayStyle::Inplace { 10.0 } else { 2.0 };
     let text_max_w = (item.w as f32 - pad_x * 2.0).max(20.0);
     let (buf, _tw, th) = measure_text(
         font_system,
@@ -271,10 +271,10 @@ fn render_item_to_pixmap(
             item.y as f32,
             item.w as f32,
             item.h as f32,
-            4.0,
+            3.0,
             Color::from_rgba8(bg_r, bg_g, bg_b, bg_a),
         );
-        let text_y = item.y + ((item.h as f32 - th) / 2.0).max(1.0) as i32;
+        let text_y = item.y + ((item.h as f32 - th) / 2.0).max(2.0).round() as i32;
         render_text_glyphs(
             pixmap,
             font_system,
@@ -304,6 +304,205 @@ fn render_item_to_pixmap(
             TextColor::rgb(fg_r, fg_g, fg_b),
         );
     }
+}
+
+/// Lay out subtitle items so `Inplace` replacement patches fully cover original text strokes
+/// with outward bleed padding and cleanly fitted typography.
+pub fn prepare_draw_items(
+    items: &mut [OverlayItem],
+    source_obstacles: &[Rect],
+    style: OverlayStyle,
+    scan_offset: (i32, i32),
+    mon_w: i32,
+    mon_h: i32,
+    font_system: &mut FontSystem,
+    appearance: &OverlayAppearance,
+) -> (Vec<PreparedDraw>, Vec<Rect>) {
+    let items_snapshot = items.to_vec();
+    let font_name = appearance.font_family.as_deref();
+    let mut resolved_fonts = Vec::with_capacity(items.len());
+
+    for item in items.iter_mut() {
+        let mut font_px = appearance.scaled_font_px(item.font_size);
+        let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
+        let src_w = item.src_w.max(0);
+
+        if style == OverlayStyle::Inplace {
+            let pad_x: i32 = 10;
+            let pad_y: i32 = 6;
+            let cover_pad_x = ((src_h as f32 * 0.14).round() as i32).clamp(6, 14);
+            let cover_pad_y = ((src_h as f32 * 0.12).round() as i32).clamp(5, 10);
+
+            let item_x0 = item.src_left_mon;
+            let item_x1 = item_x0 + src_w.max(item.max_width);
+
+            let prev_above_bottom = items_snapshot
+                .iter()
+                .filter(|other| {
+                    other.src_top_mon < item.src_top_mon - 8
+                        && other.src_bottom_mon <= item.src_top_mon + 4
+                        && {
+                            let ox0 = other.src_left_mon;
+                            let ox1 = ox0 + other.src_w.max(other.max_width);
+                            item_x0 < ox1 && ox0 < item_x1
+                        }
+                })
+                .map(|other| other.src_bottom_mon)
+                .max();
+
+            let next_below_top = items_snapshot
+                .iter()
+                .filter(|other| {
+                    other.src_top_mon > item.src_top_mon + 8
+                        && other.src_top_mon >= item.src_bottom_mon - 4
+                        && {
+                            let ox0 = other.src_left_mon;
+                            let ox1 = ox0 + other.src_w.max(other.max_width);
+                            item_x0 < ox1 && ox0 < item_x1
+                        }
+                })
+                .map(|other| other.src_top_mon)
+                .min();
+
+            let prev_left_right = items_snapshot
+                .iter()
+                .filter(|other| {
+                    other.src_top_mon < item.src_bottom_mon + 4
+                        && other.src_bottom_mon > item.src_top_mon - 4
+                        && other.src_left_mon + other.src_w <= item.src_left_mon + 4
+                })
+                .map(|other| other.src_left_mon + other.src_w)
+                .max();
+
+            let mut cover_left = (item.src_left_mon - cover_pad_x).max(4);
+            if let Some(lr) = prev_left_right {
+                cover_left = cover_left.max(lr + 2).min(item.src_left_mon.max(4));
+            }
+            let cover_right = (item.src_left_mon + src_w + cover_pad_x).min(mon_w - 4);
+
+            let mut cover_top = (item.src_top_mon - cover_pad_y).max(4);
+            if let Some(ab) = prev_above_bottom {
+                cover_top = cover_top.max(ab + 2).min(item.src_top_mon.max(4));
+            }
+            let mut cover_bottom = (item.src_bottom_mon + cover_pad_y).min(mon_h - 4);
+            if let Some(nt) = next_below_top {
+                cover_bottom = cover_bottom.min((nt - 2).max(cover_top));
+            }
+
+            let avail_w = (mon_w - cover_left - 4).max(80);
+            let mut probe = item.clone();
+            probe.pos_x = cover_left;
+            let col_limit =
+                compute_inplace_wrap_width(&probe, avail_w, &items_snapshot, source_obstacles);
+            let min_cover_w = if src_w > 0 {
+                col_limit.min((cover_right - cover_left).max(src_w))
+            } else {
+                0
+            };
+            let min_cover_h = (cover_bottom - cover_top).max(0);
+            let max_allowed_h = next_below_top
+                .map(|nt| (nt - cover_top - 2).max(24))
+                .or_else(|| Some((mon_h - cover_top - 4).max(40)));
+
+            let measure_box = |fs: &mut FontSystem, fpx: f32| -> (i32, i32) {
+                let (_, nat_w, nat_h) = measure_text(fs, &item.trans, fpx, None, font_name);
+                if (nat_w as i32 + pad_x * 2) > col_limit {
+                    let (_, _, wrap_h) = measure_text(
+                        fs,
+                        &item.trans,
+                        fpx,
+                        Some((col_limit - pad_x * 2).max(40) as f32),
+                        font_name,
+                    );
+                    (col_limit, wrap_h as i32 + pad_y * 2)
+                } else {
+                    (
+                        avail_w.min(min_cover_w.max(nat_w as i32 + pad_x * 2)),
+                        nat_h as i32 + pad_y * 2,
+                    )
+                }
+            };
+
+            let (mut render_w, mut measured_h) = measure_box(font_system, font_px);
+            if let Some(max_h) = max_allowed_h {
+                while measured_h > max_h && font_px > 12.0 {
+                    font_px = (font_px * 0.9).max(12.0);
+                    let (rw, mh) = measure_box(font_system, font_px);
+                    render_w = rw;
+                    measured_h = mh;
+                }
+            }
+
+            // Always cover at least the entire original text height + outward bleed padding
+            // so original glyph strokes never poke out above or below the replacement box.
+            let label_h = measured_h.max(min_cover_h);
+            item.est_height = label_h;
+            item.actual_w = render_w;
+            item.pos_x = cover_left.clamp(4, (mon_w - render_w - 4).max(4));
+            item.pos_y = cover_top.clamp(4, (mon_h - label_h - 4).max(4));
+            resolved_fonts.push(font_px);
+        } else {
+            let (_, nat_w, nat_h) =
+                measure_text(font_system, &item.trans, font_px, None, font_name);
+            let avail_w = (mon_w - item.pos_x - 10).max(80);
+            let rw = avail_w.min(item.max_width.max(nat_w as i32 + 6));
+            let measured_h = if (nat_w as i32 + 6) > avail_w {
+                let (_, _, wrap_h) = measure_text(
+                    font_system,
+                    &item.trans,
+                    font_px,
+                    Some((rw - 4).max(40) as f32),
+                    font_name,
+                );
+                wrap_h as i32 + 2
+            } else {
+                nat_h as i32 + 2
+            };
+            let label_h = item.est_height.max(measured_h);
+            item.est_height = label_h;
+            item.actual_w = rw;
+            item.pos_x = item.pos_x.clamp(4, (mon_w - rw - 4).max(4));
+            let above_y = item.src_top_mon - label_h - 5;
+            item.pos_y = if above_y >= 8 {
+                above_y.clamp(4, (mon_h - label_h - 8).max(4))
+            } else {
+                (item.src_bottom_mon + 5).clamp(4, (mon_h - label_h - 8).max(4))
+            };
+            resolved_fonts.push(font_px);
+        }
+    }
+
+    match style {
+        OverlayStyle::Above => {
+            resolve_subtitle_collisions(items, mon_h, source_obstacles, false);
+        }
+        OverlayStyle::Inplace => {
+            resolve_subtitle_collisions(items, mon_h, &[], true);
+        }
+    }
+
+    let mut prepared = Vec::with_capacity(items.len());
+    let mut masks = Vec::with_capacity(items.len());
+    for (item, font_px) in items.iter().zip(resolved_fonts.into_iter()) {
+        prepared.push(PreparedDraw {
+            x: item.pos_x,
+            y: item.pos_y,
+            w: item.actual_w,
+            h: item.est_height,
+            font_size: font_px,
+            text: item.trans.clone(),
+            style,
+            bg_rgba: item.bg_rgba,
+        });
+        masks.push(Rect::from_xywh(
+            item.pos_x - scan_offset.0,
+            item.pos_y - scan_offset.1,
+            item.actual_w,
+            item.est_height,
+        ));
+    }
+
+    (prepared, masks)
 }
 
 impl CompositorHandler for WaylandApp {
@@ -508,122 +707,16 @@ impl OverlayRenderer for WaylandLayerOverlay {
         style: OverlayStyle,
         scan_offset: (i32, i32),
     ) -> Result<Vec<Rect>> {
-        let items_snapshot = items.to_vec();
-        for item in items.iter_mut() {
-            let font_px = self.appearance.scaled_font_px(item.font_size);
-            let font_name = self.appearance.font_family.as_deref();
-            let (_, nat_w, nat_h) =
-                measure_text(&mut self.font_system, &item.trans, font_px, None, font_name);
-            let avail_w = (self.mon_w - item.pos_x - 10).max(80);
-            let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
-
-            let (render_w, measured_h) = if style == OverlayStyle::Inplace {
-                let col_limit =
-                    compute_inplace_wrap_width(item, avail_w, &items_snapshot, source_obstacles);
-                let target_min_w = if item.src_w > 0 {
-                    col_limit.min(item.src_w + 6)
-                } else {
-                    0
-                };
-                if (nat_w as i32 + 14) > col_limit {
-                    let (_, _, wrap_h) = measure_text(
-                        &mut self.font_system,
-                        &item.trans,
-                        font_px,
-                        Some((col_limit - 12).max(40) as f32),
-                        font_name,
-                    );
-                    (col_limit, wrap_h as i32 + 6)
-                } else {
-                    (
-                        avail_w.min(target_min_w.max(nat_w as i32 + 14)),
-                        nat_h as i32 + 6,
-                    )
-                }
-            } else {
-                let rw = avail_w.min(item.max_width.max(nat_w as i32 + 6));
-                if (nat_w as i32 + 6) > avail_w {
-                    let (_, _, wrap_h) = measure_text(
-                        &mut self.font_system,
-                        &item.trans,
-                        font_px,
-                        Some((rw - 4).max(40) as f32),
-                        font_name,
-                    );
-                    (rw, wrap_h as i32 + 2)
-                } else {
-                    (rw, nat_h as i32 + 2)
-                }
-            };
-
-            let label_h = if style == OverlayStyle::Inplace {
-                let item_x0 = item.src_left_mon;
-                let item_x1 = item_x0 + item.src_w.max(render_w);
-                let next_below_top = items_snapshot
-                    .iter()
-                    .filter(|other| {
-                        other.src_top_mon > item.src_top_mon + 8 && {
-                            let ox0 = other.src_left_mon;
-                            let ox1 = ox0 + other.src_w.max(other.max_width);
-                            item_x0 < ox1 && ox0 < item_x1
-                        }
-                    })
-                    .map(|other| other.src_top_mon)
-                    .min();
-
-                let mut effective_src_h = src_h.min(measured_h + 24);
-                if let Some(next_top) = next_below_top {
-                    effective_src_h = effective_src_h.min((next_top - item.src_top_mon - 3).max(0));
-                }
-                measured_h.max(effective_src_h)
-            } else {
-                item.est_height.max(measured_h)
-            };
-            item.est_height = label_h;
-            item.actual_w = render_w;
-            item.pos_x = item.pos_x.clamp(4, (self.mon_w - render_w - 4).max(4));
-
-            if style == OverlayStyle::Above {
-                let above_y = item.src_top_mon - label_h - 5;
-                item.pos_y = if above_y >= 8 {
-                    above_y.clamp(4, (self.mon_h - label_h - 8).max(4))
-                } else {
-                    (item.src_bottom_mon + 5).clamp(4, (self.mon_h - label_h - 8).max(4))
-                };
-            } else {
-                item.pos_y = item.src_top_mon.clamp(4, (self.mon_h - label_h - 8).max(4));
-            }
-        }
-
-        match style {
-            OverlayStyle::Above => {
-                resolve_subtitle_collisions(items, self.mon_h, source_obstacles, false);
-            }
-            OverlayStyle::Inplace => {
-                resolve_subtitle_collisions(items, self.mon_h, &[], true);
-            }
-        }
-
-        let mut prepared = Vec::with_capacity(items.len());
-        let mut masks = Vec::with_capacity(items.len());
-        for item in items.iter() {
-            prepared.push(PreparedDraw {
-                x: item.pos_x,
-                y: item.pos_y,
-                w: item.actual_w,
-                h: item.est_height,
-                font_size: self.appearance.scaled_font_px(item.font_size),
-                text: item.trans.clone(),
-                style,
-                bg_rgba: item.bg_rgba,
-            });
-            masks.push(Rect::from_xywh(
-                item.pos_x - scan_offset.0,
-                item.pos_y - scan_offset.1,
-                item.actual_w,
-                item.est_height,
-            ));
-        }
+        let (prepared, masks) = prepare_draw_items(
+            items,
+            source_obstacles,
+            style,
+            scan_offset,
+            self.mon_w,
+            self.mon_h,
+            &mut self.font_system,
+            &self.appearance,
+        );
 
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let _ = self.tx.send(OverlayCmd::Render {
@@ -666,15 +759,77 @@ mod tests {
 
     #[test]
     fn selects_contrasting_text_for_sampled_backgrounds() {
-        assert_eq!(inplace_palette(None), ([14, 15, 22, 245], [245, 247, 255]));
+        assert_eq!(inplace_palette(None), ([14, 15, 22, 255], [245, 247, 255]));
         assert_eq!(
             inplace_palette(Some([240, 235, 220, 240])),
-            ([240, 235, 220, 240], [18, 20, 28])
+            ([240, 235, 220, 255], [18, 20, 28])
         );
         assert_eq!(
             inplace_palette(Some([20, 24, 34, 240])),
-            ([20, 24, 34, 240], [245, 247, 255])
+            ([20, 24, 34, 255], [245, 247, 255])
         );
+    }
+
+    #[test]
+    fn inplace_replacement_completely_covers_multiline_source_without_exposing_strokes() {
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+        let mut items = vec![
+            OverlayItem {
+                pos_x: 72,
+                pos_y: 158,
+                font_size: 20,
+                max_width: 300,
+                est_height: 44,
+                actual_w: 300,
+                trans: "Yosuke Hanamura".to_string(),
+                src_left_mon: 72,
+                src_w: 280,
+                src_top_mon: 158,
+                src_bottom_mon: 202,
+                bg_rgba: Some([255, 140, 0, 255]),
+            },
+            // Two-line Japanese dialogue block (height = 110px) with shorter 1-line English translation
+            OverlayItem {
+                pos_x: 88,
+                pos_y: 244,
+                font_size: 22,
+                max_width: 940,
+                est_height: 110,
+                actual_w: 940,
+                trans: "That's Amagi! That was totally her—she even gave her name!".to_string(),
+                src_left_mon: 88,
+                src_w: 940,
+                src_top_mon: 244,
+                src_bottom_mon: 354,
+                bg_rgba: Some([110, 96, 65, 255]),
+            },
+        ];
+
+        let (prepared, _masks) = prepare_draw_items(
+            &mut items,
+            &[],
+            OverlayStyle::Inplace,
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+
+        assert_eq!(prepared.len(), 2);
+        // Speaker replacement fully covers original speaker box with outward bleed padding
+        assert!(prepared[0].x <= 72 - 4);
+        assert!(prepared[0].y <= 158 - 4);
+        assert!(prepared[0].x + prepared[0].w >= 72 + 280 + 4);
+        assert!(prepared[0].y + prepared[0].h >= 202 + 4);
+        // Dialogue replacement fully covers BOTH Japanese lines (244..354) with outward bleed padding
+        assert!(prepared[1].x <= 88 - 6);
+        assert!(prepared[1].y <= 244 - 6);
+        assert!(prepared[1].x + prepared[1].w >= 88 + 940 + 6);
+        assert!(prepared[1].y + prepared[1].h >= 354 + 6);
+        // Speaker and dialogue patches must never overlap each other
+        assert!(prepared[0].y + prepared[0].h <= prepared[1].y);
     }
 
     #[test]
