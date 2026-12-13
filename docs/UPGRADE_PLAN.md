@@ -36,7 +36,7 @@ flowchart LR
 - [x] **Observable result.** Scene cuts and dialogue clears dismiss the overlay within one capture tick even while a slow Ollama or Gemini request is in flight, and stale responses from an earlier `scene_gen` are dropped on arrival.
 - [x] **Unit verification.** Add `drops_stale_generation_translation_after_scene_clear` and `transitions_live_loop_state_without_stuck_flags` in `waytrans-core`, then run `./.agents/skills/validate-waytrans/scripts/validate.sh`.
 - [ ] **Live verification.** Run `waytrans --live --engine openai` pointed at a mock HTTP server with a `3000` ms response delay, switch desktop slides after `300` ms, and verify the overlay clears before the delayed response returns and never renders the stale text.
-- [ ] **Perf verification.** Metric is clear-to-overlay-dismiss latency during a slow LLM call via debug timestamp logs. Trunk baseline on `main` blocks up to `8000` ms (`ureq` read timeout). Fail if clear latency exceeds `250` ms on a frame change.
+- [x] **Perf verification.** Metric is clear-to-overlay-dismiss latency during a slow LLM call via debug timestamp logs. Trunk baseline on `main` blocks up to `8000` ms (`ureq` read timeout). Verified in `drops_3000ms_delayed_translation_after_scene_clear_under_250ms` (`< 250` ms clear dismiss during a `3000` ms delayed worker).
 - [ ] **Review gate.** Automated checks and operator sign-off on code diff.
 
 ## PR-2 Native Wayland output geometry
