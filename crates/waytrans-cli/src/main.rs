@@ -15,7 +15,10 @@ use waytrans_core::translator::{
     detect_local_ollama_model, find_profile_for_window, unload_local_ollama_model,
     TranslatorService,
 };
-use waytrans_core::{Engine, OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture};
+use waytrans_core::{
+    load_appearance_config, AppearanceOverrides, ContrastMode, Engine, OverlayAppearance,
+    OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture,
+};
 use waytrans_ocr::{read_blocks_from_frame, setup_japanese_models, TesseractOcr};
 
 #[cfg(target_os = "linux")]
@@ -50,6 +53,25 @@ enum CliCaptureBackend {
     Auto,
     Portal,
     Grim,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliContrast {
+    Auto,
+    High,
+    Light,
+    Dark,
+}
+
+impl From<CliContrast> for ContrastMode {
+    fn from(c: CliContrast) -> Self {
+        match c {
+            CliContrast::Auto => ContrastMode::Auto,
+            CliContrast::High => ContrastMode::High,
+            CliContrast::Light => ContrastMode::Light,
+            CliContrast::Dark => ContrastMode::Dark,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -181,6 +203,35 @@ struct Args {
         help = "Subtitle font family name for overlay rendering"
     )]
     font_family: Option<String>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_FONT_SCALE",
+        help = "Subtitle font size multiplier (0.5 to 2.5)"
+    )]
+    font_scale: Option<f32>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_OUTLINE_COLOR",
+        help = "Subtitle outline color in #RRGGBB or #RRGGBBAA hex"
+    )]
+    outline_color: Option<String>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_CONTRAST",
+        value_enum,
+        help = "Subtitle contrast mode ('auto', 'high', 'light', or 'dark')"
+    )]
+    contrast: Option<CliContrast>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_CONFIG",
+        help = "Path to JSON appearance config file (default: ~/.config/waytrans/config.json)"
+    )]
+    config: Option<PathBuf>,
 
     #[arg(
         long,
@@ -421,7 +472,16 @@ fn run_live_loop(args: &Args) -> i32 {
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
 
-    let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, args.font_family.clone()) {
+    let appearance = match resolve_overlay_appearance(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Appearance config error: {e}");
+            notify_fallback("Config Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(&pid_path);
+            return 1;
+        }
+    };
+    let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
         Ok(o) => o,
         Err(e) => {
             notify_fallback("Overlay Error", &e.to_string(), "waytrans");
@@ -600,7 +660,8 @@ fn run_oneshot(args: &Args) -> i32 {
         );
     }
     if !args.no_overlay {
-        if let Ok(mut overlay) = WaylandLayerOverlay::new(mon_w, mon_h, args.font_family.clone()) {
+        let appearance = resolve_overlay_appearance(args).unwrap_or_default();
+        if let Ok(mut overlay) = WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
             let mut items = vec![OverlayItem {
                 pos_x: (rx - mon_x).max(8),
                 pos_y: (ry - mon_y).max(8),
@@ -642,6 +703,17 @@ fn run_oneshot(_args: &Args) -> i32 {
 #[cfg(not(target_os = "linux"))]
 fn stop_live() -> bool {
     false
+}
+
+fn resolve_overlay_appearance(args: &Args) -> waytrans_core::Result<OverlayAppearance> {
+    let file_overrides = load_appearance_config(args.config.as_deref())?;
+    let cli_overrides = AppearanceOverrides {
+        font_family: args.font_family.clone(),
+        font_scale: args.font_scale,
+        outline_color: args.outline_color.clone(),
+        contrast: args.contrast.map(Into::into),
+    };
+    OverlayAppearance::resolve(file_overrides.as_ref(), &cli_overrides)
 }
 
 fn main() {

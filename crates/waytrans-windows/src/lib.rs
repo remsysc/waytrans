@@ -1,5 +1,6 @@
 use waytrans_core::{
-    Frame, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result, ScreenCapture, WaytransError,
+    Frame, OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result,
+    ScreenCapture, WaytransError,
 };
 
 /// Windows screen/window capture backend (Windows.Graphics.Capture / DXGI).
@@ -43,13 +44,20 @@ impl ScreenCapture for WindowsCapture {
 }
 
 /// Windows click-through layered HUD overlay (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST).
-pub struct WindowsOverlay;
+pub struct WindowsOverlay {
+    appearance: OverlayAppearance,
+}
 
 impl WindowsOverlay {
-    pub fn new() -> Result<Self> {
+    pub fn new(appearance: OverlayAppearance) -> Result<Self> {
+        let _ = appearance;
         Err(WaytransError::Overlay(
             "WindowsOverlay requires running on Windows".into(),
         ))
+    }
+
+    pub fn appearance(&self) -> &OverlayAppearance {
+        &self.appearance
     }
 }
 
