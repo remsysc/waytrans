@@ -25,6 +25,12 @@ use waytrans_wayland::{
     GrimCapture, WaylandCapture, WaylandLayerOverlay,
 };
 
+#[cfg(target_os = "windows")]
+use waytrans_windows::{
+    copy_to_clipboard, get_active_monitor_geometry, get_active_window_identity, notify_fallback,
+    signal_stop_live, WindowsCapture, WindowsLiveInstance, WindowsOverlay,
+};
+
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliZone {
     All,
@@ -627,19 +633,216 @@ fn run_oneshot(args: &Args) -> i32 {
     0
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn stop_live() -> bool {
+    signal_stop_live()
+}
+
+#[cfg(target_os = "windows")]
+fn run_live_loop(args: &Args) -> i32 {
+    let Some(instance) = WindowsLiveInstance::acquire() else {
+        signal_stop_live();
+        println!("Live translation stopped.");
+        return 0;
+    };
+
+    let ocr = TesseractOcr::new(true, true);
+    if let Err(e) = ocr.check_available() {
+        notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
+        return 1;
+    }
+
+    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+    let (scan_x, scan_y, scan_w, scan_h) = match args.zone {
+        CliZone::Bottom => {
+            let sh = ((mon_h as f64 * 0.35) as u32).max(1);
+            (mon_x, mon_y + (mon_h - sh) as i32, mon_w, sh)
+        }
+        CliZone::All => (mon_x, mon_y, mon_w, mon_h),
+    };
+
+    let style: OverlayStyle = args.style.into();
+    let (engine, resolved_api_url, resolved_model) =
+        resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
+
+    let capture = match WindowsCapture::new(
+        scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            notify_fallback("Capture Error", &e.to_string(), "waytrans");
+            return 1;
+        }
+    };
+
+    let overlay = match WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, args.font_family.clone()) {
+        Ok(o) => o,
+        Err(e) => {
+            notify_fallback("Overlay Error", &e.to_string(), "waytrans");
+            return 1;
+        }
+    };
+
+    let resolved_profile = args.profile.clone().or_else(|| {
+        get_active_window_identity()
+            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
+    });
+    let translator = Arc::new(
+        TranslatorService::new(
+            engine,
+            resolved_api_url.clone(),
+            resolved_model.clone(),
+            None,
+        )
+        .with_profile(resolved_profile),
+    );
+    translator.load_persistent_cache();
+
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let r = Arc::clone(&running);
+        let _ = ctrlc::set_handler(move || {
+            r.store(false, Ordering::SeqCst);
+        });
+    }
+
+    let tray_state = tray::TrayState {
+        enabled: Arc::new(AtomicBool::new(true)),
+        running: Arc::clone(&running),
+        style: Arc::new(Mutex::new(style)),
+    };
+    let _tray_guard = if !args.no_tray {
+        tray::start_tray(tray_state.clone())
+    } else {
+        None
+    };
+
+    let base_interval = Duration::from_secs_f64(args.interval.max(0.05));
+    let effective_psm = if matches!(args.zone, CliZone::Bottom) { 6 } else { 11 };
+    let config = LiveSessionConfig::new(
+        args.source.clone(),
+        args.target.clone(),
+        effective_psm,
+        style,
+        base_interval,
+    );
+    let mut session = LiveSession::new(
+        capture,
+        ocr,
+        overlay,
+        Arc::clone(&translator),
+        config,
+        Instant::now(),
+    );
+
+    while running.load(Ordering::SeqCst) && !instance.stop_requested() {
+        let is_enabled = tray_state.enabled.load(Ordering::Relaxed);
+        session.set_paused(!is_enabled);
+        if !is_enabled {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let current_style = *tray_state.style.lock().unwrap();
+        session.set_style(current_style);
+        let next_delay = session.tick(Instant::now());
+        thread::sleep(next_delay);
+    }
+
+    session.shutdown();
+    translator.save_persistent_cache();
+    if engine == Engine::OpenAi {
+        unload_local_ollama_model(resolved_api_url.as_deref(), resolved_model.as_deref());
+    }
+    info!("Windows live translation stopped cleanly");
+    0
+}
+
+#[cfg(target_os = "windows")]
+fn run_oneshot(args: &Args) -> i32 {
+    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+    let mut capture = match WindowsCapture::new(mon_x, mon_y, mon_w, mon_h, mon_x, mon_y, mon_w, mon_h) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Capture error: {e}");
+            return 1;
+        }
+    };
+    let frame = match capture.capture() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Capture error: {e}");
+            return 1;
+        }
+    };
+    let ocr = TesseractOcr::new(false, false);
+    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("OCR error: {e}");
+            return 1;
+        }
+    };
+    if blocks.is_empty() {
+        return 0;
+    }
+    let source_text: String = blocks
+        .iter()
+        .map(|b| b.combined_text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (engine, resolved_api_url, resolved_model) =
+        resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
+    let translator = TranslatorService::new(engine, resolved_api_url, resolved_model, None);
+    match translator.translate_single(&source_text, &args.source, &args.target) {
+        Ok(translated) if !translated.trim().is_empty() => {
+            if !args.no_clipboard {
+                copy_to_clipboard(&translated);
+            }
+            if !args.no_overlay {
+                if let Ok(mut overlay) = WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, args.font_family.clone()) {
+                    let mut items = vec![OverlayItem {
+                        pos_x: 32,
+                        pos_y: 32,
+                        font_size: 16,
+                        max_width: mon_w.min(850) as i32,
+                        est_height: 40,
+                        actual_w: mon_w.min(850) as i32,
+                        trans: translated,
+                        src_left_mon: 32,
+                        src_w: mon_w.min(850) as i32,
+                        src_top_mon: 32,
+                        src_bottom_mon: 72,
+                        bg_rgba: None,
+                    }];
+                    let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (0, 0));
+                    let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
+                    thread::sleep(Duration::from_secs(wait_secs));
+                    overlay.shutdown();
+                }
+            }
+            0
+        }
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("Translation error: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn run_live_loop(_args: &Args) -> i32 {
-    eprintln!("Windows live capture/overlay backend is not yet implemented.");
+    eprintln!("Live capture/overlay backend is not yet implemented on this platform.");
     1
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn run_oneshot(_args: &Args) -> i32 {
-    eprintln!("Windows oneshot capture/overlay backend is not yet implemented.");
+    eprintln!("Oneshot capture/overlay backend is not yet implemented on this platform.");
     1
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn stop_live() -> bool {
     false
 }
