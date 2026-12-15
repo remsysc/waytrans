@@ -8,15 +8,16 @@ use tracing::warn;
 use crate::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
 use crate::diff::{
     border_ring_signature, compute_image_signature, has_significant_change, region_patch_signature,
-    sample_text_block_style, underlay_signature, underlay_signature_changed,
+    sample_background_patch, sample_text_block_style, underlay_cell_coverage, underlay_signature,
+    underlay_signature_changed_masked,
 };
 use crate::layout::compute_smart_placement;
 use crate::ocr::read_blocks_from_frame;
 use crate::tracking::{same_row_superset, StableReadTracker, StickySubtitle, SubtitleReconciler};
 use crate::translator::{detect_block_roles_and_speakers, TranslatorService};
 use crate::types::{
-    boxes_overlap, significant_overlap, DialogueBlock, DialogueTurn, Frame, OcrEngine, OverlayItem,
-    OverlayRenderer, OverlayStyle, Rect, ScreenCapture, TextBlockStyle,
+    boxes_overlap, significant_overlap, BackgroundPatch, DialogueBlock, DialogueTurn, Frame,
+    OcrEngine, OverlayItem, OverlayRenderer, OverlayStyle, Rect, ScreenCapture, TextBlockStyle,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +279,8 @@ impl SelfCaptureGuard {
             let Some(curr) = underlay_signature(frame, sub.src_rect) else {
                 return false;
             };
-            underlay_signature_changed(prev, &curr)
+            let covered = underlay_cell_coverage(sub.src_rect, sub.bg_patch.as_deref());
+            underlay_signature_changed_masked(prev, &curr, &covered)
         })
     }
 
@@ -703,6 +705,7 @@ where
                             )
                     });
                     self.sticky_subtitles.push(StickySubtitle {
+                        bg_patch: pending.bg_patch,
                         source_text: pending.block.combined_text.clone(),
                         trans: trans.to_string(),
                         src_rect: pending.block.rect(),
@@ -994,6 +997,8 @@ where
                         .map(|block| {
                             let sampled_style = sample_text_block_style(&frame, block.rect());
                             PendingTranslationBlock {
+                                bg_patch: sample_background_patch(&frame, block.rect())
+                                    .map(Arc::new),
                                 patch_sig: region_patch_signature(&frame, block.rect()),
                                 border_sig: self.self_capture_guard.as_ref().and_then(|g| {
                                     g.border_sig_for_block(&frame, block.rect(), style)
@@ -1101,44 +1106,47 @@ where
 
         let underlay_self_capture =
             self.self_capture_guard.is_some() && style == OverlayStyle::Inplace;
-        let mut items_to_render: Vec<OverlayItem> = self
-            .sticky_subtitles
-            .iter()
-            .map(|s| {
-                let text_style = s.text_style.map(|mut st| {
-                    if let Some(ref mut surf) = st.surface_rect {
-                        surf.left += self.scan_offset.0;
-                        surf.right += self.scan_offset.0;
-                        surf.top += self.scan_offset.1;
-                        surf.bottom += self.scan_offset.1;
+        let mut items_to_render: Vec<OverlayItem> =
+            self.sticky_subtitles
+                .iter()
+                .map(|s| {
+                    let text_style = s.text_style.map(|mut st| {
+                        if let Some(ref mut surf) = st.surface_rect {
+                            surf.left += self.scan_offset.0;
+                            surf.right += self.scan_offset.0;
+                            surf.top += self.scan_offset.1;
+                            surf.bottom += self.scan_offset.1;
+                        }
+                        st
+                    });
+                    OverlayItem {
+                        bg_patch: s.bg_patch.as_ref().map(|p| {
+                            Arc::new(p.translated(self.scan_offset.0, self.scan_offset.1))
+                        }),
+                        pos_x: s.pos_x,
+                        pos_y: s.pos_y,
+                        font_size: s.font_size,
+                        max_width: s.max_width,
+                        est_height: s.est_height,
+                        actual_w: s.max_width,
+                        trans: s.trans.clone(),
+                        src_left_mon: self.scan_offset.0 + s.src_rect.left,
+                        src_w: s.src_rect.width(),
+                        src_top_mon: self.scan_offset.1 + s.src_rect.top,
+                        src_bottom_mon: self.scan_offset.1 + s.src_rect.bottom,
+                        bg_rgba: s.bg_rgba.map(|mut c| {
+                            c[3] = if underlay_self_capture {
+                                SELF_CAPTURE_UNDERLAY_ALPHA
+                            } else {
+                                255
+                            };
+                            c
+                        }),
+                        bg_gradient: s.bg_gradient,
+                        text_style,
                     }
-                    st
-                });
-                OverlayItem {
-                    pos_x: s.pos_x,
-                    pos_y: s.pos_y,
-                    font_size: s.font_size,
-                    max_width: s.max_width,
-                    est_height: s.est_height,
-                    actual_w: s.max_width,
-                    trans: s.trans.clone(),
-                    src_left_mon: self.scan_offset.0 + s.src_rect.left,
-                    src_w: s.src_rect.width(),
-                    src_top_mon: self.scan_offset.1 + s.src_rect.top,
-                    src_bottom_mon: self.scan_offset.1 + s.src_rect.bottom,
-                    bg_rgba: s.bg_rgba.map(|mut c| {
-                        c[3] = if underlay_self_capture {
-                            SELF_CAPTURE_UNDERLAY_ALPHA
-                        } else {
-                            255
-                        };
-                        c
-                    }),
-                    bg_gradient: s.bg_gradient,
-                    text_style,
-                }
-            })
-            .collect();
+                })
+                .collect();
 
         let prev_mask_count = if unmasked_scan {
             0
@@ -1183,6 +1191,7 @@ where
 
 #[derive(Debug, Clone)]
 pub struct PendingTranslationBlock {
+    pub bg_patch: Option<Arc<BackgroundPatch>>,
     pub block: DialogueBlock,
     pub patch_sig: Option<Vec<u8>>,
     pub border_sig: Option<Vec<u8>>,
@@ -1475,6 +1484,7 @@ mod tests {
             scene_gen,
             context_blocks: vec![blk.clone()],
             new_blocks: vec![PendingTranslationBlock {
+                bg_patch: None,
                 block: blk,
                 patch_sig: None,
                 border_sig: None,

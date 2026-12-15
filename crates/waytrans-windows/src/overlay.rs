@@ -22,6 +22,7 @@ pub const WDA_EXCLUDEFROMCAPTURE_FLAG: u32 = 0x0000_0011;
 
 #[derive(Clone, Debug)]
 pub struct PreparedOverlayItem {
+    pub bg_patch: Option<std::sync::Arc<waytrans_core::BackgroundPatch>>,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -53,6 +54,43 @@ fn blend_pixel_premul(dst: &mut PremultipliedColorU8, sr: u8, sg: u8, sb: u8, sa
 
     if let Some(px) = PremultipliedColorU8::from_rgba(out_r, out_g, out_b, out_a) {
         *dst = px;
+    }
+}
+
+fn blit_background_patch(
+    pixmap: &mut Pixmap,
+    patch: &waytrans_core::BackgroundPatch,
+    max_alpha: u8,
+) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let x0 = patch.left.max(0);
+    let y0 = patch.top.max(0);
+    let x1 = (patch.left + patch.width as i32).min(pw);
+    let y1 = (patch.top + patch.height as i32).min(ph);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let pixels = pixmap.pixels_mut();
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let li = (py - patch.top) as usize * patch.width as usize + (px - patch.left) as usize;
+            let m = patch.mask[li];
+            if m == 0 {
+                continue;
+            }
+            let a = ((m as u32 * max_alpha as u32 + 127) / 255) as u8;
+            if a == 0 {
+                continue;
+            }
+            blend_pixel_premul(
+                &mut pixels[py as usize * pw as usize + px as usize],
+                patch.rgb[li * 3],
+                patch.rgb[li * 3 + 1],
+                patch.rgb[li * 3 + 2],
+                a,
+            );
+        }
     }
 }
 
@@ -322,7 +360,7 @@ fn rasterize_subtitles_bgra_with_appearance(
 
     for item in items {
         let pad_x = if item.style == OverlayStyle::Inplace {
-            6.0
+            4.0
         } else {
             2.0
         };
@@ -338,22 +376,53 @@ fn rasterize_subtitles_bgra_with_appearance(
         if item.style == OverlayStyle::Inplace {
             let resolved =
                 appearance.resolve_inplace_style(item.bg_rgba, item.bg_gradient, item.text_style);
-            fill_inplace_patch(
-                &mut pixmap,
-                item.x,
-                item.y,
-                item.w,
-                item.h,
-                [
-                    resolved.bg_rgba[0],
-                    resolved.bg_rgba[1],
-                    resolved.bg_rgba[2],
-                ],
-                resolved.bg_gradient,
-                resolved.bg_rgba[3],
-                resolved.busy_background,
-            );
+            if appearance.contrast == waytrans_core::ContrastMode::Auto {
+                if let Some(patch) = &item.bg_patch {
+                    blit_background_patch(&mut pixmap, patch, resolved.bg_rgba[3]);
+                } else {
+                    fill_inplace_patch(
+                        &mut pixmap,
+                        item.x,
+                        item.y,
+                        item.w,
+                        item.h,
+                        [
+                            resolved.bg_rgba[0],
+                            resolved.bg_rgba[1],
+                            resolved.bg_rgba[2],
+                        ],
+                        resolved.bg_gradient,
+                        resolved.bg_rgba[3],
+                        resolved.busy_background,
+                    );
+                }
+            } else {
+                fill_inplace_patch(
+                    &mut pixmap,
+                    item.x,
+                    item.y,
+                    item.w,
+                    item.h,
+                    [
+                        resolved.bg_rgba[0],
+                        resolved.bg_rgba[1],
+                        resolved.bg_rgba[2],
+                    ],
+                    resolved.bg_gradient,
+                    resolved.bg_rgba[3],
+                    resolved.busy_background,
+                );
+            }
             let text_y = item.y + ((item.h as f32 - th) / 2.0).max(2.0).round() as i32;
+            let centered = item
+                .text_style
+                .map(|s| s.centered_in_surface)
+                .unwrap_or(false);
+            let text_x = if centered {
+                item.x + ((item.w as f32 - _tw) / 2.0).max(pad_x).round() as i32
+            } else {
+                item.x + pad_x as i32
+            };
             if let Some([out_r, out_g, out_b, out_a]) = resolved.outline_rgba {
                 if out_a > 0 {
                     let outline = TextColor::rgba(out_r, out_g, out_b, out_a);
@@ -372,7 +441,7 @@ fn rasterize_subtitles_bgra_with_appearance(
                             font_system,
                             swash_cache,
                             &buf,
-                            item.x + pad_x as i32 + ox,
+                            text_x + ox,
                             text_y + oy,
                             outline,
                         );
@@ -384,7 +453,7 @@ fn rasterize_subtitles_bgra_with_appearance(
                 font_system,
                 swash_cache,
                 &buf,
-                item.x + pad_x as i32,
+                text_x,
                 text_y,
                 TextColor::rgb(resolved.fg_rgb[0], resolved.fg_rgb[1], resolved.fg_rgb[2]),
             );
@@ -734,16 +803,26 @@ pub fn prepare_layout_items(
             font_size: font_px,
             text,
             style,
+            bg_patch: item.bg_patch.clone(),
             bg_rgba: item.bg_rgba,
             bg_gradient: item.bg_gradient,
             text_style: item.text_style,
         });
-        masks.push(Rect::from_xywh(
-            item.pos_x - scan_offset.0,
-            item.pos_y - scan_offset.1,
-            item.actual_w,
-            item.est_height,
-        ));
+        let mut mask = Rect::from_xywh(item.pos_x, item.pos_y, item.actual_w, item.est_height);
+        if let Some(patch) = &item.bg_patch {
+            mask = Rect {
+                left: mask.left.min(patch.left),
+                top: mask.top.min(patch.top),
+                right: mask.right.max(patch.left + patch.width as i32),
+                bottom: mask.bottom.max(patch.top + patch.height as i32),
+            };
+        }
+        masks.push(Rect {
+            left: mask.left - scan_offset.0,
+            top: mask.top - scan_offset.1,
+            right: mask.right - scan_offset.0,
+            bottom: mask.bottom - scan_offset.1,
+        });
     }
     (prepared, masks)
 }
@@ -1136,6 +1215,7 @@ mod tests {
             src_w: 100,
             src_top_mon: 70,
             src_bottom_mon: 128,
+            bg_patch: None,
             bg_rgba: Some([30, 80, 180, 255]),
             bg_gradient: None,
             text_style: Some(waytrans_core::TextBlockStyle {
@@ -1181,6 +1261,7 @@ mod tests {
             font_size: 18.0,
             text: "Hello Windows HUD".to_string(),
             style: OverlayStyle::Inplace,
+            bg_patch: None,
             bg_rgba: Some([20, 30, 60, 240]),
             bg_gradient: None,
             text_style: None,

@@ -998,6 +998,7 @@ mod tests {
             src_w: actual_w,
             src_top_mon: y,
             src_bottom_mon: y + h,
+            bg_patch: None,
             bg_rgba: None,
             bg_gradient: None,
             text_style: None,
