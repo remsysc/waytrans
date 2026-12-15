@@ -1,7 +1,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::types::{significant_overlap, DialogueBlock, Rect};
+use crate::types::{significant_overlap, BackgroundGradient, DialogueBlock, Rect, TextBlockStyle};
 
 static SOFT_PUNCT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[…・.。、\s]+|[…・.。、\s]+$").expect("valid regex"));
@@ -130,6 +130,9 @@ pub struct StickySubtitle {
     pub src_patch_sig: Option<Vec<u8>>,
     pub border_sig: Option<Vec<u8>>,
     pub bg_rgba: Option<[u8; 4]>,
+    pub bg_gradient: Option<BackgroundGradient>,
+    pub text_style: Option<TextBlockStyle>,
+    pub underlay_sig: Option<Vec<u8>>,
     pub miss_count: usize,
 }
 
@@ -156,7 +159,11 @@ impl StableReadTracker {
         }
     }
 
-    pub fn update<F>(&mut self, blocks: &[DialogueBlock], fast_track_fn: F) -> (Vec<DialogueBlock>, bool)
+    pub fn update<F>(
+        &mut self,
+        blocks: &[DialogueBlock],
+        fast_track_fn: F,
+    ) -> (Vec<DialogueBlock>, bool)
     where
         F: Fn(&DialogueBlock) -> bool,
     {
@@ -229,11 +236,15 @@ impl SubtitleReconciler {
             let mut sub = sub_orig.clone();
 
             if let Some(ref f_inplace) = inplace_unchanged_fn {
-                if f_inplace(&sub) {
+                let conflicting_raw = raw_blocks.iter().any(|rb| {
+                    significant_overlap(sub.src_rect, rb.rect(), 0.35)
+                        && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+                });
+                if f_inplace(&sub) && !conflicting_raw {
                     sub.miss_count = 0;
+                    surviving.push(sub);
+                    continue;
                 }
-                surviving.push(sub);
-                continue;
             }
 
             let extended_in_raw = raw_blocks.iter().any(|rb| {
@@ -251,7 +262,9 @@ impl SubtitleReconciler {
             });
             if matched_raw {
                 sub.miss_count = 0;
-                if let (Some(ref f_src), Some(ref f_refresh)) = (&source_unchanged_fn, &refresh_patch_fn) {
+                if let (Some(ref f_src), Some(ref f_refresh)) =
+                    (&source_unchanged_fn, &refresh_patch_fn)
+                {
                     if !f_src(&sub) {
                         if let Some(sig) = f_refresh(&sub) {
                             sub.src_patch_sig = Some(sig);
@@ -348,7 +361,12 @@ mod tests {
         let truncated = StickySubtitle {
             source_text: "しかもなんか、バラエティ".into(),
             trans: "What's more, it's a variety teddy".into(),
-            src_rect: Rect { left: 80, top: 760, right: 520, bottom: 825 },
+            src_rect: Rect {
+                left: 80,
+                top: 760,
+                right: 520,
+                bottom: 825,
+            },
             pos_x: 80,
             pos_y: 760,
             font_size: 22,
@@ -357,6 +375,9 @@ mod tests {
             src_patch_sig: Some(vec![1; 256]),
             border_sig: None,
             bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            underlay_sig: None,
             miss_count: 0,
         };
         let completed = blk("しかもなんか、バラエティ番組みたいな…", 80, 760, 920, 825);
@@ -390,7 +411,12 @@ mod tests {
         let partial_left = StickySubtitle {
             source_text: "しかもなんか、バ".into(),
             trans: "What's more, Pa".into(),
-            src_rect: Rect { left: 60, top: 140, right: 300, bottom: 176 },
+            src_rect: Rect {
+                left: 60,
+                top: 140,
+                right: 300,
+                bottom: 176,
+            },
             pos_x: 60,
             pos_y: 140,
             font_size: 20,
@@ -399,12 +425,20 @@ mod tests {
             src_patch_sig: Some(vec![1; 256]),
             border_sig: None,
             bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            underlay_sig: None,
             miss_count: 0,
         };
         let partial_right = StickySubtitle {
             source_text: "みたいな".into(),
             trans: "I want to build it".into(),
-            src_rect: Rect { left: 640, top: 140, right: 800, bottom: 176 },
+            src_rect: Rect {
+                left: 640,
+                top: 140,
+                right: 800,
+                bottom: 176,
+            },
             pos_x: 640,
             pos_y: 140,
             font_size: 20,
@@ -413,6 +447,9 @@ mod tests {
             src_patch_sig: Some(vec![2; 256]),
             border_sig: None,
             bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            underlay_sig: None,
             miss_count: 0,
         };
         let full_raw = blk("しかもなんか、バラエティ番組みたいな…", 60, 140, 820, 176);

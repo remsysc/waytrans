@@ -158,6 +158,52 @@ impl Engine {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundGradient {
+    pub top_left: [u8; 3],
+    pub top_right: [u8; 3],
+    pub bottom_left: [u8; 3],
+    pub bottom_right: [u8; 3],
+}
+
+impl BackgroundGradient {
+    pub fn solid(rgb: [u8; 3]) -> Self {
+        Self {
+            top_left: rgb,
+            top_right: rgb,
+            bottom_left: rgb,
+            bottom_right: rgb,
+        }
+    }
+
+    pub fn sample(&self, u: f32, v: f32) -> [u8; 3] {
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let lerp = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
+            let inv = 1.0 - t;
+            [
+                (a[0] as f32 * inv + b[0] as f32 * t).round() as u8,
+                (a[1] as f32 * inv + b[1] as f32 * t).round() as u8,
+                (a[2] as f32 * inv + b[2] as f32 * t).round() as u8,
+            ]
+        };
+        let top = lerp(self.top_left, self.top_right, u);
+        let bottom = lerp(self.bottom_left, self.bottom_right, u);
+        lerp(top, bottom, v)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextBlockStyle {
+    pub bg_rgba: [u8; 4],
+    pub bg_gradient: Option<BackgroundGradient>,
+    pub fg_rgb: Option<[u8; 3]>,
+    pub outline_rgba: Option<[u8; 4]>,
+    pub surface_rect: Option<Rect>,
+    pub centered_in_surface: bool,
+    pub busy_background: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct OverlayItem {
     pub pos_x: i32,
@@ -172,6 +218,8 @@ pub struct OverlayItem {
     pub src_top_mon: i32,
     pub src_bottom_mon: i32,
     pub bg_rgba: Option<[u8; 4]>,
+    pub bg_gradient: Option<BackgroundGradient>,
+    pub text_style: Option<TextBlockStyle>,
 }
 
 /// Structured rolling turn for context-aware LLM translation.
