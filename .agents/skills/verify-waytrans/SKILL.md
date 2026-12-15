@@ -21,7 +21,7 @@ export WAYTRANS_VERIFY_EVIDENCE_DIR="/tmp/waytrans-evidence-$RUN_ID"
 ./.agents/skills/verify-waytrans/scripts/control-waytrans.sh build
 ```
 
-For short-lived CLI checks, `control-waytrans.sh run-cli` launches `target/debug/waytrans` with `XDG_CACHE_HOME=$WAYTRANS_VERIFY_RUN_DIR/cache` and `XDG_CONFIG_HOME=$WAYTRANS_VERIFY_RUN_DIR/config`. For live HUD runs, `control-waytrans.sh start-live` starts `waytrans --live --no-tray -V` in the background with `WAYTRANS_CAPTURE_BACKEND=grim` by default (so isolated runs do not trigger an interactive XDG Desktop Portal ScreenCast picker; explicit `--capture-backend` flags or `WAYTRANS_CAPTURE_BACKEND` overrides still win) and waits until `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` exists and matches the spawned PID.
+For short-lived CLI checks, `control-waytrans.sh run-cli` launches `target/debug/waytrans` with `XDG_CACHE_HOME=$WAYTRANS_VERIFY_RUN_DIR/cache` and `XDG_CONFIG_HOME=$WAYTRANS_VERIFY_RUN_DIR/config`. For live HUD runs, `control-waytrans.sh start-live` already passes `--live --no-tray -V`; do not pass `--no-tray` again in extra args. It unsets ambient `RUST_LOG`, sets `WAYTRANS_CAPTURE_BACKEND=grim` by default (explicit `--capture-backend` flags or `WAYTRANS_CAPTURE_BACKEND` overrides still win), and waits until `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` matches the spawned PID and `Live capture backend:` appears in the log.
 
 ## Doctor
 
@@ -36,7 +36,9 @@ Verify these signals in `doctor` output before running live HUD journeys.
 - `tool.grim` and `tool.python3` report `OK`.
 - `wayland: OK` confirms `WAYLAND_DISPLAY` and its runtime socket are reachable from this shell.
 - `tessdata: OK` points to a real `jpn.traineddata` file larger than 100 KB.
+- `libtesseract: OK` confirms `libtesseract.so.5` or `libtesseract.so` is loadable for Tesseract OCR checks.
 - `user_live_session: IDLE` confirms no personal `waytrans --live` session holds the screen.
+- `doctor` exits non-zero only if `binary`, `grim`, or `python3` is missing. Always inspect the printed `wayland`, `tessdata`, `libtesseract`, and `user_live_session` lines.
 
 ## Drive
 
@@ -70,9 +72,9 @@ Always run cleanup after finishing or after any failed attempt so no background 
 All operations run through [control-waytrans.sh](./scripts/control-waytrans.sh).
 
 - `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh build` compiles `target/debug/waytrans`.
-- `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh doctor` checks binary, tools, Wayland socket, `tessdata`, and user session state.
+- `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh doctor` checks binary, tools, Wayland socket, `tessdata`, `libtesseract`, and user session state.
 - `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out <dir> -- <args...>` runs `waytrans` in isolated XDG dirs and records stdout, stderr, command, and exit code.
-- `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh mock-llm --port <port> --delay-ms <ms> --translation <text> --log <file>` serves local `/v1/chat/completions` JSON responses and logs every request.
-- `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh start-live --log <file> -- [args...]` starts an isolated live HUD process and waits for `live.pid`.
+- `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh mock-llm --port <port> --delay-ms <ms> --translation <text> --log <file>` serves local `/v1/chat/completions` JSON responses, matches `Lines to translate (N):` in the request body to return an N-element `translations` array, and logs every request.
+- `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh start-live --log <file> -- [args...]` starts an isolated live HUD process and waits for `live.pid` and `Live capture backend:`.
 - `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh stop-live --out <dir>` runs `waytrans --stop-live` in isolated XDG dirs and confirms process exit.
 - `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh cleanup` terminates spawned PIDs and removes `$WAYTRANS_VERIFY_RUN_DIR`.
