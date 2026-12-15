@@ -5,19 +5,18 @@ use std::time::{Duration, Instant};
 
 use tracing::warn;
 
+use crate::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
 use crate::diff::{
     border_ring_signature, compute_image_signature, has_significant_change, region_patch_signature,
-    sample_local_background_rgba,
+    sample_text_block_style, underlay_signature, underlay_signature_changed,
 };
 use crate::layout::compute_smart_placement;
 use crate::ocr::read_blocks_from_frame;
-use crate::tracking::{
-    same_row_superset, StableReadTracker, StickySubtitle, SubtitleReconciler,
-};
+use crate::tracking::{same_row_superset, StableReadTracker, StickySubtitle, SubtitleReconciler};
 use crate::translator::{detect_block_roles_and_speakers, TranslatorService};
 use crate::types::{
     boxes_overlap, significant_overlap, DialogueBlock, DialogueTurn, Frame, OcrEngine, OverlayItem,
-    OverlayRenderer, OverlayStyle, Rect, ScreenCapture,
+    OverlayRenderer, OverlayStyle, Rect, ScreenCapture, TextBlockStyle,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +270,18 @@ impl SelfCaptureGuard {
         out
     }
 
+    pub fn underlay_changed(&self, frame: &Frame, sticky: &[StickySubtitle]) -> bool {
+        sticky.iter().any(|sub| {
+            let Some(ref prev) = sub.underlay_sig else {
+                return false;
+            };
+            let Some(curr) = underlay_signature(frame, sub.src_rect) else {
+                return false;
+            };
+            underlay_signature_changed(prev, &curr)
+        })
+    }
+
     pub fn border_unchanged(&self, frame: &Frame, sub: &StickySubtitle) -> bool {
         let Some(ref prev_sig) = sub.border_sig else {
             return false;
@@ -413,6 +424,7 @@ impl SelfCaptureGuard {
             for s in sticky {
                 s.border_sig =
                     border_ring_signature(&post_frame, s.src_rect, 20, &self.active_mask_rects);
+                s.underlay_sig = underlay_signature(&post_frame, s.src_rect);
             }
         }
         Some(sig)
@@ -702,6 +714,9 @@ where
                         src_patch_sig: pending.patch_sig,
                         border_sig: pending.border_sig,
                         bg_rgba: pending.bg_rgba,
+                        bg_gradient: pending.bg_gradient,
+                        text_style: pending.text_style,
+                        underlay_sig: None,
                         miss_count: 0,
                     });
                 }
@@ -732,6 +747,7 @@ where
         }
 
         let mut frame_changed = false;
+        let mut underlay_changed = false;
         let mut maybe_frame = frame_opt;
         if let Some(ref frame) = maybe_frame {
             let masks = self
@@ -746,6 +762,16 @@ where
                 .as_ref()
                 .map(|prev| has_significant_change(prev, &img_sig, 450, 12, 8))
                 .unwrap_or(true);
+            underlay_changed = style == OverlayStyle::Inplace
+                && !self.sticky_subtitles.is_empty()
+                && self
+                    .self_capture_guard
+                    .as_ref()
+                    .map(|g| g.underlay_changed(frame, &self.sticky_subtitles))
+                    .unwrap_or(false);
+            if underlay_changed {
+                frame_changed = true;
+            }
             if !frame_changed
                 && !self.state.must_scan(now)
                 && !deferred_peek_due
@@ -760,9 +786,10 @@ where
         let mut unmasked_scan = false;
         let mut deferred_restore_visible = false;
 
-        let raw_blocks = if let Some(mut frame) = maybe_frame.take().filter(|_| {
-            frame_changed || self.state.must_scan(now) || deferred_peek_due
-        }) {
+        let raw_blocks = if let Some(mut frame) = maybe_frame
+            .take()
+            .filter(|_| frame_changed || self.state.must_scan(now) || deferred_peek_due)
+        {
             let mut hid_for_inplace = false;
             if let Some(ref mut guard) = self.self_capture_guard {
                 if (frame_changed || deferred_peek_due)
@@ -773,8 +800,8 @@ where
                         .sticky_subtitles
                         .iter()
                         .all(|s| guard.border_unchanged(&frame, s));
-                    if !all_borders_unchanged {
-                        if guard.should_peek_inplace(style, true, now) {
+                    if underlay_changed || !all_borders_unchanged {
+                        if underlay_changed || guard.should_peek_inplace(style, true, now) {
                             guard.pending_border_peek = false;
                             attempted_inplace_peek = true;
                             let (clean_opt, kept_hidden) = guard.capture_unmasked_inplace_frame(
@@ -964,14 +991,18 @@ where
                     let pending_blocks: Vec<PendingTranslationBlock> = rec
                         .new_blocks
                         .iter()
-                        .map(|block| PendingTranslationBlock {
-                            patch_sig: region_patch_signature(&frame, block.rect()),
-                            border_sig: self
-                                .self_capture_guard
-                                .as_ref()
-                                .and_then(|g| g.border_sig_for_block(&frame, block.rect(), style)),
-                            bg_rgba: sample_local_background_rgba(&frame, block.rect()),
-                            block: block.clone(),
+                        .map(|block| {
+                            let sampled_style = sample_text_block_style(&frame, block.rect());
+                            PendingTranslationBlock {
+                                patch_sig: region_patch_signature(&frame, block.rect()),
+                                border_sig: self.self_capture_guard.as_ref().and_then(|g| {
+                                    g.border_sig_for_block(&frame, block.rect(), style)
+                                }),
+                                bg_rgba: sampled_style.map(|s| s.bg_rgba),
+                                bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
+                                text_style: sampled_style,
+                                block: block.clone(),
+                            }
                         })
                         .collect();
                     self.worker.submit(TranslationRequest {
@@ -1029,7 +1060,15 @@ where
         let text_sig: String = self
             .sticky_subtitles
             .iter()
-            .map(|s| format!("{}@{},{}:{}", s.source_text, s.pos_x / 8, s.pos_y / 8, s.trans))
+            .map(|s| {
+                format!(
+                    "{}@{},{}:{}",
+                    s.source_text,
+                    s.pos_x / 8,
+                    s.pos_y / 8,
+                    s.trans
+                )
+            })
             .collect::<Vec<_>>()
             .join("|");
 
@@ -1060,22 +1099,44 @@ where
             guard.record_render_committed(style, !self.sticky_subtitles.is_empty(), now);
         }
 
+        let underlay_self_capture =
+            self.self_capture_guard.is_some() && style == OverlayStyle::Inplace;
         let mut items_to_render: Vec<OverlayItem> = self
             .sticky_subtitles
             .iter()
-            .map(|s| OverlayItem {
-                pos_x: s.pos_x,
-                pos_y: s.pos_y,
-                font_size: s.font_size,
-                max_width: s.max_width,
-                est_height: s.est_height,
-                actual_w: s.max_width,
-                trans: s.trans.clone(),
-                src_left_mon: self.scan_offset.0 + s.src_rect.left,
-                src_w: s.src_rect.width(),
-                src_top_mon: self.scan_offset.1 + s.src_rect.top,
-                src_bottom_mon: self.scan_offset.1 + s.src_rect.bottom,
-                bg_rgba: s.bg_rgba,
+            .map(|s| {
+                let text_style = s.text_style.map(|mut st| {
+                    if let Some(ref mut surf) = st.surface_rect {
+                        surf.left += self.scan_offset.0;
+                        surf.right += self.scan_offset.0;
+                        surf.top += self.scan_offset.1;
+                        surf.bottom += self.scan_offset.1;
+                    }
+                    st
+                });
+                OverlayItem {
+                    pos_x: s.pos_x,
+                    pos_y: s.pos_y,
+                    font_size: s.font_size,
+                    max_width: s.max_width,
+                    est_height: s.est_height,
+                    actual_w: s.max_width,
+                    trans: s.trans.clone(),
+                    src_left_mon: self.scan_offset.0 + s.src_rect.left,
+                    src_w: s.src_rect.width(),
+                    src_top_mon: self.scan_offset.1 + s.src_rect.top,
+                    src_bottom_mon: self.scan_offset.1 + s.src_rect.bottom,
+                    bg_rgba: s.bg_rgba.map(|mut c| {
+                        c[3] = if underlay_self_capture {
+                            SELF_CAPTURE_UNDERLAY_ALPHA
+                        } else {
+                            255
+                        };
+                        c
+                    }),
+                    bg_gradient: s.bg_gradient,
+                    text_style,
+                }
             })
             .collect();
 
@@ -1100,11 +1161,9 @@ where
         if let Ok(new_masks) = update_res {
             if let Some(ref mut guard) = self.self_capture_guard {
                 let mask_shrunk = guard.update_masks(new_masks, prev_mask_count);
-                if let Some(sig) = guard.settle_after_render(
-                    &mut self.capture,
-                    style,
-                    &mut self.sticky_subtitles,
-                ) {
+                if let Some(sig) =
+                    guard.settle_after_render(&mut self.capture, style, &mut self.sticky_subtitles)
+                {
                     self.state.last_img_sig = Some(sig);
                 }
                 if mask_shrunk {
@@ -1128,6 +1187,8 @@ pub struct PendingTranslationBlock {
     pub patch_sig: Option<Vec<u8>>,
     pub border_sig: Option<Vec<u8>>,
     pub bg_rgba: Option<[u8; 4]>,
+    pub bg_gradient: Option<crate::types::BackgroundGradient>,
+    pub text_style: Option<TextBlockStyle>,
 }
 
 #[derive(Debug, Clone)]
@@ -1418,6 +1479,8 @@ mod tests {
                 patch_sig: None,
                 border_sig: None,
                 bg_rgba: None,
+                bg_gradient: None,
+                text_style: None,
             }],
             viewport_height: 360,
             dialogue_history: Vec::new(),

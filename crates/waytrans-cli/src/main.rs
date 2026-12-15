@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use tracing::info;
-use waytrans_core::diff::sample_local_background_rgba;
+use waytrans_core::diff::sample_text_block_style;
 use waytrans_core::layout::compute_smart_placement;
 use waytrans_core::live::{LiveSession, LiveSessionConfig};
 use waytrans_core::translator::{
@@ -142,7 +142,12 @@ fn resolve_engine_and_model(
     }
 }
 
-const VERSION_STR: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("WAYTRANS_BUILD_ID"), ")");
+const VERSION_STR: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("WAYTRANS_BUILD_ID"),
+    ")"
+);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -400,7 +405,6 @@ fn stop_live() -> bool {
     true
 }
 
-
 #[cfg(target_os = "linux")]
 fn run_live_loop(args: &Args) -> i32 {
     let Some(_lock) = acquire_live_lock() else {
@@ -427,7 +431,12 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     }
 
-    let ocr = DynamicOcr::new(args.ocr_engine.into(), true, true, args.onnx_model_dir.clone());
+    let ocr = DynamicOcr::new(
+        args.ocr_engine.into(),
+        true,
+        true,
+        args.onnx_model_dir.clone(),
+    );
     if let Err(e) = ocr.check_available() {
         eprintln!("OCR engine '{}' unavailable: {e}", ocr.backend_name());
         notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
@@ -644,8 +653,14 @@ fn run_oneshot(args: &Args) -> i32 {
         }
     };
 
-    let ocr = DynamicOcr::new(args.ocr_engine.into(), false, false, args.onnx_model_dir.clone());
-    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0) {
+    let ocr = DynamicOcr::new(
+        args.ocr_engine.into(),
+        false,
+        false,
+        args.onnx_model_dir.clone(),
+    );
+    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0)
+    {
         Ok(b) => b,
         Err(e) => {
             eprintln!("OCR error: {e}");
@@ -689,7 +704,11 @@ fn run_oneshot(args: &Args) -> i32 {
         match translator.translate_single(&source_text, &args.source, &args.target) {
             Ok(t) if !t.trim().is_empty() => t,
             Ok(_) => {
-                notify_fallback(&source_text, "Translation returned empty result.", "waytrans");
+                notify_fallback(
+                    &source_text,
+                    "Translation returned empty result.",
+                    "waytrans",
+                );
                 return 0;
             }
             Err(e) => {
@@ -748,7 +767,12 @@ fn run_live_loop(args: &Args) -> i32 {
         return 0;
     };
 
-    let ocr = DynamicOcr::new(args.ocr_engine.into(), true, true, args.onnx_model_dir.clone());
+    let ocr = DynamicOcr::new(
+        args.ocr_engine.into(),
+        true,
+        true,
+        args.onnx_model_dir.clone(),
+    );
     if let Err(e) = ocr.check_available() {
         notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
         return 1;
@@ -767,15 +791,14 @@ fn run_live_loop(args: &Args) -> i32 {
     let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
 
-    let capture = match WindowsCapture::new(
-        scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            notify_fallback("Capture Error", &e.to_string(), "waytrans");
-            return 1;
-        }
-    };
+    let capture =
+        match WindowsCapture::new(scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h) {
+            Ok(c) => c,
+            Err(e) => {
+                notify_fallback("Capture Error", &e.to_string(), "waytrans");
+                return 1;
+            }
+        };
 
     let appearance = match resolve_overlay_appearance(args) {
         Ok(a) => a,
@@ -827,7 +850,11 @@ fn run_live_loop(args: &Args) -> i32 {
     };
 
     let base_interval = Duration::from_secs_f64(args.interval.max(0.05));
-    let effective_psm = if matches!(args.zone, CliZone::Bottom) { 6 } else { 11 };
+    let effective_psm = if matches!(args.zone, CliZone::Bottom) {
+        6
+    } else {
+        11
+    };
     let config = LiveSessionConfig::new(
         args.source.clone(),
         args.target.clone(),
@@ -869,13 +896,14 @@ fn run_live_loop(args: &Args) -> i32 {
 #[cfg(target_os = "windows")]
 fn run_oneshot(args: &Args) -> i32 {
     let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
-    let mut capture = match WindowsCapture::new(mon_x, mon_y, mon_w, mon_h, mon_x, mon_y, mon_w, mon_h) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Capture error: {e}");
-            return 1;
-        }
-    };
+    let mut capture =
+        match WindowsCapture::new(mon_x, mon_y, mon_w, mon_h, mon_x, mon_y, mon_w, mon_h) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Capture error: {e}");
+                return 1;
+            }
+        };
     let frame = match capture.capture() {
         Ok(f) => f,
         Err(e) => {
@@ -883,8 +911,14 @@ fn run_oneshot(args: &Args) -> i32 {
             return 1;
         }
     };
-    let ocr = DynamicOcr::new(args.ocr_engine.into(), false, false, args.onnx_model_dir.clone());
-    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0) {
+    let ocr = DynamicOcr::new(
+        args.ocr_engine.into(),
+        false,
+        false,
+        args.onnx_model_dir.clone(),
+    );
+    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0)
+    {
         Ok(b) => b,
         Err(e) => {
             eprintln!("OCR error: {e}");
@@ -995,6 +1029,16 @@ fn build_oneshot_overlay_items(
             scan_offset,
             OverlayStyle::Inplace,
         );
+        let sampled_style = sample_text_block_style(frame, block.rect());
+        let text_style = sampled_style.map(|mut st| {
+            if let Some(ref mut surf) = st.surface_rect {
+                surf.left += scan_offset.0;
+                surf.right += scan_offset.0;
+                surf.top += scan_offset.1;
+                surf.bottom += scan_offset.1;
+            }
+            st
+        });
         items.push(OverlayItem {
             pos_x,
             pos_y,
@@ -1007,14 +1051,24 @@ fn build_oneshot_overlay_items(
             src_w: block.width(),
             src_top_mon: scan_offset.1 + block.top,
             src_bottom_mon: scan_offset.1 + block.bottom,
-            bg_rgba: sample_local_background_rgba(frame, block.rect()),
+            bg_rgba: sampled_style.map(|s| s.bg_rgba),
+            bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
+            text_style,
         });
     }
     if items.is_empty() && !fallback_translation.trim().is_empty() {
-        let bg = sample_local_background_rgba(
-            frame,
-            waytrans_core::Rect::from_xywh(0, 0, frame.width as i32, frame.height as i32),
-        );
+        let full_rect =
+            waytrans_core::Rect::from_xywh(0, 0, frame.width as i32, frame.height as i32);
+        let sampled_style = sample_text_block_style(frame, full_rect);
+        let text_style = sampled_style.map(|mut st| {
+            if let Some(ref mut surf) = st.surface_rect {
+                surf.left += scan_offset.0;
+                surf.right += scan_offset.0;
+                surf.top += scan_offset.1;
+                surf.bottom += scan_offset.1;
+            }
+            st
+        });
         items.push(OverlayItem {
             pos_x: scan_offset.0.max(8),
             pos_y: scan_offset.1.max(8),
@@ -1027,7 +1081,9 @@ fn build_oneshot_overlay_items(
             src_w: frame.width as i32,
             src_top_mon: scan_offset.1,
             src_bottom_mon: scan_offset.1 + frame.height as i32,
-            bg_rgba: bg,
+            bg_rgba: sampled_style.map(|s| s.bg_rgba),
+            bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
+            text_style,
         });
     }
     items
@@ -1055,11 +1111,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let filter = if args.verbose {
-        "debug"
-    } else {
-        "warn"
-    };
+    let filter = if args.verbose { "debug" } else { "warn" };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
