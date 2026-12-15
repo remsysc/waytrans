@@ -10,6 +10,27 @@ SPEC.loader.exec_module(bump_version)
 
 
 class BumpVersionTests(unittest.TestCase):
+    def test_extract_release_notes(self) -> None:
+        changelog = "## [Unreleased]\n\n## [1.2.3] - 2026-01-01\n\n### Added\n- Feature\n\n## [1.2.2]\n- Previous\n"
+        self.assertEqual(
+            bump_version.extract_release_notes(changelog, "1.2.3"),
+            "### Added\n- Feature",
+        )
+        self.assertEqual(bump_version.extract_release_notes(changelog, "9.9.9"), "")
+
+    def test_check_tag_sync(self) -> None:
+        cargo = '[workspace.package]\nversion = "1.2.3"\n'
+        changelog = "## [1.2.3] - 2026-01-01\n\n- Released\n"
+        self.assertEqual(bump_version.check_tag_sync("v1.2.3", cargo, changelog), "1.2.3")
+        with self.assertRaises(ValueError):
+            bump_version.check_tag_sync("1.2.3", cargo, changelog)
+        with self.assertRaises(ValueError):
+            bump_version.check_tag_sync("v1.2.4", cargo, changelog)
+
+    def test_has_unreleased_entries(self) -> None:
+        self.assertTrue(bump_version.has_unreleased_entries("## [Unreleased]\n\n- Change\n"))
+        self.assertFalse(bump_version.has_unreleased_entries("## [Unreleased]\n\n## [1.0.0]\n"))
+
     def test_computes_prerelease_and_stable_transitions(self) -> None:
         alpha2 = bump_version.parse_semver("1.0.0-alpha.2")
         self.assertEqual(str(bump_version.compute_next(alpha2, "prerelease")), "1.0.0-alpha.3")
