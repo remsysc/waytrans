@@ -22,18 +22,24 @@ is_pid_alive() {
 }
 
 user_live_pid() {
-	local user_cache="${XDG_CACHE_HOME:-${HOME:-}/.cache}/waytrans/live.pid"
+	local user_cache="${XDG_CACHE_HOME:-${HOME:-}/.cache}/waytrans"
+	local pid_file
+	local pid
+	local pid_files=()
 	if [[ -n "${WAYTRANS_VERIFY_USER_PID_FILE:-}" ]]; then
-		user_cache="$WAYTRANS_VERIFY_USER_PID_FILE"
+		pid_files=("$WAYTRANS_VERIFY_USER_PID_FILE")
+	else
+		pid_files=("$user_cache/live.pid" "$user_cache/live.pid.lock")
 	fi
-	if [[ -f "$user_cache" ]]; then
-		local pid
-		pid="$(tr -d '[:space:]' < "$user_cache" || true)"
-		if is_pid_alive "$pid"; then
-			echo "$pid"
-			return 0
+	for pid_file in "${pid_files[@]}"; do
+		if [[ -f "$pid_file" ]]; then
+			pid="$(tr -d '[:space:]' < "$pid_file" || true)"
+			if is_pid_alive "$pid"; then
+				echo "$pid"
+				return 0
+			fi
 		fi
-	fi
+	done
 	return 1
 }
 
@@ -107,15 +113,28 @@ cmd_doctor() {
 		echo "tessdata: MISSING (jpn.traineddata not found)"
 	fi
 
-	local host_pid_file="${HOME:-}/.cache/waytrans/live.pid"
-	if [[ -f "$host_pid_file" ]]; then
-		local pid
-		pid="$(tr -d '[:space:]' < "$host_pid_file" || true)"
-		if is_pid_alive "$pid"; then
-			echo "user_live_session: ACTIVE (pid=$pid) - live capture tests will refuse overlap"
-		else
-			echo "user_live_session: IDLE (stale pid file)"
-		fi
+	local tesseract_lib
+	if tesseract_lib="$(python3 - <<'PY'
+import ctypes
+for name in ("libtesseract.so.5", "libtesseract.so"):
+    try:
+        ctypes.CDLL(name)
+        print(name)
+        break
+    except OSError:
+        pass
+PY
+)" && [[ -n "$tesseract_lib" ]]; then
+		echo "libtesseract: OK ($tesseract_lib)"
+	else
+		echo "libtesseract: MISSING (libtesseract.so.5 / libtesseract.so not found)"
+	fi
+
+	local pid
+	if pid="$(user_live_pid)"; then
+		echo "user_live_session: ACTIVE (pid=$pid) - live capture tests will refuse overlap"
+	elif [[ -e "${XDG_CACHE_HOME:-${HOME:-}/.cache}/waytrans/live.pid" ]]; then
+		echo "user_live_session: IDLE (stale pid file)"
 	else
 		echo "user_live_session: IDLE"
 	fi
@@ -212,6 +231,7 @@ cmd_mock_llm() {
 	python3 -u - "$port" "$delay_ms" "$translation" "$log_file" <<'PY' &
 import http.server
 import json
+import re
 import sys
 import time
 
@@ -224,13 +244,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            data = {}
+        messages = data.get("messages", []) if isinstance(data, dict) else []
+        text = "".join(message.get("content", "") for message in messages if isinstance(message, dict) and isinstance(message.get("content"), str))
+        match = re.search(r"Lines to translate \((\d+)\):", text)
+        count = max(1, int(match.group(1))) if match else 1
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": time.time(), "path": self.path, "body": raw}) + "\n")
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
         payload = {
             "choices": [
-                {"message": {"content": json.dumps({"translations": [translation]})}}
+                {"message": {"content": json.dumps({"translations": [translation] * count})}}
             ]
         }
         encoded = json.dumps(payload).encode("utf-8")
@@ -299,18 +327,16 @@ cmd_start_live() {
 		exit 1
 	fi
 
-	local host_pid_file="${HOME:-}/.cache/waytrans/live.pid"
-	if [[ -f "$host_pid_file" && "${WAYTRANS_VERIFY_ALLOW_SHARED_DISPLAY:-0}" != "1" ]]; then
+	if [[ "${WAYTRANS_VERIFY_ALLOW_SHARED_DISPLAY:-0}" != "1" ]]; then
 		local existing_pid
-		existing_pid="$(tr -d '[:space:]' < "$host_pid_file" || true)"
-		if is_pid_alive "$existing_pid"; then
+		if existing_pid="$(user_live_pid)"; then
 			echo "Refusing to start verification live session while user session pid=$existing_pid is active." >&2
 			exit 1
 		fi
 	fi
 
 	mkdir -p "$RUN_DIR/cache" "$RUN_DIR/config" "$(dirname "$log_file")"
-	WAYTRANS_CAPTURE_BACKEND="${WAYTRANS_CAPTURE_BACKEND:-grim}" \
+	env -u RUST_LOG WAYTRANS_CAPTURE_BACKEND="${WAYTRANS_CAPTURE_BACKEND:-grim}" \
 	XDG_CACHE_HOME="$RUN_DIR/cache" \
 	XDG_CONFIG_HOME="$RUN_DIR/config" \
 		"$BIN_PATH" --live --no-tray -V "$@" > "$log_file" 2>&1 &
@@ -318,13 +344,13 @@ cmd_start_live() {
 	echo "$pid" > "$RUN_DIR/waytrans-live.pid"
 
 	local pid_file="$RUN_DIR/cache/waytrans/live.pid"
-	for _ in $(seq 1 50); do
+	for _ in $(seq 1 80); do
 		if ! is_pid_alive "$pid"; then
 			echo "waytrans live exited before readiness. Log tail:" >&2
 			tail -n 20 "$log_file" >&2 || true
 			exit 1
 		fi
-		if [[ -f "$pid_file" ]]; then
+		if [[ -f "$pid_file" ]] && grep -q "Live capture backend:" "$log_file"; then
 			local recorded
 			recorded="$(tr -d '[:space:]' < "$pid_file" || true)"
 			if [[ "$recorded" == "$pid" ]]; then
@@ -335,7 +361,7 @@ cmd_start_live() {
 		sleep 0.1
 	done
 
-	echo "Timed out waiting for $pid_file" >&2
+	echo "Timed out waiting for $pid_file and Live capture backend:" >&2
 	tail -n 20 "$log_file" >&2 || true
 	exit 1
 }
