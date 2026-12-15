@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use tracing::info;
-use waytrans_core::diff::sample_text_block_style;
+use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
 use waytrans_core::layout::compute_smart_placement;
 use waytrans_core::live::{LiveSession, LiveSessionConfig};
 use waytrans_core::translator::{
@@ -1051,6 +1051,8 @@ fn build_oneshot_overlay_items(
             src_w: block.width(),
             src_top_mon: scan_offset.1 + block.top,
             src_bottom_mon: scan_offset.1 + block.bottom,
+            bg_patch: sample_background_patch(frame, block.rect())
+                .map(|p| std::sync::Arc::new(p.translated(scan_offset.0, scan_offset.1))),
             bg_rgba: sampled_style.map(|s| s.bg_rgba),
             bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
             text_style,
@@ -1081,6 +1083,7 @@ fn build_oneshot_overlay_items(
             src_w: frame.width as i32,
             src_top_mon: scan_offset.1,
             src_bottom_mon: scan_offset.1 + frame.height as i32,
+            bg_patch: None,
             bg_rgba: sampled_style.map(|s| s.bg_rgba),
             bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
             text_style,

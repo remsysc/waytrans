@@ -204,8 +204,31 @@ pub struct TextBlockStyle {
     pub busy_background: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundPatch {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    pub mask: Vec<u8>,
+}
+
+impl BackgroundPatch {
+    pub fn rect(&self) -> Rect {
+        Rect::from_xywh(self.left, self.top, self.width as i32, self.height as i32)
+    }
+    pub fn translated(&self, dx: i32, dy: i32) -> Self {
+        let mut p = self.clone();
+        p.left += dx;
+        p.top += dy;
+        p
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OverlayItem {
+    pub bg_patch: Option<std::sync::Arc<BackgroundPatch>>,
     pub pos_x: i32,
     pub pos_y: i32,
     pub font_size: i32,

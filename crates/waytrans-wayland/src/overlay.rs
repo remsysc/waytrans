@@ -46,6 +46,7 @@ enum OverlayCmd {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedDraw {
+    pub bg_patch: Option<std::sync::Arc<waytrans_core::BackgroundPatch>>,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -89,6 +90,12 @@ fn bounding_rect(items: &[PreparedDraw], w: u32, h: u32) -> Option<Rect> {
         top = top.min(item.y - pad);
         right = right.max(item.x + item.w + pad);
         bottom = bottom.max(item.y + item.h + pad);
+        if let Some(patch) = &item.bg_patch {
+            left = left.min(patch.left);
+            top = top.min(patch.top);
+            right = right.max(patch.left + patch.width as i32);
+            bottom = bottom.max(patch.top + patch.height as i32);
+        }
     }
     let left = left.clamp(0, w as i32);
     let top = top.clamp(0, h as i32);
@@ -322,6 +329,43 @@ fn blend_pixel_premul(dst: &mut PremultipliedColorU8, sr: u8, sg: u8, sb: u8, sa
     }
 }
 
+fn blit_background_patch(
+    pixmap: &mut Pixmap,
+    patch: &waytrans_core::BackgroundPatch,
+    max_alpha: u8,
+) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let x0 = patch.left.max(0);
+    let y0 = patch.top.max(0);
+    let x1 = (patch.left + patch.width as i32).min(pw);
+    let y1 = (patch.top + patch.height as i32).min(ph);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let pixels = pixmap.pixels_mut();
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let li = (py - patch.top) as usize * patch.width as usize + (px - patch.left) as usize;
+            let m = patch.mask[li];
+            if m == 0 {
+                continue;
+            }
+            let a = ((m as u32 * max_alpha as u32 + 127) / 255) as u8;
+            if a == 0 {
+                continue;
+            }
+            blend_pixel_premul(
+                &mut pixels[py as usize * pw as usize + px as usize],
+                patch.rgb[li * 3],
+                patch.rgb[li * 3 + 1],
+                patch.rgb[li * 3 + 2],
+                a,
+            );
+        }
+    }
+}
+
 fn render_text_glyphs(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
@@ -514,21 +558,43 @@ pub fn render_item_to_pixmap(
     if item.style == OverlayStyle::Inplace {
         let resolved =
             appearance.resolve_inplace_style(item.bg_rgba, item.bg_gradient, item.text_style);
-        fill_inplace_patch(
-            pixmap,
-            item.x,
-            item.y,
-            item.w,
-            item.h,
-            [
-                resolved.bg_rgba[0],
-                resolved.bg_rgba[1],
-                resolved.bg_rgba[2],
-            ],
-            resolved.bg_gradient,
-            resolved.bg_rgba[3],
-            resolved.busy_background,
-        );
+        if appearance.contrast == waytrans_core::ContrastMode::Auto {
+            if let Some(patch) = &item.bg_patch {
+                blit_background_patch(pixmap, patch, resolved.bg_rgba[3]);
+            } else {
+                fill_inplace_patch(
+                    pixmap,
+                    item.x,
+                    item.y,
+                    item.w,
+                    item.h,
+                    [
+                        resolved.bg_rgba[0],
+                        resolved.bg_rgba[1],
+                        resolved.bg_rgba[2],
+                    ],
+                    resolved.bg_gradient,
+                    resolved.bg_rgba[3],
+                    resolved.busy_background,
+                );
+            }
+        } else {
+            fill_inplace_patch(
+                pixmap,
+                item.x,
+                item.y,
+                item.w,
+                item.h,
+                [
+                    resolved.bg_rgba[0],
+                    resolved.bg_rgba[1],
+                    resolved.bg_rgba[2],
+                ],
+                resolved.bg_gradient,
+                resolved.bg_rgba[3],
+                resolved.busy_background,
+            );
+        }
         let centered = item
             .text_style
             .map(|s| s.centered_in_surface)
@@ -921,16 +987,26 @@ pub fn prepare_draw_items(
             font_size: font_px,
             text,
             style,
+            bg_patch: item.bg_patch.clone(),
             bg_rgba: item.bg_rgba,
             bg_gradient: item.bg_gradient,
             text_style: item.text_style,
         });
-        masks.push(Rect::from_xywh(
-            item.pos_x - scan_offset.0,
-            item.pos_y - scan_offset.1,
-            item.actual_w,
-            item.est_height,
-        ));
+        let mut mask = Rect::from_xywh(item.pos_x, item.pos_y, item.actual_w, item.est_height);
+        if let Some(patch) = &item.bg_patch {
+            mask = Rect {
+                left: mask.left.min(patch.left),
+                top: mask.top.min(patch.top),
+                right: mask.right.max(patch.left + patch.width as i32),
+                bottom: mask.bottom.max(patch.top + patch.height as i32),
+            };
+        }
+        masks.push(Rect {
+            left: mask.left - scan_offset.0,
+            top: mask.top - scan_offset.1,
+            right: mask.right - scan_offset.0,
+            bottom: mask.bottom - scan_offset.1,
+        });
     }
 
     (prepared, masks)
@@ -1224,6 +1300,463 @@ mod tests {
     use waytrans_core::ContrastMode;
 
     #[test]
+    fn multi_vn_background_patch_renders_seamlessly_across_game_styles() {
+        use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
+        use waytrans_core::Frame;
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+        let out_dir = std::env::var("WAYTRANS_RENDER_OUT_DIR").ok();
+        let mut metric_rows = Vec::new();
+        let names = [
+            "01_translucent_glass.png",
+            "02_pastel_vn.png",
+            "03_parchment_jrpg.png",
+            "04_nvl_busy_cg.png",
+            "05_scifi_tech.png",
+        ];
+        for (scene, name) in names.iter().enumerate() {
+            let (w, h) = (1000u32, 340u32);
+            let mut rgb = vec![0u8; (w * h * 3) as usize];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let t = y as u8;
+                    let mut c = match scene {
+                        0 => [
+                            235u8.saturating_sub(t / 2),
+                            100u8.saturating_add(t / 3),
+                            105u8.saturating_add(t / 4),
+                        ],
+                        1 => [
+                            250,
+                            218u8.saturating_add(t / 8),
+                            231u8.saturating_add(t / 10),
+                        ],
+                        2 => [196 + (x % 8) as u8, 165 + (x % 5) as u8, 121],
+                        3 => [
+                            ((220usize.saturating_sub(y / 2)).min(230)) as u8,
+                            112u8.saturating_add(t / 4),
+                            150u8.saturating_add(t / 5),
+                        ],
+                        _ => [6, 35, 48],
+                    };
+                    if scene == 0 && y > 90 && (x / 80) % 3 != 1 {
+                        c = [38, 45, 74];
+                    }
+                    if scene == 3 && (478..522).contains(&x) {
+                        c = [176, 24, 38];
+                    }
+                    if scene == 4 && y % 4 < 2 {
+                        c = [6, 31, 44];
+                    }
+                    let i = (y * w as usize + x) * 3;
+                    rgb[i..i + 3].copy_from_slice(&c);
+                }
+            }
+            let rect = Rect::from_xywh(42, 72, 916, 216);
+            let mut frame = Frame::new(w, h, rgb);
+            for y in rect.top as usize..rect.bottom as usize {
+                for x in rect.left as usize..rect.right as usize {
+                    let i = (y * w as usize + x) * 3;
+                    let fill = match scene {
+                        0 => [8, 16, 48],
+                        1 => [255, 229 + (y % 18) as u8 / 6, 239],
+                        2 => {
+                            let fiber = ((x as f32 * 0.035).sin() * 3.0) as i16;
+                            [226u8.saturating_add_signed(fiber as i8), 207, 166]
+                        }
+                        4 => [5, 38, 54],
+                        _ => [0, 0, 0],
+                    };
+                    if scene != 3 {
+                        let alpha = if scene == 0 { 158u32 } else { 255 };
+                        for c in 0..3 {
+                            frame.rgb[i + c] = ((fill[c] as u32 * alpha
+                                + frame.rgb[i + c] as u32 * (255 - alpha)
+                                + 127)
+                                / 255) as u8;
+                        }
+                    }
+                }
+            }
+            let tab_color = match scene {
+                0 => [8, 16, 48],
+                1 => [213, 125, 159],
+                2 => [153, 91, 47],
+                3 => [176, 24, 38],
+                _ => [15, 138, 163],
+            };
+            for y in rect.top as usize - 28..rect.top as usize {
+                for x in 68..260usize {
+                    let i = (y * w as usize + x) * 3;
+                    frame.rgb[i..i + 3].copy_from_slice(&tab_color);
+                }
+            }
+            for (line, text) in [
+                "The evening light fades across the quiet town.",
+                "Somewhere beyond the rooftops, a familiar voice calls.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = 118 + line as i32 * 76;
+                if scene == 0 {
+                    for py in (y - 24).max(0)..(y + 43).min(h as i32) {
+                        for px in rect.left..rect.right {
+                            let i = (py as usize * w as usize + px as usize) * 3;
+                            for c in 0..3 {
+                                frame.rgb[i + c] = ((frame.rgb[i + c] as u16 * 38) / 100) as u8;
+                            }
+                        }
+                    }
+                }
+                let mut buf = Buffer::new(&mut font_system, Metrics::new(30.0, 39.0));
+                buf.set_size(&mut font_system, Some(900.0), None);
+                buf.set_text(
+                    &mut font_system,
+                    text,
+                    Attrs::new().weight(Weight::SEMIBOLD),
+                    Shaping::Advanced,
+                );
+                buf.shape_until_scroll(&mut font_system, false);
+                let mut glyphs = Pixmap::new(w, h).unwrap();
+                let ink_color = match scene {
+                    1 => TextColor::rgb(74, 29, 66),
+                    2 => TextColor::rgb(79, 48, 27),
+                    4 if line == 1 => TextColor::rgb(255, 222, 82),
+                    4 => TextColor::rgb(92, 235, 248),
+                    _ => TextColor::rgb(250, 250, 246),
+                };
+                for (dx, dy) in [(-2, 0), (2, 0), (0, -2), (0, 2)] {
+                    render_text_glyphs(
+                        &mut glyphs,
+                        &mut font_system,
+                        &mut swash_cache,
+                        &buf,
+                        68 + dx,
+                        y + dy,
+                        TextColor::rgb(18, 15, 25),
+                    );
+                }
+                render_text_glyphs(
+                    &mut glyphs,
+                    &mut font_system,
+                    &mut swash_cache,
+                    &buf,
+                    68,
+                    y,
+                    ink_color,
+                );
+                for (i, px) in glyphs.pixels().iter().enumerate() {
+                    if px.alpha() > 0 {
+                        let a = px.alpha() as u32;
+                        for c in 0..3 {
+                            let channel = [px.red(), px.green(), px.blue()][c] as u32;
+                            frame.rgb[i * 3 + c] = (channel
+                                + (frame.rgb[i * 3 + c] as u32 * (255 - a) + 127) / 255)
+                                .min(255) as u8;
+                        }
+                    }
+                }
+            }
+            let patch = sample_background_patch(&frame, rect).expect("synthetic scene patch");
+            let covered = (rect.top..rect.bottom)
+                .flat_map(|y| (rect.left..rect.right).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    if x < patch.left
+                        || y < patch.top
+                        || x >= patch.left + patch.width as i32
+                        || y >= patch.top + patch.height as i32
+                    {
+                        false
+                    } else {
+                        let i = (y - patch.top) as usize * patch.width as usize
+                            + (x - patch.left) as usize;
+                        patch.mask[i] > 0
+                    }
+                })
+                .count();
+            let coverage = covered as f32 / (rect.width() as usize * rect.height() as usize) as f32;
+            assert!(
+                coverage < 0.88,
+                "{name} source block mask coverage {coverage:.3}"
+            );
+            let mut feather_diffs = Vec::new();
+            let mut ghost_max = 0u8;
+            for y in 0..patch.height as usize {
+                for x in 0..patch.width as usize {
+                    let i = y * patch.width as usize + x;
+                    let fx = patch.left as usize + x;
+                    let fy = patch.top as usize + y;
+                    let src = [
+                        frame.rgb[(fy * w as usize + fx) * 3],
+                        frame.rgb[(fy * w as usize + fx) * 3 + 1],
+                        frame.rgb[(fy * w as usize + fx) * 3 + 2],
+                    ];
+                    if patch.mask[i] > 0 && patch.mask[i] < 255 {
+                        for c in 0..3 {
+                            feather_diffs.push(src[c].abs_diff(patch.rgb[i * 3 + c]));
+                        }
+                    }
+                    if patch.mask[i] == 255 {
+                        for c in 0..3 {
+                            let core = ((patch.rgb[i * 3 + c] as u32 * 254 + src[c] as u32 + 127)
+                                / 255) as u8;
+                            ghost_max = ghost_max.max(core.abs_diff(patch.rgb[i * 3 + c]));
+                        }
+                    }
+                }
+            }
+            feather_diffs.sort_unstable();
+            let p95 = feather_diffs
+                .get((feather_diffs.len().saturating_sub(1) * 95) / 100)
+                .copied()
+                .unwrap_or(0);
+            assert!(p95 <= 2, "{name} feather p95 ΔRGB {p95}");
+            assert!(ghost_max <= 2, "{name} opaque-core ghost ΔRGB {ghost_max}");
+            let mut composite = frame_to_pixmap(&frame);
+            for py in 0..patch.height as usize {
+                for px in 0..patch.width as usize {
+                    let i = py * patch.width as usize + px;
+                    let a = (patch.mask[i] as u32 * 254 + 127) / 255;
+                    if a == 0 {
+                        continue;
+                    }
+                    let x = (patch.left + px as i32) as usize;
+                    let y = (patch.top + py as i32) as usize;
+                    let dst = &mut composite.pixels_mut()[y * w as usize + x];
+                    *dst = PremultipliedColorU8::from_rgba(
+                        ((patch.rgb[i * 3] as u32 * a + dst.red() as u32 * (255 - a) + 127) / 255)
+                            as u8,
+                        ((patch.rgb[i * 3 + 1] as u32 * a + dst.green() as u32 * (255 - a) + 127)
+                            / 255) as u8,
+                        ((patch.rgb[i * 3 + 2] as u32 * a + dst.blue() as u32 * (255 - a) + 127)
+                            / 255) as u8,
+                        255,
+                    )
+                    .unwrap();
+                }
+            }
+            if scene == 3 {
+                for y in 180..190 {
+                    for x in 486..514 {
+                        let p = composite.pixels()[y * w as usize + x];
+                        assert!(
+                            p.red() > 110 && p.green() < 60,
+                            "torii pillar was erased at {x},{y}: {:?}",
+                            [p.red(), p.green(), p.blue()]
+                        );
+                    }
+                }
+            }
+            let text_style = sample_text_block_style(&frame, rect);
+            let item = PreparedDraw {
+                bg_patch: Some(std::sync::Arc::new(patch.clone())),
+                x: rect.left,
+                y: rect.top,
+                w: rect.width(),
+                h: rect.height(),
+                font_size: 28.0,
+                text: "The evening light fades across the quiet town.\nSomewhere beyond the rooftops, a familiar voice calls.".into(),
+                style: OverlayStyle::Inplace,
+                bg_rgba: text_style.map(|s| [s.bg_rgba[0], s.bg_rgba[1], s.bg_rgba[2], waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA]),
+                bg_gradient: text_style.and_then(|s| s.bg_gradient),
+                text_style,
+            };
+            let mut overlay = Pixmap::new(w, h).unwrap();
+            render_item_to_pixmap(
+                &mut overlay,
+                &mut font_system,
+                &mut swash_cache,
+                &item,
+                &appearance,
+            );
+            let before = frame_to_pixmap(&frame);
+            let mut final_img = before.clone();
+            for (dst, src) in final_img.pixels_mut().iter_mut().zip(overlay.pixels()) {
+                let sa = src.alpha() as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let inv = 255 - sa;
+                *dst = PremultipliedColorU8::from_rgba(
+                    (src.red() as u32 + (dst.red() as u32 * inv + 127) / 255).min(255) as u8,
+                    (src.green() as u32 + (dst.green() as u32 * inv + 127) / 255).min(255) as u8,
+                    (src.blue() as u32 + (dst.blue() as u32 * inv + 127) / 255).min(255) as u8,
+                    255,
+                )
+                .unwrap();
+            }
+            metric_rows.push(format!(
+                "{name} | {}x{} | coverage={coverage:.3} | seam-p95={p95} | ghost-max={ghost_max}",
+                patch.width, patch.height
+            ));
+            if let Some(dir) = &out_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let mut stacked = Pixmap::new(w, h * 2).unwrap();
+                stacked.pixels_mut()[..(w * h) as usize].copy_from_slice(before.pixels());
+                stacked.pixels_mut()[(w * h) as usize..].copy_from_slice(final_img.pixels());
+                let _ = stacked.save_png(std::path::PathBuf::from(dir).join(name));
+            }
+        }
+        let fixture_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests")
+            .join("fixtures");
+        let fixtures = [
+            ("dialogue_banner.png", "06_p4g_dialogue_banner.png", vec![(73,125,356,177,"Yosuke Hanamura"),(93,200,845,341,"Tomorrow's Sunday, so let's all meet up at Junes first thing in the morning!")]),
+            ("dialogue_variety_show.png", "07_p4g_variety_show.png", vec![(44,62,260,110,"Yosuke Hanamura"),(56,124,875,248,"And it's like some kind of variety show...\nWhat is this, were the earlier ones like this too?")]),
+            ("choices_first_selected_sub.png", "08_p4g_choices_first.png", vec![(90,145,520,210,"Check in my room"),(90,225,450,290,"Don't go back yet"),(100,440,1020,520,"> Shall we watch the Midnight Channel?")]),
+            ("choices_second_selected.png", "09_p4g_choices_second.png", vec![(110,520,540,595,"Check in my room"),(110,610,470,680,"Don't go back yet"),(120,830,1040,910,"> Shall we watch the Midnight Channel?")]),
+        ];
+        for (fixture, output, blocks) in fixtures {
+            let path = fixture_dir.join(fixture);
+            let Ok(before) = Pixmap::load_png(&path) else {
+                continue;
+            };
+            let (w, h) = (before.width(), before.height());
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for px in before.pixels() {
+                rgb.extend_from_slice(&[px.red(), px.green(), px.blue()]);
+            }
+            let frame = waytrans_core::Frame::new(w, h, rgb);
+            let mut overlay = Pixmap::new(w, h).unwrap();
+            for (left, top, right, bottom, text) in blocks {
+                let rect = Rect::from_xywh(left, top, right - left, bottom - top);
+                let patch = sample_background_patch(&frame, rect).expect("P4G source patch");
+                let mut feather_diffs = Vec::new();
+                let mut ghost_max = 0u8;
+                for py in 0..patch.height as usize {
+                    for px in 0..patch.width as usize {
+                        let i = py * patch.width as usize + px;
+                        let x = (patch.left + px as i32) as usize;
+                        let y = (patch.top + py as i32) as usize;
+                        let si = (y * w as usize + x) * 3;
+                        if patch.mask[i] > 0 && patch.mask[i] < 255 {
+                            for c in 0..3 {
+                                feather_diffs
+                                    .push(frame.rgb[si + c].abs_diff(patch.rgb[i * 3 + c]));
+                            }
+                        }
+                        if patch.mask[i] == 255 {
+                            for c in 0..3 {
+                                let composite = ((patch.rgb[i * 3 + c] as u32 * 254
+                                    + frame.rgb[si + c] as u32
+                                    + 127)
+                                    / 255) as u8;
+                                ghost_max = ghost_max.max(composite.abs_diff(patch.rgb[i * 3 + c]));
+                            }
+                        }
+                    }
+                }
+                feather_diffs.sort_unstable();
+                let p95 = feather_diffs
+                    .get((feather_diffs.len().saturating_sub(1) * 95) / 100)
+                    .copied()
+                    .unwrap_or(0);
+                assert!(p95 <= 2, "{output} feather p95 ΔRGB {p95}");
+                assert!(
+                    ghost_max <= 2,
+                    "{output} opaque-core ghost ΔRGB {ghost_max}"
+                );
+                let text_style = sample_text_block_style(&frame, rect);
+                let covered = (rect.top..rect.bottom)
+                    .flat_map(|y| (rect.left..rect.right).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        if x < patch.left
+                            || y < patch.top
+                            || x >= patch.left + patch.width as i32
+                            || y >= patch.top + patch.height as i32
+                        {
+                            return false;
+                        }
+                        patch.mask[(y - patch.top) as usize * patch.width as usize
+                            + (x - patch.left) as usize]
+                            > 0
+                    })
+                    .count();
+                let coverage =
+                    covered as f32 / (rect.width() as usize * rect.height() as usize) as f32;
+                let max_cov = if rect.height() >= 90 { 0.88 } else { 0.96 };
+                assert!(
+                    coverage < max_cov,
+                    "{output} source block mask coverage={coverage:.3}"
+                );
+                metric_rows.push(format!("{output} | {}x{} | coverage={coverage:.3} | seam-p95={p95} | ghost-max={ghost_max}", patch.width, patch.height));
+                let est_font = if text.contains('\n') || text.len() > 42 {
+                    ((rect.height() as f32 * 0.25).clamp(20.0, 32.0)).round()
+                } else {
+                    ((rect.height() as f32 * 0.52).clamp(20.0, 34.0)).round()
+                };
+                let item = PreparedDraw {
+                    bg_patch: Some(std::sync::Arc::new(patch)),
+                    x: rect.left,
+                    y: rect.top,
+                    w: rect.width(),
+                    h: rect.height(),
+                    font_size: est_font,
+                    text: text.into(),
+                    style: OverlayStyle::Inplace,
+                    bg_rgba: text_style.map(|s| [s.bg_rgba[0], s.bg_rgba[1], s.bg_rgba[2], waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA]),
+                    bg_gradient: text_style.and_then(|s| s.bg_gradient),
+                    text_style,
+                };
+                render_item_to_pixmap(
+                    &mut overlay,
+                    &mut font_system,
+                    &mut swash_cache,
+                    &item,
+                    &appearance,
+                );
+            }
+            let mut stacked = Pixmap::new(w, h * 2).unwrap();
+            for y in 0..h as usize {
+                stacked.pixels_mut()[y * w as usize..(y + 1) * w as usize]
+                    .copy_from_slice(&before.pixels()[y * w as usize..(y + 1) * w as usize]);
+                for x in 0..w as usize {
+                    let src = overlay.pixels()[y * w as usize + x];
+                    let dst = before.pixels()[y * w as usize + x];
+                    let inv = 255 - src.alpha() as u32;
+                    stacked.pixels_mut()[(y + h as usize) * w as usize + x] =
+                        PremultipliedColorU8::from_rgba(
+                            (src.red() as u32 + (dst.red() as u32 * inv + 127) / 255).min(255)
+                                as u8,
+                            (src.green() as u32 + (dst.green() as u32 * inv + 127) / 255).min(255)
+                                as u8,
+                            (src.blue() as u32 + (dst.blue() as u32 * inv + 127) / 255).min(255)
+                                as u8,
+                            255,
+                        )
+                        .unwrap();
+                }
+            }
+            if let Some(dir) = &out_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = stacked.save_png(std::path::PathBuf::from(dir).join(output));
+            }
+        }
+        eprintln!(
+            "scene | patch | coverage | render\n{}",
+            metric_rows.join("\n")
+        );
+    }
+
+    fn frame_to_pixmap(frame: &waytrans_core::Frame) -> Pixmap {
+        let mut pixmap = Pixmap::new(frame.width, frame.height).unwrap();
+        for (dst, rgb) in pixmap
+            .pixels_mut()
+            .iter_mut()
+            .zip(frame.rgb.chunks_exact(3))
+        {
+            *dst = PremultipliedColorU8::from_rgba(rgb[0], rgb[1], rgb[2], 255).unwrap();
+        }
+        pixmap
+    }
+
+    #[test]
     fn tight_pill_clamps_overshooting_ocr_bottom() {
         let mut item = OverlayItem {
             pos_x: 80,
@@ -1237,6 +1770,7 @@ mod tests {
             src_w: 100,
             src_top_mon: 70,
             src_bottom_mon: 128,
+            bg_patch: None,
             bg_rgba: Some([30, 80, 180, 255]),
             bg_gradient: None,
             text_style: Some(waytrans_core::TextBlockStyle {
@@ -1274,7 +1808,10 @@ mod tests {
     #[test]
     fn dialogue_banner_inplace_layout_stays_tight_covers_source_and_balances_wrap() {
         use std::path::PathBuf;
-        use waytrans_core::diff::{sample_local_background_gradient, sample_local_background_rgba};
+        use waytrans_core::diff::{
+            sample_background_patch, sample_local_background_gradient,
+            sample_local_background_rgba, sample_text_block_style,
+        };
         use waytrans_core::layout::compute_smart_placement;
         use waytrans_core::types::DialogueBlock;
         use waytrans_core::Frame;
@@ -1346,12 +1883,13 @@ mod tests {
                 src_w: right - left,
                 src_top_mon: top,
                 src_bottom_mon: bottom,
+                bg_patch: sample_background_patch(&frame, rect).map(std::sync::Arc::new),
                 bg_rgba: sample_local_background_rgba(&frame, rect).map(|mut c| {
                     c[3] = waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
                     c
                 }),
                 bg_gradient: sample_local_background_gradient(&frame, rect),
-                text_style: None,
+                text_style: sample_text_block_style(&frame, rect),
             });
         }
         let mut font_system = FontSystem::new();
@@ -1441,23 +1979,32 @@ mod tests {
             dialogue,
             &appearance,
         );
-        let sample = |px: i32, py: i32| canvas.pixels()[(py as u32 * w + px as u32) as usize];
-        let bg_y = dialogue.y + 10;
-        let left_px = sample(dialogue.x + 8, bg_y);
-        let right_px = sample(dialogue.x + dialogue.w - 8, bg_y);
         let expected_alpha = waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
-        assert_eq!(left_px.alpha(), expected_alpha);
-        assert_eq!(right_px.alpha(), expected_alpha);
-        assert_ne!(
-            (left_px.red(), left_px.green(), left_px.blue()),
-            (right_px.red(), right_px.green(), right_px.blue()),
-            "patch must carry the sampled horizontal background gradient"
+        let patch = dialogue
+            .bg_patch
+            .as_ref()
+            .expect("sampled background patch");
+        let blank = patch
+            .mask
+            .iter()
+            .position(|m| *m == 0)
+            .expect("empty patch region");
+        let blank_px = patch.left + (blank % patch.width as usize) as i32;
+        let blank_py = patch.top + (blank / patch.width as usize) as i32;
+        assert_eq!(
+            canvas.pixels()[blank_py as usize * w as usize + blank_px as usize].alpha(),
+            0
         );
-        let edge_px = sample(dialogue.x, bg_y);
-        assert!(
-            edge_px.alpha() < expected_alpha,
-            "outer bleed perimeter should feather below full patch alpha, got {}",
-            edge_px.alpha()
+        let ink = patch
+            .mask
+            .iter()
+            .position(|m| *m == 255)
+            .expect("covered source ink");
+        let ink_px = patch.left + (ink % patch.width as usize) as i32;
+        let ink_py = patch.top + (ink / patch.width as usize) as i32;
+        assert_eq!(
+            canvas.pixels()[ink_py as usize * w as usize + ink_px as usize].alpha(),
+            expected_alpha
         );
 
         let mut composed = pm.clone();
@@ -1496,6 +2043,7 @@ mod tests {
             Frame::new(p.width(), p.height(), buf)
         };
         let dlg_rect = Rect::from_xywh(93, 200, 845 - 93, 341 - 200);
+        let covered = waytrans_core::diff::underlay_cell_coverage(dlg_rect, Some(patch));
         let prev_underlay =
             waytrans_core::diff::underlay_signature(&composed_rgb(&composed), dlg_rect).unwrap();
 
@@ -1538,7 +2086,7 @@ mod tests {
         let curr_underlay =
             waytrans_core::diff::underlay_signature(&composed_rgb(&next_base), dlg_rect).unwrap();
         assert!(
-            waytrans_core::diff::underlay_signature_changed(&prev_underlay, &curr_underlay),
+            waytrans_core::diff::underlay_signature_changed_masked(&prev_underlay, &curr_underlay, &covered),
             "real alpha={expected_alpha} rendered overlay must still pass detectable underlay signal when underlying dialogue changes"
         );
     }
@@ -1573,6 +2121,7 @@ mod tests {
                 src_w: 280,
                 src_top_mon: 158,
                 src_bottom_mon: 202,
+                bg_patch: None,
                 bg_rgba: Some([255, 140, 0, 255]),
                 bg_gradient: None,
                 text_style: None,
@@ -1590,6 +2139,7 @@ mod tests {
                 src_w: 940,
                 src_top_mon: 244,
                 src_bottom_mon: 354,
+                bg_patch: None,
                 bg_rgba: Some([110, 96, 65, 255]),
                 bg_gradient: None,
                 text_style: None,
@@ -1641,6 +2191,7 @@ mod tests {
                 font_size: appearance.scaled_font_px(20),
                 text: "We should head back before sunset.".to_string(),
                 style: OverlayStyle::Inplace,
+                bg_patch: None,
                 bg_rgba: Some([118, 120, 124, 240]),
                 bg_gradient: None,
                 text_style: None,
@@ -1653,6 +2204,7 @@ mod tests {
                 font_size: appearance.scaled_font_px(18),
                 text: "Let's check the courtyard first.".to_string(),
                 style: OverlayStyle::Above,
+                bg_patch: None,
                 bg_rgba: None,
                 bg_gradient: None,
                 text_style: None,
@@ -1711,6 +2263,7 @@ mod tests {
             font_size: 18.0,
             text: "Test".to_string(),
             style: OverlayStyle::Inplace,
+            bg_patch: None,
             bg_rgba: Some([120, 120, 120, expected_alpha]),
             bg_gradient: Some(BackgroundGradient {
                 top_left: [110, 110, 110],

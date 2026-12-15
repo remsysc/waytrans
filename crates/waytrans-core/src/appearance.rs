@@ -11,7 +11,7 @@ pub const MAX_FONT_SCALE: f32 = 2.5;
 pub const DEFAULT_FONT_SCALE: f32 = 1.0;
 pub const DEFAULT_OUTLINE_COLOR: [u8; 4] = [0, 0, 0, 255];
 pub const DEFAULT_INPLACE_BG: [u8; 4] = [14, 15, 22, 255];
-pub const SELF_CAPTURE_UNDERLAY_ALPHA: u8 = 248;
+pub const SELF_CAPTURE_UNDERLAY_ALPHA: u8 = 254;
 pub const LIGHT_FG: [u8; 3] = [245, 247, 255];
 pub const DARK_FG: [u8; 3] = [18, 20, 28];
 
@@ -282,7 +282,7 @@ impl OverlayAppearance {
         bg_rgba: Option<[u8; 4]>,
     ) -> ([u8; 4], [u8; 3]) {
         let underlay_alpha = bg_rgba.and_then(|c| {
-            if (242..=250).contains(&c[3]) {
+            if (242..=254).contains(&c[3]) {
                 Some(c[3])
             } else {
                 None
@@ -302,7 +302,7 @@ impl OverlayAppearance {
         text_style: Option<TextBlockStyle>,
     ) -> ResolvedInplaceStyle {
         let underlay_alpha = bg_rgba.and_then(|c| {
-            if (242..=250).contains(&c[3]) {
+            if (242..=254).contains(&c[3]) {
                 Some(c[3])
             } else {
                 None
@@ -363,13 +363,13 @@ impl OverlayAppearance {
 
         let bg_rgb = [bg[0], bg[1], bg[2]];
         let fg_rgb;
-        let outline_rgba;
+        let mut outline_rgba;
 
         if let Some(sampled_fg) = text_style.and_then(|s| s.fg_rgb) {
             let cr = contrast_ratio(bg_rgb, sampled_fg);
             let sampled_outline = text_style.and_then(|s| s.outline_rgba);
             if let Some(out) = sampled_outline {
-                if contrast_ratio(sampled_fg, [out[0], out[1], out[2]]) >= 4.5 {
+                if contrast_ratio(sampled_fg, [out[0], out[1], out[2]]) >= 6.0 {
                     fg_rgb = sampled_fg;
                     outline_rgba = Some(out);
                 } else if cr >= 4.5 {
@@ -480,6 +480,13 @@ impl OverlayAppearance {
             }
         }
 
+        if busy && outline_rgba.is_none() {
+            outline_rgba = Some(if relative_luminance(fg_rgb) >= 0.4 {
+                [12, 14, 20, 225]
+            } else {
+                [248, 248, 252, 225]
+            });
+        }
         ResolvedInplaceStyle {
             bg_rgba: bg,
             bg_gradient: gradient,

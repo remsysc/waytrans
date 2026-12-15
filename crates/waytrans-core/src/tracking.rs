@@ -119,6 +119,7 @@ pub fn same_place(a: &DialogueBlock, b: &DialogueBlock, tol: i32) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct StickySubtitle {
+    pub bg_patch: Option<std::sync::Arc<crate::types::BackgroundPatch>>,
     pub source_text: String,
     pub trans: String,
     pub src_rect: Rect,
@@ -359,6 +360,7 @@ mod tests {
     fn grown_completed_sentence_replaces_truncated_subtitle() {
         let rec = SubtitleReconciler::new(2);
         let truncated = StickySubtitle {
+            bg_patch: None,
             source_text: "しかもなんか、バラエティ".into(),
             trans: "What's more, it's a variety teddy".into(),
             src_rect: Rect {
@@ -409,6 +411,7 @@ mod tests {
     fn unmasked_peek_evicts_partial_typewriter_pill_immediately() {
         let rec = SubtitleReconciler::new(2);
         let partial_left = StickySubtitle {
+            bg_patch: None,
             source_text: "しかもなんか、バ".into(),
             trans: "What's more, Pa".into(),
             src_rect: Rect {
@@ -431,6 +434,7 @@ mod tests {
             miss_count: 0,
         };
         let partial_right = StickySubtitle {
+            bg_patch: None,
             source_text: "みたいな".into(),
             trans: "I want to build it".into(),
             src_rect: Rect {

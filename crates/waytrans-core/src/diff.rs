@@ -1,8 +1,524 @@
 use crate::appearance::relative_luminance;
-use crate::types::{BackgroundGradient, Frame, Rect, TextBlockStyle};
+use crate::types::{BackgroundGradient, BackgroundPatch, Frame, Rect, TextBlockStyle};
 
 pub const SIGNATURE_W: u32 = 160;
 pub const SIGNATURE_H: u32 = 90;
+
+pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPatch> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    if frame.rgb.len() < fw.checked_mul(fh)?.checked_mul(3)? {
+        return None;
+    }
+    let (x0, y0, x1, y1) = (
+        (rect.left as i64).max(0).min(fw as i64) as usize,
+        (rect.top as i64).max(0).min(fh as i64) as usize,
+        (rect.right as i64).max(0).min(fw as i64) as usize,
+        (rect.bottom as i64).max(0).min(fh as i64) as usize,
+    );
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (wx0, wy0, wx1, wy1) = (
+        x0.saturating_sub(10),
+        y0.saturating_sub(10),
+        (x1 + 10).min(fw),
+        (y1 + 10).min(fh),
+    );
+    let (cw, ch) = (wx1 - wx0, wy1 - wy0);
+    let (cx0, cy0, cx1, cy1) = (x0 - wx0, y0 - wy0, x1 - wx0, y1 - wy0);
+    let mut crop = Vec::with_capacity(cw * ch);
+    for y in wy0..wy1 {
+        for x in wx0..wx1 {
+            let i = (y * fw + x) * 3;
+            crop.push([frame.rgb[i], frame.rgb[i + 1], frame.rgb[i + 2]]);
+        }
+    }
+    let mut hist = [0u32; 4096];
+    for y in (cy0..cy1).step_by(2) {
+        for x in (cx0..cx1).step_by(2) {
+            let p = crop[y * cw + x];
+            hist[(p[0] as usize >> 4) * 256 + (p[1] as usize >> 4) * 16 + (p[2] as usize >> 4)] +=
+                1;
+        }
+    }
+    let mut peak_bin = None;
+    let mut peak_score = 0u32;
+    for i in 0..4096 {
+        let (r, g, b) = (i / 256, i / 16 % 16, i % 16);
+        let mut score = 0;
+        for dr in -1i32..=1 {
+            for dg in -1i32..=1 {
+                for db in -1i32..=1 {
+                    let (rr, gg, bb) = (r as i32 + dr, g as i32 + dg, b as i32 + db);
+                    if (0..16).contains(&rr) && (0..16).contains(&gg) && (0..16).contains(&bb) {
+                        score += hist[(rr * 256 + gg * 16 + bb) as usize];
+                    }
+                }
+            }
+        }
+        if peak_bin.is_none() || score > peak_score {
+            peak_bin = Some(i);
+            peak_score = score;
+        }
+    }
+    let pi = peak_bin?;
+    let (pr, pg, pb) = (pi / 256, pi / 16 % 16, pi % 16);
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    for y in (cy0..cy1).step_by(2) {
+        for x in (cx0..cx1).step_by(2) {
+            let p = crop[y * cw + x];
+            let (r, g, b) = (p[0] as usize >> 4, p[1] as usize >> 4, p[2] as usize >> 4);
+            if r.abs_diff(pr) <= 1 && g.abs_diff(pg) <= 1 && b.abs_diff(pb) <= 1 {
+                rs.push(p[0]);
+                gs.push(p[1]);
+                bs.push(p[2]);
+            }
+        }
+    }
+    let median = |v: &mut Vec<u8>| -> u8 {
+        let m = v.len() / 2;
+        v.select_nth_unstable(m);
+        v[m]
+    };
+    let peak_rgb = if rs.is_empty() {
+        [
+            (pr * 16 + 8) as u8,
+            (pg * 16 + 8) as u8,
+            (pb * 16 + 8) as u8,
+        ]
+    } else {
+        [median(&mut rs), median(&mut gs), median(&mut bs)]
+    };
+    let core_area = (cx1 - cx0) * (cy1 - cy0);
+    let surface_count = crop
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let x = i % cw;
+            let y = i / cw;
+            x >= cx0 && x < cx1 && y >= cy0 && y < cy1 && rgb_euclid_sq(**p, peak_rgb) <= 68 * 68
+        })
+        .count();
+    let coherent = surface_count as f32 / core_area.max(1) as f32 >= 0.42;
+    let mut xs: Vec<usize> = (0..cw).step_by(8).collect();
+    if xs.last().copied() != Some(cw - 1) {
+        xs.push(cw - 1);
+    }
+    let mut ys: Vec<usize> = (0..ch).step_by(8).collect();
+    if ys.last().copied() != Some(ch - 1) {
+        ys.push(ch - 1);
+    }
+    let mut grid = vec![[0u8; 3]; xs.len() * ys.len()];
+    for (gy, &cy) in ys.iter().enumerate() {
+        for (gx, &cx) in xs.iter().enumerate() {
+            let (sample_y0, sample_y1) = if coherent {
+                (cy.saturating_sub(20).max(cy0), (cy + 20).min(cy1 - 1))
+            } else {
+                (cy.saturating_sub(20), (cy + 20).min(ch - 1))
+            };
+            let (sample_y0, sample_y1) = if sample_y0 <= sample_y1 {
+                (sample_y0, sample_y1)
+            } else {
+                (cy0, cy1 - 1)
+            };
+            let (sample_x0, sample_x1) = (cx.saturating_sub(20), (cx + 20).min(cw - 1));
+            let mut all_r = Vec::new();
+            let mut all_g = Vec::new();
+            let mut all_b = Vec::new();
+            let mut surf_r = Vec::new();
+            let mut surf_g = Vec::new();
+            let mut surf_b = Vec::new();
+            for sy in (sample_y0..=sample_y1).step_by(3) {
+                for sx in (sample_x0..=sample_x1).step_by(3) {
+                    let p = crop[sy * cw + sx];
+                    all_r.push(p[0]);
+                    all_g.push(p[1]);
+                    all_b.push(p[2]);
+                    if rgb_euclid_sq(p, peak_rgb) <= 68 * 68 {
+                        surf_r.push(p[0]);
+                        surf_g.push(p[1]);
+                        surf_b.push(p[2]);
+                    }
+                }
+            }
+            let value =
+                if coherent && surf_r.len() * 100 >= all_r.len().max(1) * 45 && surf_r.len() >= 6 {
+                    [
+                        median(&mut surf_r),
+                        median(&mut surf_g),
+                        median(&mut surf_b),
+                    ]
+                } else {
+                    [median(&mut all_r), median(&mut all_g), median(&mut all_b)]
+                };
+            grid[gy * xs.len() + gx] = value;
+        }
+    }
+    let mut bg_est = vec![[0u8; 3]; cw * ch];
+    let mut bg_min_dist2 = vec![0i32; cw * ch];
+    for y in 0..ch {
+        let yi = ys.partition_point(|&v| v < y);
+        let y0i = yi.saturating_sub(1);
+        let y1i = yi.min(ys.len() - 1);
+        let ty = if y0i == y1i {
+            0.0
+        } else {
+            (y - ys[y0i]) as f32 / (ys[y1i] - ys[y0i]) as f32
+        };
+        for x in 0..cw {
+            let xi = xs.partition_point(|&v| v < x);
+            let x0i = xi.saturating_sub(1);
+            let x1i = xi.min(xs.len() - 1);
+            let tx = if x0i == x1i {
+                0.0
+            } else {
+                (x - xs[x0i]) as f32 / (xs[x1i] - xs[x0i]) as f32
+            };
+            let a = grid[y0i * xs.len() + x0i];
+            let b = grid[y0i * xs.len() + x1i];
+            let c = grid[y1i * xs.len() + x0i];
+            let d = grid[y1i * xs.len() + x1i];
+            let interp = std::array::from_fn(|ch| {
+                ((a[ch] as f32 * (1. - tx) + b[ch] as f32 * tx) * (1. - ty)
+                    + (c[ch] as f32 * (1. - tx) + d[ch] as f32 * tx) * ty)
+                    .round()
+                    .clamp(0., 255.) as u8
+            });
+            let idx = y * cw + x;
+            bg_est[idx] = interp;
+            let px = crop[idx];
+            bg_min_dist2[idx] = rgb_euclid_sq(px, interp)
+                .min(rgb_euclid_sq(px, a))
+                .min(rgb_euclid_sq(px, b))
+                .min(rgb_euclid_sq(px, c))
+                .min(rgb_euclid_sq(px, d));
+        }
+    }
+    fn dilate_box(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
+        let mut tmp = vec![false; mask.len()];
+        let mut out = vec![false; mask.len()];
+        let mut prefix = vec![0usize; w.max(h) + 1];
+        for y in 0..h {
+            prefix[0] = 0;
+            for x in 0..w {
+                prefix[x + 1] = prefix[x] + mask[y * w + x] as usize;
+            }
+            for x in 0..w {
+                let a = x.saturating_sub(r);
+                let b = (x + r + 1).min(w);
+                tmp[y * w + x] = prefix[b] > prefix[a];
+            }
+        }
+        for x in 0..w {
+            prefix[0] = 0;
+            for y in 0..h {
+                prefix[y + 1] = prefix[y] + tmp[y * w + x] as usize;
+            }
+            for y in 0..h {
+                let a = y.saturating_sub(r);
+                let b = (y + r + 1).min(h);
+                out[y * w + x] = prefix[b] > prefix[a];
+            }
+        }
+        out
+    }
+    let (ex0, ey0, ex1, ey1) = (
+        cx0.saturating_sub(3),
+        cy0.saturating_sub(3),
+        (cx1 + 3).min(cw),
+        (cy1 + 3).min(ch),
+    );
+    let mut foreign = vec![false; cw * ch];
+    let mut ink = vec![false; cw * ch];
+    if coherent {
+        let non_bg: Vec<bool> = bg_min_dist2.iter().map(|&d2| d2 > 26 * 26).collect();
+        let core_w = (cx1 - cx0).max(1);
+        for y in 0..ch {
+            if y < cy0 || y >= cy1 {
+                for x in 0..cw {
+                    let i = y * cw + x;
+                    if rgb_euclid_sq(crop[i], peak_rgb) > 68 * 68 {
+                        foreign[i] = true;
+                    }
+                }
+            }
+        }
+        for y in 0..ch {
+            let count = (cx0..cx1).filter(|&x| non_bg[y * cw + x]).count();
+            if count * 100 >= core_w * 65 {
+                for x in 0..cw {
+                    if non_bg[y * cw + x] {
+                        foreign[y * cw + x] = true;
+                    }
+                }
+            } else if y >= cy0 {
+                break;
+            }
+        }
+        for y in (0..ch).rev() {
+            let count = (cx0..cx1).filter(|&x| non_bg[y * cw + x]).count();
+            if count * 100 >= core_w * 65 {
+                for x in 0..cw {
+                    if non_bg[y * cw + x] {
+                        foreign[y * cw + x] = true;
+                    }
+                }
+            } else if y < cy1 {
+                break;
+            }
+        }
+        for y in 0..ch {
+            for x in 0..cw {
+                let i = y * cw + x;
+                if (x < ex0 || x >= ex1 || y < ey0 || y >= ey1) && non_bg[i] {
+                    foreign[i] = true;
+                } else if x >= ex0 && x < ex1 && y >= ey0 && y < ey1 {
+                    ink[i] = !foreign[i] && bg_min_dist2[i] > 20 * 20;
+                }
+            }
+        }
+    } else {
+        let mut bright = vec![false; cw * ch];
+        for y in ey0..ey1 {
+            for x in ex0..ex1 {
+                let i = y * cw + x;
+                bright[i] = bg_min_dist2[i] > 36 * 36
+                    && rgb_to_luma_i32(crop[i]) - rgb_to_luma_i32(bg_est[i]) > 42;
+            }
+        }
+        let near = dilate_box(&bright, cw, ch, 3);
+        for y in ey0..ey1 {
+            for x in ex0..ex1 {
+                let i = y * cw + x;
+                let pl = rgb_to_luma_i32(crop[i]);
+                let bl = rgb_to_luma_i32(bg_est[i]);
+                let strong = bg_min_dist2[i] > 52 * 52
+                    || (bg_min_dist2[i] > 32 * 32 && (pl - bl).abs() > 36);
+                ink[i] = strong || (near[i] && bg_min_dist2[i] > 18 * 18 && bl - pl > 18);
+            }
+        }
+    }
+    let dilated = dilate_box(&ink, cw, ch, 3);
+    let ink_dilated: Vec<bool> = dilated
+        .iter()
+        .zip(&foreign)
+        .map(|(&a, &b)| a && !b)
+        .collect();
+    if !ink_dilated.iter().any(|&v| v) {
+        return None;
+    }
+    let valid: Vec<bool> = ink_dilated
+        .iter()
+        .zip(&foreign)
+        .map(|(&a, &b)| !a && !b)
+        .collect();
+    let mut recon: Vec<[f32; 3]> = crop.iter().map(|p| p.map(|v| v as f32)).collect();
+    let mut hi = vec![[0f32; 3]; cw * ch];
+    let mut hw = vec![0f32; cw * ch];
+    let mut vi = vec![[0f32; 3]; cw * ch];
+    let mut vw = vec![0f32; cw * ch];
+    for y in 0..ch {
+        let mut x = 0;
+        while x < cw {
+            if !ink_dilated[y * cw + x] {
+                x += 1;
+                continue;
+            }
+            let s = x;
+            while x < cw && ink_dilated[y * cw + x] {
+                x += 1;
+            }
+            let e = x;
+            let run = e - s;
+            let l = s > 0 && valid[y * cw + s - 1];
+            let r = e < cw && valid[y * cw + e];
+            for k in 0..run {
+                let i = y * cw + s + k;
+                let (v, wt) = if l && r {
+                    let t = (k + 1) as f32 / (run + 1) as f32;
+                    (
+                        std::array::from_fn(|c| {
+                            crop[y * cw + s - 1][c] as f32 * (1. - t)
+                                + crop[y * cw + e][c] as f32 * t
+                        }),
+                        1. / ((k + 1).min(run - k) as f32 + 0.5),
+                    )
+                } else if l {
+                    (
+                        crop[y * cw + s - 1].map(|v| v as f32),
+                        0.25 / ((k + 1) as f32 + 0.5),
+                    )
+                } else if r {
+                    (
+                        crop[y * cw + e].map(|v| v as f32),
+                        0.25 / ((run - k) as f32 + 0.5),
+                    )
+                } else {
+                    continue;
+                };
+                hi[i] = v;
+                hw[i] = wt;
+            }
+        }
+    }
+    for x in 0..cw {
+        let mut y = 0;
+        while y < ch {
+            if !ink_dilated[y * cw + x] {
+                y += 1;
+                continue;
+            }
+            let s = y;
+            while y < ch && ink_dilated[y * cw + x] {
+                y += 1;
+            }
+            let e = y;
+            let run = e - s;
+            let l = s > 0 && valid[(s - 1) * cw + x];
+            let r = e < ch && valid[e * cw + x];
+            for k in 0..run {
+                let i = (s + k) * cw + x;
+                let (v, wt) = if l && r {
+                    let t = (k + 1) as f32 / (run + 1) as f32;
+                    (
+                        std::array::from_fn(|c| {
+                            crop[(s - 1) * cw + x][c] as f32 * (1. - t)
+                                + crop[e * cw + x][c] as f32 * t
+                        }),
+                        1. / ((k + 1).min(run - k) as f32 + 0.5),
+                    )
+                } else if l {
+                    (
+                        crop[(s - 1) * cw + x].map(|v| v as f32),
+                        0.25 / ((k + 1) as f32 + 0.5),
+                    )
+                } else if r {
+                    (
+                        crop[e * cw + x].map(|v| v as f32),
+                        0.25 / ((run - k) as f32 + 0.5),
+                    )
+                } else {
+                    continue;
+                };
+                vi[i] = v;
+                vw[i] = wt;
+            }
+        }
+    }
+    for i in 0..cw * ch {
+        if ink_dilated[i] {
+            let tw = hw[i] + vw[i];
+            recon[i] = if tw > 0. {
+                std::array::from_fn(|c| (hi[i][c] * hw[i] + vi[i][c] * vw[i]) / tw)
+            } else {
+                bg_est[i].map(|v| v as f32)
+            };
+        }
+    }
+    let mut coords = Vec::new();
+    for y in 0..ch {
+        for x in 0..cw {
+            if ink_dilated[y * cw + x] {
+                coords.push((x, y));
+            }
+        }
+    }
+    for _ in 0..14 {
+        for &(x, y) in &coords {
+            let i = y * cw + x;
+            let mut sum = [0f32; 3];
+            let mut n = 0f32;
+            for ni in [
+                if x > 0 { Some(i - 1) } else { None },
+                if x + 1 < cw { Some(i + 1) } else { None },
+                if y > 0 { Some(i - cw) } else { None },
+                if y + 1 < ch { Some(i + cw) } else { None },
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !foreign[ni] {
+                    for c in 0..3 {
+                        sum[c] += recon[ni][c];
+                    }
+                    n += 1.;
+                }
+            }
+            if n > 0. {
+                recon[i] = sum.map(|v| v / n);
+            }
+        }
+    }
+    let ext0 = dilate_box(&ink_dilated, cw, ch, 2);
+    let alpha: Vec<bool> = ext0.iter().zip(&foreign).map(|(&a, &b)| a && !b).collect();
+    let mut cur: Vec<f32> = alpha.iter().map(|&v| if v { 1. } else { 0. }).collect();
+    let mut tmp = vec![0f32; cw * ch];
+    for _ in 0..2 {
+        for y in 0..ch {
+            for x in 0..cw {
+                tmp[y * cw + x] = (cur[y * cw + x.saturating_sub(1)]
+                    + cur[y * cw + x]
+                    + cur[y * cw + (x + 1).min(cw - 1)])
+                    / 3.;
+            }
+        }
+        for y in 0..ch {
+            for x in 0..cw {
+                cur[y * cw + x] = (tmp[y.saturating_sub(1) * cw + x]
+                    + tmp[y * cw + x]
+                    + tmp[(y + 1).min(ch - 1) * cw + x])
+                    / 3.;
+            }
+        }
+    }
+    let mask: Vec<u8> = (0..cw * ch)
+        .map(|i| {
+            if foreign[i] {
+                0
+            } else if ink_dilated[i] {
+                255
+            } else {
+                (cur[i].clamp(0., 1.) * 255.).round() as u8
+            }
+        })
+        .collect();
+    let (mut ax, mut ay, mut bx, mut by) = (cw, ch, 0usize, 0usize);
+    for y in 0..ch {
+        for x in 0..cw {
+            if mask[y * cw + x] > 0 {
+                ax = ax.min(x);
+                ay = ay.min(y);
+                bx = bx.max(x + 1);
+                by = by.max(y + 1);
+            }
+        }
+    }
+    if ax >= bx || ay >= by {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity((bx - ax) * (by - ay) * 3);
+    let mut out_mask = Vec::with_capacity((bx - ax) * (by - ay));
+    for y in ay..by {
+        for x in ax..bx {
+            rgb.extend(recon[y * cw + x].map(|v| v.round().clamp(0., 255.) as u8));
+            out_mask.push(mask[y * cw + x]);
+        }
+    }
+    Some(BackgroundPatch {
+        left: wx0 as i32 + ax as i32,
+        top: wy0 as i32 + ay as i32,
+        width: (bx - ax) as u32,
+        height: (by - ay) as u32,
+        rgb,
+        mask: out_mask,
+    })
+}
 
 #[inline]
 fn rgb_to_luma(r: u8, g: u8, b: u8) -> u8 {
@@ -369,31 +885,30 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
     let bg_gradient = if busy_background {
         None
     } else {
-        let mid_x = left + cw / 2;
-        let mid_y = top + ch / 2;
-        let mut quadrants: [Vec<[u8; 3]>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        for s in &samples {
-            if rgb_euclid_sq(s.rgb, bg_rgb) <= 52 * 52 {
-                let idx = match (s.x < mid_x, s.y < mid_y) {
-                    (true, true) => 0,
-                    (false, true) => 1,
-                    (true, false) => 2,
-                    (false, false) => 3,
-                };
-                quadrants[idx].push(s.rgb);
-            }
-        }
-        let corner = |group: &Vec<[u8; 3]>| -> [u8; 3] {
-            if group.len() >= 4 {
-                rgb_median(group).unwrap_or(bg_rgb)
-            } else {
-                bg_rgb
-            }
+        let corners_xy = [
+            (left, top),
+            (right - 1, top),
+            (left, bottom - 1),
+            (right - 1, bottom - 1),
+        ];
+        let corner = |(cx, cy): (i32, i32)| -> [u8; 3] {
+            let mut closest: Vec<(i64, [u8; 3])> = samples
+                .iter()
+                .filter(|s| rgb_euclid_sq(s.rgb, bg_rgb) <= 72 * 72)
+                .map(|s| {
+                    let dx = (s.x - cx) as i64;
+                    let dy = (s.y - cy) as i64;
+                    (dx * dx + dy * dy, s.rgb)
+                })
+                .collect();
+            closest.sort_unstable_by_key(|item| item.0);
+            let colors: Vec<[u8; 3]> = closest.into_iter().take(9).map(|item| item.1).collect();
+            rgb_median(&colors).unwrap_or(bg_rgb)
         };
-        let top_left = corner(&quadrants[0]);
-        let top_right = corner(&quadrants[1]);
-        let bottom_left = corner(&quadrants[2]);
-        let bottom_right = corner(&quadrants[3]);
+        let top_left = corner(corners_xy[0]);
+        let top_right = corner(corners_xy[1]);
+        let bottom_left = corner(corners_xy[2]);
+        let bottom_right = corner(corners_xy[3]);
         let corners = [top_left, top_right, bottom_left, bottom_right];
         let mut max_luma = f32::NEG_INFINITY;
         let mut min_luma = f32::INFINITY;
@@ -722,6 +1237,80 @@ pub fn underlay_signature_changed(prev: &[u8], curr: &[u8]) -> bool {
     false
 }
 
+pub fn underlay_cell_coverage(rect: Rect, patch: Option<&BackgroundPatch>) -> Vec<u8> {
+    let mut out = vec![1; 48 * 16];
+    let Some(p) = patch else { return out };
+    for sy in 0..16 {
+        for sx in 0..48 {
+            let x = rect.left + (((sx as f32 + 0.5) * rect.width() as f32 / 48.).floor() as i32);
+            let y = rect.top + (((sy as f32 + 0.5) * rect.height() as f32 / 16.).floor() as i32);
+            let px = x - p.left;
+            let py = y - p.top;
+            let i = (sy * 48 + sx) as usize;
+            out[i] = if px >= 0
+                && py >= 0
+                && px < p.width as i32
+                && py < p.height as i32
+                && p.mask[py as usize * p.width as usize + px as usize] >= 200
+            {
+                1
+            } else {
+                0
+            };
+        }
+    }
+    out
+}
+
+pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8]) -> bool {
+    if prev.len() != curr.len() || prev.len() % 6 != 0 || covered.len() != prev.len() / 6 {
+        return true;
+    }
+    let (mut opaque_strong, mut transparent_strong, mut pos, mut neg) = (0, 0, 0, 0);
+    let (mut exact_lsb_pos, mut exact_lsb_neg) = (0, 0);
+    for (i, (a, b)) in prev.chunks_exact(6).zip(curr.chunks_exact(6)).enumerate() {
+        let mut d = 0;
+        let mut p = 0;
+        let mut n = 0;
+        for c in 0..6 {
+            let delta = b[c] as i16 - a[c] as i16;
+            d = d.max(delta.unsigned_abs());
+            if delta >= 1 {
+                p += 1
+            } else if delta <= -1 {
+                n += 1
+            }
+        }
+        if d == 1 {
+            if p >= 2 {
+                exact_lsb_pos += 1;
+            }
+            if n >= 2 {
+                exact_lsb_neg += 1;
+            }
+        }
+        if covered[i] == 0 {
+            if d >= 18 {
+                transparent_strong += 1
+            }
+        } else {
+            if d >= 3 {
+                opaque_strong += 1
+            }
+            if p >= 2 {
+                pos += 1
+            }
+            if n >= 2 {
+                neg += 1
+            }
+        }
+    }
+    opaque_strong >= 4
+        || transparent_strong >= 4
+        || pos.max(neg) >= 12
+        || exact_lsb_pos.max(exact_lsb_neg) >= 64
+}
+
 pub fn sample_local_background_rgba(frame: &Frame, rect: Rect) -> Option<[u8; 4]> {
     sample_text_block_style(frame, rect).map(|s| s.bg_rgba)
 }
@@ -858,5 +1447,272 @@ mod tests {
             assert_eq!(surf.left, 0);
             assert!(!full.centered_in_surface);
         }
+    }
+
+    fn test_frame(
+        width: usize,
+        height: usize,
+        mut color: impl FnMut(usize, usize) -> [u8; 3],
+    ) -> Frame {
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        for y in 0..height {
+            for x in 0..width {
+                rgb.extend_from_slice(&color(x, y));
+            }
+        }
+        Frame::new(width as u32, height as u32, rgb)
+    }
+
+    fn patch_pixel(patch: &BackgroundPatch, x: usize, y: usize) -> Option<([u8; 3], u8)> {
+        let px = x as i32 - patch.left;
+        let py = y as i32 - patch.top;
+        if px < 0 || py < 0 || px >= patch.width as i32 || py >= patch.height as i32 {
+            return None;
+        }
+        let i = py as usize * patch.width as usize + px as usize;
+        Some((
+            [patch.rgb[i * 3], patch.rgb[i * 3 + 1], patch.rgb[i * 3 + 2]],
+            patch.mask[i],
+        ))
+    }
+
+    #[test]
+    fn background_patch_reconstructs_nonlinear_gradient_and_keeps_blank_area_clear() {
+        let frame = test_frame(120, 72, |x, _| {
+            let t = x as f32 / 119.0;
+            let v = (40.0 + 34.0 * t * t).round() as u8;
+            [v, v + 2, v + 4]
+        });
+        let mut frame = frame;
+        for y in 29..35 {
+            for x in 25..87 {
+                if (x / 5 + y / 2) % 2 == 0 {
+                    let i = (y * 120 + x) * 3;
+                    frame.rgb[i..i + 3].copy_from_slice(&[250, 250, 250]);
+                }
+            }
+        }
+        let patch =
+            sample_background_patch(&frame, Rect::from_xywh(18, 24, 82, 16)).expect("text patch");
+        for y in 24..40 {
+            for x in 96..100 {
+                assert_eq!(patch_pixel(&patch, x, y).map(|v| v.1).unwrap_or(0), 0);
+            }
+        }
+        for y in 29..35 {
+            for x in 25..87 {
+                let i = (y * 120 + x) * 3;
+                if frame.rgb[i] == 250 {
+                    let (rgb, alpha) = patch_pixel(&patch, x, y).expect("ink lies in patch");
+                    if alpha == 255 {
+                        let t = x as f32 / 119.0;
+                        let true_v = (40.0 + 34.0 * t * t).round() as i16;
+                        for channel in 0..3 {
+                            let expected = true_v + channel as i16 * 2;
+                            assert!(
+                                (rgb[channel] as i16 - expected).abs() <= 3,
+                                "reconstruction at {x},{y}: {rgb:?}, expected channel {channel}={expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for y in 29..35 {
+            for x in [24usize, 88usize] {
+                if let Some((rgb, alpha)) = patch_pixel(&patch, x, y) {
+                    if alpha == 0 {
+                        let t = x as f32 / 119.0;
+                        let truth = (40.0 + 34.0 * t * t).round() as i16;
+                        for channel in 0..3 {
+                            let expected = truth + channel as i16 * 2;
+                            assert!((rgb[channel] as i16 - expected).abs() <= 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn background_patch_keeps_foreign_olive_surface_out_of_orange_banner() {
+        let frame = test_frame(100, 72, |x, y| {
+            if y >= 47 {
+                [78, 82, 38]
+            } else if y > 33 && x < 8 + (y - 34) * 2 {
+                [78, 82, 38]
+            } else {
+                [225, 112, 28]
+            }
+        });
+        let mut frame = frame;
+        for y in 37..44 {
+            for x in 23..76 {
+                if (x / 4 + y / 2) % 2 == 0 {
+                    let i = (y * 100 + x) * 3;
+                    frame.rgb[i..i + 3].copy_from_slice(&[22, 20, 12]);
+                }
+            }
+        }
+        let patch = sample_background_patch(&frame, Rect::from_xywh(15, 34, 76, 14))
+            .expect("banner text patch");
+        let mut erased = false;
+        for y in 37..44 {
+            for x in 23..76 {
+                let i = (y * 100 + x) * 3;
+                if frame.rgb[i] == 22 {
+                    if let Some((rgb, mask)) = patch_pixel(&patch, x, y) {
+                        if mask >= 200 {
+                            erased = true;
+                            assert!(
+                                rgb[0] > 120 && rgb[1] > 70 && rgb[2] < 60,
+                                "foreign surface leaked into reconstruction: {rgb:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(erased, "dark kanji should be erased");
+        for y in 48..65 {
+            for x in 15..91 {
+                if let Some((_, mask)) = patch_pixel(&patch, x, y) {
+                    assert_eq!(mask, 0, "olive surface leaked into banner patch at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn background_patch_erases_outlined_text_on_busy_cg_and_keeps_coverage_local() {
+        let frame = test_frame(128, 80, |x, y| match ((x / 32 + y / 40) % 4) as u8 {
+            0 => [35, 75, 145],
+            1 => [150, 45, 62],
+            2 => [48, 132, 72],
+            _ => [154, 126, 38],
+        });
+        let mut frame = frame;
+        for y in 33..45 {
+            for x in 38..90 {
+                let i = (y * 128 + x) * 3;
+                if (x + y) % 6 == 0 {
+                    frame.rgb[i..i + 3].copy_from_slice(&[15, 15, 18]);
+                } else if (x / 7 + y / 3) % 2 == 0 {
+                    frame.rgb[i..i + 3].copy_from_slice(&[248, 248, 246]);
+                }
+            }
+        }
+        let patch = sample_background_patch(&frame, Rect::from_xywh(32, 29, 64, 20))
+            .expect("busy scene patch");
+        assert!(patch.mask.iter().any(|&v| v >= 200));
+        assert!(
+            patch.width < 96 && patch.height < 48,
+            "patch bounds should stay local: {}x{}",
+            patch.width,
+            patch.height
+        );
+        for y in 33..45 {
+            for x in 38..90 {
+                let i = (y * 128 + x) * 3;
+                let is_text = frame.rgb[i] == 248 || frame.rgb[i] == 15;
+                if is_text {
+                    if let Some((rgb, mask)) = patch_pixel(&patch, x, y) {
+                        if mask >= 200 {
+                            assert_ne!(rgb, frame.rgb[i..i + 3]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn background_patch_preserves_red_pillar_behind_white_text() {
+        let mut frame = test_frame(160, 96, |_, y| {
+            [220, (115 + y / 4) as u8, (165 + y / 6) as u8]
+        });
+        for y in 0..96 {
+            for x in 58..102 {
+                let i = (y * 160 + x) * 3;
+                frame.rgb[i..i + 3].copy_from_slice(&[176, 24, 38]);
+            }
+        }
+        for (y0, y1) in [(31, 38), (50, 57)] {
+            for y in y0..y1 {
+                for x in 76..86 {
+                    if (x / 5 + y / 2) % 3 != 0 {
+                        let i = (y * 160 + x) * 3;
+                        frame.rgb[i..i + 3].copy_from_slice(&[250, 249, 246]);
+                    }
+                }
+            }
+        }
+        let patch = sample_background_patch(&frame, Rect::from_xywh(20, 26, 120, 38))
+            .expect("NVL text patch");
+        let y_gap = 44;
+        for x in 62..98 {
+            let i = (y_gap as usize * 160 + x) * 3;
+            let source = [frame.rgb[i], frame.rgb[i + 1], frame.rgb[i + 2]];
+            assert!(source[0] > 110 && source[1] < 60);
+            if let Some((rgb, mask)) = patch_pixel(&patch, x, y_gap) {
+                assert!(
+                    mask == 0 || (rgb[0] > 110 && rgb[1] < 60),
+                    "pillar pixel changed: {rgb:?}, mask={mask}"
+                );
+            }
+        }
+        let mut erased = false;
+        for y in [33usize, 34, 35, 52, 53, 54] {
+            for x in 62..98 {
+                let i = (y * 160 + x) * 3;
+                if frame.rgb[i] == 250 {
+                    if let Some((rgb, mask)) = patch_pixel(&patch, x, y) {
+                        if mask >= 200 {
+                            erased = true;
+                            assert!(
+                                rgb[0] > 110 && rgb[1] < 60,
+                                "text over pillar was not reconstructed as red: {rgb:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(erased, "white strokes crossing the pillar should be erased");
+    }
+
+    #[test]
+    fn underlay_masked_detects_one_lsb_covered_shift_and_text_but_ignores_uncovered_shimmer() {
+        let prev = vec![100u8; 24 * 6];
+        let mut covered_shift = prev.clone();
+        for cell in 0..24 {
+            for c in 0..6 {
+                covered_shift[cell * 6 + c] += 1;
+            }
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &covered_shift,
+            &[1; 24]
+        ));
+
+        let mut shimmer = prev.clone();
+        for cell in 0..8 {
+            for c in 0..6 {
+                shimmer[cell * 6 + c] += 2;
+            }
+        }
+        assert!(!underlay_signature_changed_masked(
+            &prev, &shimmer, &[0; 24]
+        ));
+        let mut new_text = prev.clone();
+        for cell in 0..8 {
+            for c in 0..6 {
+                new_text[cell * 6 + c] += 18;
+            }
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev, &new_text, &[0; 24]
+        ));
     }
 }
