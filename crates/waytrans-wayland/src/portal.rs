@@ -282,6 +282,11 @@ struct PortalNegotiation {
     session: Session<Screencast>,
     fd: OwnedFd,
     node_id: u32,
+    source_type: Option<SourceType>,
+}
+
+pub fn portal_stream_captures_own_overlay(source_type: Option<SourceType>) -> bool {
+    source_type != Some(SourceType::WINDOW)
 }
 
 fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiation> {
@@ -328,6 +333,7 @@ fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiati
             .first()
             .ok_or_else(|| WaytransError::Capture("Portal returned no PipeWire streams".into()))?;
         let node_id = stream.pipe_wire_node_id();
+        let source_type = stream.source_type();
 
         let fd = proxy
             .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -338,6 +344,7 @@ fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiati
             session,
             fd,
             node_id,
+            source_type,
         })
     })
 }
@@ -592,10 +599,60 @@ pub struct PipeWirePortalCapture {
     mon_y: i32,
     mon_w: u32,
     mon_h: u32,
+    captures_own_overlay: bool,
     shared: Arc<(Mutex<StreamSlot>, Condvar)>,
     quit_tx: Option<pw::channel::Sender<()>>,
     worker: Option<JoinHandle<()>>,
     _session: Session<Screencast>,
+}
+
+fn wait_for_fresh_frame_shared(
+    shared: &Arc<(Mutex<StreamSlot>, Condvar)>,
+    timeout: Duration,
+) -> Result<Frame> {
+    let (lock, cvar) = &**shared;
+    let deadline = Instant::now() + timeout;
+    let mut slot = lock.lock().unwrap();
+    let start_seq = slot.frame_seq;
+    loop {
+        if slot.frame_seq > start_seq {
+            if let Some(ref frame) = slot.latest_frame {
+                return Ok(frame.clone());
+            }
+        }
+        if let PortalStreamState::Disconnected(ref msg) = slot.state {
+            return Err(WaytransError::Capture(msg.clone()));
+        }
+        if matches!(slot.state, PortalStreamState::Stopped) {
+            return Err(WaytransError::Capture(
+                "PipeWire capture stream stopped".into(),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if let Some(ref frame) = slot.latest_frame {
+                return Ok(frame.clone());
+            }
+            return Err(WaytransError::Capture(
+                "Timed out waiting for fresh PipeWire portal frame".into(),
+            ));
+        }
+        let (guard, wait_res) = cvar.wait_timeout(slot, remaining).unwrap();
+        slot = guard;
+        if wait_res.timed_out() {
+            if slot.frame_seq > start_seq {
+                if let Some(ref frame) = slot.latest_frame {
+                    return Ok(frame.clone());
+                }
+            }
+            if let Some(ref frame) = slot.latest_frame {
+                return Ok(frame.clone());
+            }
+            return Err(WaytransError::Capture(
+                "Timed out waiting for fresh PipeWire portal frame".into(),
+            ));
+        }
+    }
 }
 
 impl PipeWirePortalCapture {
@@ -617,6 +674,8 @@ impl PipeWirePortalCapture {
         let thread_shared = Arc::clone(&shared);
         let fd = negotiation.fd;
         let node_id = negotiation.node_id;
+        let source_type = negotiation.source_type;
+        let captures_own_overlay = portal_stream_captures_own_overlay(source_type);
         let scan_rect = (scan_x, scan_y, scan_w, scan_h);
         let mon_rect = (mon_x, mon_y, mon_w, mon_h);
 
@@ -638,6 +697,7 @@ impl PipeWirePortalCapture {
             mon_y,
             mon_w,
             mon_h,
+            captures_own_overlay,
             shared,
             quit_tx: Some(quit_tx),
             worker: Some(worker),
@@ -646,10 +706,14 @@ impl PipeWirePortalCapture {
 
         capture.wait_for_frame(FIRST_FRAME_TIMEOUT)?;
         info!(
-            "PipeWire portal capture connected (node={}, scan={}x{})",
-            node_id, scan_w, scan_h
+            "PipeWire portal capture connected (node={}, scan={}x{}, source_type={:?}, captures_own_overlay={})",
+            node_id, scan_w, scan_h, source_type, captures_own_overlay
         );
         Ok(capture)
+    }
+
+    fn wait_for_fresh_frame(&self, timeout: Duration) -> Result<Frame> {
+        wait_for_fresh_frame_shared(&self.shared, timeout)
     }
 
     fn wait_for_frame(&self, timeout: Duration) -> Result<Frame> {
@@ -701,6 +765,10 @@ impl ScreenCapture for PipeWirePortalCapture {
         self.wait_for_frame(CAPTURE_WAIT_TIMEOUT)
     }
 
+    fn capture_fresh(&mut self, timeout: Duration) -> Result<Frame> {
+        self.wait_for_fresh_frame(timeout)
+    }
+
     fn scan_geometry(&self) -> (i32, i32, u32, u32) {
         (self.scan_x, self.scan_y, self.scan_w, self.scan_h)
     }
@@ -710,7 +778,7 @@ impl ScreenCapture for PipeWirePortalCapture {
     }
 
     fn captures_own_overlay(&self) -> bool {
-        false
+        self.captures_own_overlay
     }
 }
 
@@ -847,6 +915,58 @@ mod tests {
                 height: 540
             }
         );
+    }
+
+    #[test]
+    fn detects_whether_portal_stream_captures_own_overlay() {
+        assert!(!portal_stream_captures_own_overlay(Some(SourceType::WINDOW)));
+        assert!(portal_stream_captures_own_overlay(Some(SourceType::MONITOR)));
+        assert!(portal_stream_captures_own_overlay(Some(SourceType::VIRTUAL)));
+        assert!(portal_stream_captures_own_overlay(None));
+    }
+
+    #[test]
+    fn wait_for_fresh_frame_blocks_until_frame_seq_advances() {
+        let shared = Arc::new((Mutex::new(StreamSlot::new()), Condvar::new()));
+        {
+            let (lock, _) = &*shared;
+            let mut slot = lock.lock().unwrap();
+            slot.state = PortalStreamState::Running;
+            slot.latest_frame = Some(Frame::new(1, 1, vec![10, 20, 30]));
+            slot.frame_seq = 1;
+        }
+        let producer = Arc::clone(&shared);
+        let started = Instant::now();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let (lock, cvar) = &*producer;
+            let mut slot = lock.lock().unwrap();
+            slot.latest_frame = Some(Frame::new(1, 1, vec![40, 50, 60]));
+            slot.frame_seq += 1;
+            cvar.notify_all();
+        });
+
+        let frame = wait_for_fresh_frame_shared(&shared, Duration::from_millis(500)).unwrap();
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+        assert!(elapsed >= Duration::from_millis(20));
+        assert_eq!(frame.rgb, vec![40, 50, 60]);
+    }
+
+    #[test]
+    fn wait_for_fresh_frame_falls_back_to_latest_frame_on_timeout() {
+        let shared = Arc::new((Mutex::new(StreamSlot::new()), Condvar::new()));
+        {
+            let (lock, _) = &*shared;
+            let mut slot = lock.lock().unwrap();
+            slot.state = PortalStreamState::Running;
+            slot.latest_frame = Some(Frame::new(1, 1, vec![1, 2, 3]));
+            slot.frame_seq = 3;
+        }
+        let started = Instant::now();
+        let frame = wait_for_fresh_frame_shared(&shared, Duration::from_millis(25)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert_eq!(frame.rgb, vec![1, 2, 3]);
     }
 
     #[test]

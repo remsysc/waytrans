@@ -33,7 +33,7 @@ pub fn compute_image_signature(frame: &Frame, mask_rects: &[Rect]) -> Vec<u8> {
         for sx in 0..SIGNATURE_W {
             let fx = (((sx as f64 + 0.5) * fw as f64) / SIGNATURE_W as f64).floor() as usize;
             let fx = fx.min(fw - 1);
-            let val = if point_in_rects(fx as i32, fy as i32, mask_rects, 0) {
+            let val = if point_in_rects(fx as i32, fy as i32, mask_rects, 4) {
                 128
             } else {
                 let idx = (fy * fw + fx) * 3;
@@ -103,7 +103,7 @@ pub fn border_ring_signature(
             let fx = (x1 as f64 + ((sx as f64 + 0.5) * cw / 48.0)).floor() as i32;
             let fx_clamped = fx.clamp(0, frame.width as i32 - 1) as usize;
             let inside_src = fx >= rect.left && fx < rect.right && fy >= rect.top && fy < rect.bottom;
-            let inside_mask = point_in_rects(fx, fy, mask_rects, 2);
+            let inside_mask = point_in_rects(fx, fy, mask_rects, 4);
             let val = if inside_src || inside_mask {
                 128
             } else {

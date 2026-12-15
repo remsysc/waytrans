@@ -231,17 +231,17 @@ impl SubtitleReconciler {
             if let Some(ref f_inplace) = inplace_unchanged_fn {
                 if f_inplace(&sub) {
                     sub.miss_count = 0;
-                    surviving.push(sub);
-                    continue;
                 }
-            } else {
-                let extended_in_raw = raw_blocks.iter().any(|rb| {
-                    same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)
-                });
-                if extended_in_raw {
-                    removed_any = true;
-                    continue;
-                }
+                surviving.push(sub);
+                continue;
+            }
+
+            let extended_in_raw = raw_blocks.iter().any(|rb| {
+                same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)
+            });
+            if extended_in_raw {
+                removed_any = true;
+                continue;
             }
 
             let matched_raw = raw_blocks.iter().any(|rb| {

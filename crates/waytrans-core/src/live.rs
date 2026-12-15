@@ -203,7 +203,7 @@ pub struct SelfCaptureGuard {
     inplace_peek_backoff_secs: f64,
     last_intrusion_sig: String,
     settle_delay: Duration,
-    peek_probe_delay: Duration,
+    pending_border_peek: bool,
 }
 
 impl SelfCaptureGuard {
@@ -214,7 +214,7 @@ impl SelfCaptureGuard {
             inplace_peek_backoff_secs: 0.0,
             last_intrusion_sig: String::new(),
             settle_delay: Duration::from_millis(85),
-            peek_probe_delay: Duration::from_millis(25),
+            pending_border_peek: false,
         }
     }
 
@@ -225,6 +225,7 @@ impl SelfCaptureGuard {
     pub fn clear(&mut self) {
         self.active_mask_rects.clear();
         self.last_intrusion_sig.clear();
+        self.pending_border_peek = false;
     }
 
     pub fn should_peek_inplace(
@@ -234,6 +235,22 @@ impl SelfCaptureGuard {
         now: Instant,
     ) -> bool {
         style == OverlayStyle::Inplace && has_subtitles && now >= self.next_inplace_peek_at
+    }
+
+    pub fn mark_border_changed(&mut self) {
+        self.pending_border_peek = true;
+    }
+
+    pub fn is_deferred_peek_due(
+        &self,
+        style: OverlayStyle,
+        has_subtitles: bool,
+        now: Instant,
+    ) -> bool {
+        self.pending_border_peek
+            && style == OverlayStyle::Inplace
+            && has_subtitles
+            && now >= self.next_inplace_peek_at
     }
 
     pub fn ocr_masks(
@@ -263,7 +280,7 @@ impl SelfCaptureGuard {
         else {
             return false;
         };
-        !has_significant_change(prev_sig, &curr_sig, 420, 14, 8)
+        !has_significant_change(prev_sig, &curr_sig, 2400, 24, 28)
     }
 
     pub fn border_sig_for_block(
@@ -303,11 +320,13 @@ impl SelfCaptureGuard {
         capture: &mut dyn ScreenCapture,
         overlay: &mut dyn OverlayRenderer,
         sticky: &[StickySubtitle],
-    ) -> Option<Frame> {
+    ) -> (Option<Frame>, bool) {
         if sticky.is_empty() {
-            return capture.capture().ok();
+            return (capture.capture().ok(), false);
         }
-        let frame_before = capture.capture().ok()?;
+        let Ok(frame_before) = capture.capture() else {
+            return (None, false);
+        };
         let pre_sigs: Vec<(&StickySubtitle, Vec<u8>)> = sticky
             .iter()
             .filter_map(|s| region_patch_signature(&frame_before, s.src_rect).map(|sig| (s, sig)))
@@ -315,9 +334,9 @@ impl SelfCaptureGuard {
 
         let _ = overlay.set_visible(false);
         let mut revealed_frame: Option<Frame> = None;
+        let mut last_candidate: Option<Frame> = None;
         for _ in 0..2 {
-            thread::sleep(self.peek_probe_delay);
-            let Ok(candidate) = capture.capture() else {
+            let Ok(candidate) = capture.capture_fresh(Duration::from_millis(45)) else {
                 continue;
             };
             if pre_sigs.is_empty()
@@ -330,9 +349,20 @@ impl SelfCaptureGuard {
                 revealed_frame = Some(candidate);
                 break;
             }
+            last_candidate = Some(candidate);
         }
-        let _ = overlay.set_visible(true);
-        revealed_frame
+        let clean = revealed_frame.or(last_candidate);
+        let all_sources_changed = clean.as_ref().is_some_and(|f| {
+            sticky
+                .iter()
+                .all(|s| s.src_patch_sig.is_some() && !source_patch_unchanged(f, s))
+        });
+        if all_sources_changed {
+            (clean, true)
+        } else {
+            let _ = overlay.set_visible(true);
+            (clean, false)
+        }
     }
 
     pub fn mask_hits_source(&self, style: OverlayStyle, raw_blocks: &[DialogueBlock]) -> bool {
@@ -352,15 +382,17 @@ impl SelfCaptureGuard {
     ) {
         self.inplace_peek_backoff_secs = 0.0;
         self.last_intrusion_sig.clear();
+        self.pending_border_peek = false;
         self.next_inplace_peek_at = if style == OverlayStyle::Inplace && has_subtitles {
-            now + Duration::from_millis(400)
+            now + Duration::from_millis(500)
         } else {
             now
         };
     }
 
     pub fn record_peek_backoff(&mut self, now: Instant) {
-        self.inplace_peek_backoff_secs = (self.inplace_peek_backoff_secs * 2.0).max(1.2).min(6.0);
+        self.pending_border_peek = false;
+        self.inplace_peek_backoff_secs = (self.inplace_peek_backoff_secs * 2.0).max(1.5).min(6.0);
         self.next_inplace_peek_at = now + Duration::from_secs_f64(self.inplace_peek_backoff_secs);
     }
 
@@ -375,8 +407,7 @@ impl SelfCaptureGuard {
         style: OverlayStyle,
         sticky: &mut [StickySubtitle],
     ) -> Option<Vec<u8>> {
-        thread::sleep(self.settle_delay);
-        let post_frame = capture.capture().ok()?;
+        let post_frame = capture.capture_fresh(self.settle_delay).ok()?;
         let sig = compute_image_signature(&post_frame, &self.active_mask_rects);
         if style == OverlayStyle::Inplace {
             for s in sticky {
@@ -398,18 +429,24 @@ fn intrusion_signature(
     }
     let mut hits = Vec::new();
     for rb in raw_blocks {
+        if sticky
+            .iter()
+            .any(|other| significant_overlap(rb.rect(), other.src_rect, 0.3))
+        {
+            continue;
+        }
         for s in sticky {
-            let horiz_reach = if s.src_rect.height() >= 28 { 500 } else { 180 };
+            let horiz_reach = (s.src_rect.height() * 4).clamp(120, 260);
             if rb.top < s.src_rect.bottom + 12
                 && rb.bottom > s.src_rect.top - 12
                 && rb.left <= s.src_rect.right + horiz_reach
-                && rb.right >= s.src_rect.left - 80
+                && rb.right >= s.src_rect.left - 48
             {
                 hits.push(format!(
                     "{}@{},{}",
                     rb.combined_text.trim(),
-                    rb.left / 16,
-                    rb.top / 16
+                    rb.left / 48,
+                    rb.top / 32
                 ));
                 break;
             }
@@ -683,6 +720,12 @@ where
             }
         }
 
+        let deferred_peek_due = self
+            .self_capture_guard
+            .as_ref()
+            .map(|g| g.is_deferred_peek_due(style, !self.sticky_subtitles.is_empty(), now))
+            .unwrap_or(false);
+
         let frame_opt = self.capture.capture().ok();
         if frame_opt.is_none() && !applied_async_translation {
             return self.state.next_poll_delay(self.config.base_interval);
@@ -703,7 +746,11 @@ where
                 .as_ref()
                 .map(|prev| has_significant_change(prev, &img_sig, 450, 12, 8))
                 .unwrap_or(true);
-            if !frame_changed && !self.state.must_scan(now) && !applied_async_translation {
+            if !frame_changed
+                && !self.state.must_scan(now)
+                && !deferred_peek_due
+                && !applied_async_translation
+            {
                 return self.state.next_poll_delay(self.config.base_interval);
             }
             self.state.last_img_sig = Some(img_sig);
@@ -711,28 +758,41 @@ where
 
         let mut attempted_inplace_peek = false;
         let mut unmasked_scan = false;
+        let mut deferred_restore_visible = false;
 
-        let raw_blocks = if let Some(mut frame) = maybe_frame
-            .take()
-            .filter(|_| frame_changed || self.state.must_scan(now))
-        {
+        let raw_blocks = if let Some(mut frame) = maybe_frame.take().filter(|_| {
+            frame_changed || self.state.must_scan(now) || deferred_peek_due
+        }) {
             let mut hid_for_inplace = false;
-            if let Some(ref guard) = self.self_capture_guard {
-                if guard.should_peek_inplace(style, !self.sticky_subtitles.is_empty(), now)
-                    && !self
+            if let Some(ref mut guard) = self.self_capture_guard {
+                if (frame_changed || deferred_peek_due)
+                    && style == OverlayStyle::Inplace
+                    && !self.sticky_subtitles.is_empty()
+                {
+                    let all_borders_unchanged = self
                         .sticky_subtitles
                         .iter()
-                        .all(|s| guard.border_unchanged(&frame, s))
-                {
-                    attempted_inplace_peek = true;
-                    if let Some(clean_frame) = guard.capture_unmasked_inplace_frame(
-                        &mut self.capture,
-                        &mut self.overlay,
-                        &self.sticky_subtitles,
-                    ) {
-                        frame = clean_frame;
-                        hid_for_inplace = true;
-                        unmasked_scan = true;
+                        .all(|s| guard.border_unchanged(&frame, s));
+                    if !all_borders_unchanged {
+                        if guard.should_peek_inplace(style, true, now) {
+                            guard.pending_border_peek = false;
+                            attempted_inplace_peek = true;
+                            let (clean_opt, kept_hidden) = guard.capture_unmasked_inplace_frame(
+                                &mut self.capture,
+                                &mut self.overlay,
+                                &self.sticky_subtitles,
+                            );
+                            deferred_restore_visible |= kept_hidden;
+                            if let Some(clean_frame) = clean_opt {
+                                frame = clean_frame;
+                                hid_for_inplace = true;
+                                unmasked_scan = true;
+                            }
+                        } else {
+                            guard.mark_border_changed();
+                        }
+                    } else if deferred_peek_due {
+                        guard.pending_border_peek = false;
                     }
                 }
             }
@@ -754,6 +814,9 @@ where
             ) {
                 Ok(b) => b,
                 Err(e) => {
+                    if deferred_restore_visible {
+                        let _ = self.overlay.set_visible(true);
+                    }
                     warn!("OCR failed: {e}");
                     return self.state.next_poll_delay(self.config.base_interval);
                 }
@@ -777,13 +840,13 @@ where
 
             let mut rec = {
                 let guard_ref = self.self_capture_guard.as_ref();
-                let use_border_check =
+                let inplace_covered =
                     guard_ref.is_some() && !hid_for_inplace && style == OverlayStyle::Inplace;
                 self.reconciler.reconcile(
                     &self.sticky_subtitles,
                     &raw_blocks,
                     &stable_blocks,
-                    if use_border_check {
+                    if inplace_covered {
                         Some(|s: &StickySubtitle| {
                             guard_ref
                                 .map(|g| g.border_unchanged(&frame, s))
@@ -792,8 +855,16 @@ where
                     } else {
                         None
                     },
-                    Some(|s: &StickySubtitle| source_patch_unchanged(&frame, s)),
-                    Some(|s: &StickySubtitle| region_patch_signature(&frame, s.src_rect)),
+                    if inplace_covered {
+                        None
+                    } else {
+                        Some(|s: &StickySubtitle| source_patch_unchanged(&frame, s))
+                    },
+                    if inplace_covered {
+                        None
+                    } else {
+                        Some(|s: &StickySubtitle| region_patch_signature(&frame, s.src_rect))
+                    },
                 )
             };
 
@@ -807,13 +878,21 @@ where
                     .unwrap_or(false);
                 if should_peek_intrusion {
                     attempted_inplace_peek = true;
-                    let clean_frame = self.self_capture_guard.as_ref().and_then(|g| {
-                        g.capture_unmasked_inplace_frame(
-                            &mut self.capture,
-                            &mut self.overlay,
-                            &self.sticky_subtitles,
-                        )
-                    });
+                    if let Some(ref mut guard) = self.self_capture_guard {
+                        guard.pending_border_peek = false;
+                    }
+                    let (clean_frame, kept_hidden) = self
+                        .self_capture_guard
+                        .as_ref()
+                        .map(|g| {
+                            g.capture_unmasked_inplace_frame(
+                                &mut self.capture,
+                                &mut self.overlay,
+                                &self.sticky_subtitles,
+                            )
+                        })
+                        .unwrap_or((None, false));
+                    deferred_restore_visible |= kept_hidden;
                     if let Some(clean_frame) = clean_frame {
                         frame = clean_frame;
                         unmasked_scan = true;
@@ -955,6 +1034,9 @@ where
             .join("|");
 
         if text_sig == self.state.last_text_hash && !mask_hits_source {
+            if deferred_restore_visible {
+                let _ = self.overlay.set_visible(true);
+            }
             if attempted_inplace_peek {
                 if let Some(ref mut guard) = self.self_capture_guard {
                     if let Some(sig) = guard.settle_after_render(
@@ -1006,12 +1088,16 @@ where
                 .unwrap_or(0)
         };
 
-        if let Ok(new_masks) = self.overlay.update_subtitles(
+        let update_res = self.overlay.update_subtitles(
             &mut items_to_render,
             &source_obstacles,
             style,
             self.scan_offset,
-        ) {
+        );
+        if deferred_restore_visible {
+            let _ = self.overlay.set_visible(true);
+        }
+        if let Ok(new_masks) = update_res {
             if let Some(ref mut guard) = self.self_capture_guard {
                 let mask_shrunk = guard.update_masks(new_masks, prev_mask_count);
                 if let Some(sig) = guard.settle_after_render(
