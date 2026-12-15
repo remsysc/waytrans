@@ -41,7 +41,7 @@ enum OverlayCmd {
     Shutdown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PreparedDraw {
     pub x: i32,
     pub y: i32,
@@ -61,6 +61,8 @@ struct WaylandApp {
     _layer_shell: LayerShell,
     layer: LayerSurface,
     pool: Option<SlotPool>,
+    pixmap: Option<Pixmap>,
+    last_dirty_rect: Option<Rect>,
     configured: bool,
     width: u32,
     height: u32,
@@ -69,6 +71,84 @@ struct WaylandApp {
     font_system: FontSystem,
     swash_cache: SwashCache,
     appearance: OverlayAppearance,
+}
+
+fn bounding_rect(items: &[PreparedDraw], w: u32, h: u32) -> Option<Rect> {
+    let pad = 4i32;
+    let mut left = w as i32;
+    let mut top = h as i32;
+    let mut right = 0i32;
+    let mut bottom = 0i32;
+    for item in items {
+        left = left.min(item.x - pad);
+        top = top.min(item.y - pad);
+        right = right.max(item.x + item.w + pad);
+        bottom = bottom.max(item.y + item.h + pad);
+    }
+    let left = left.clamp(0, w as i32);
+    let top = top.clamp(0, h as i32);
+    let right = right.clamp(0, w as i32);
+    let bottom = bottom.clamp(0, h as i32);
+    if right > left && bottom > top {
+        Some(Rect {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+fn union_rect(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Rect {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        }),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+fn clear_pixmap_rect(pixmap: &mut Pixmap, rect: Rect) {
+    let w = pixmap.width() as i32;
+    let h = pixmap.height() as i32;
+    let x0 = rect.left.clamp(0, w) as usize;
+    let y0 = rect.top.clamp(0, h) as usize;
+    let x1 = rect.right.clamp(0, w) as usize;
+    let y1 = rect.bottom.clamp(0, h) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = pixmap.width() as usize * 4;
+    let data = pixmap.data_mut();
+    for y in y0..y1 {
+        let start = y * stride + x0 * 4;
+        let end = y * stride + x1 * 4;
+        if end <= data.len() {
+            data[start..end].fill(0);
+        }
+    }
+}
+
+fn swap_rb_in_rect(canvas: &mut [u8], stride: usize, rect: Rect) {
+    let x0 = rect.left.max(0) as usize;
+    let y0 = rect.top.max(0) as usize;
+    let x1 = rect.right.max(0) as usize;
+    let y1 = rect.bottom.max(0) as usize;
+    for y in y0..y1 {
+        let row = y * stride;
+        for x in x0..x1 {
+            let idx = row + x * 4;
+            if idx + 2 < canvas.len() {
+                canvas.swap(idx, idx + 2);
+            }
+        }
+    }
 }
 
 impl WaylandApp {
@@ -81,7 +161,9 @@ impl WaylandApp {
         let stride = (w * 4) as i32;
 
         if self.pool.is_none() {
-            if let Ok(pool) = SlotPool::new((w * h * 4) as usize, &self.shm) {
+            if let Ok(pool) =
+                SlotPool::new((w as usize * h as usize * 4 * 2) as usize, &self.shm)
+            {
                 self.pool = Some(pool);
             }
         }
@@ -95,33 +177,64 @@ impl WaylandApp {
             return;
         };
 
-        if !self.visible || self.current_items.is_empty() {
-            canvas.fill(0);
-        } else if let Some(mut pixmap) = Pixmap::new(w, h) {
-            for item in &self.current_items {
-                render_item_to_pixmap(
-                    &mut pixmap,
-                    &mut self.font_system,
-                    &mut self.swash_cache,
-                    item,
-                    &self.appearance,
-                );
+        let curr_dirty_rect = if self.visible && !self.current_items.is_empty() {
+            bounding_rect(&self.current_items, w, h)
+        } else {
+            None
+        };
+
+        let size_changed = self
+            .pixmap
+            .as_ref()
+            .map(|p| p.width() != w || p.height() != h)
+            .unwrap_or(false);
+        if size_changed {
+            self.pixmap = None;
+            self.last_dirty_rect = None;
+        }
+        let mut clear_previous = self.last_dirty_rect;
+        if self.pixmap.is_none() && curr_dirty_rect.is_some() {
+            if let Some(mut pixmap) = Pixmap::new(w, h) {
+                pixmap.fill(Color::TRANSPARENT);
+                self.pixmap = Some(pixmap);
+                clear_previous = None;
             }
+        }
+        if let Some(ref mut pixmap) = self.pixmap {
+            if let Some(prev) = clear_previous {
+                clear_pixmap_rect(pixmap, prev);
+            }
+            if curr_dirty_rect.is_some() {
+                for item in &self.current_items {
+                    render_item_to_pixmap(
+                        pixmap,
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        item,
+                        &self.appearance,
+                    );
+                }
+            }
+        }
+
+        if let (Some(dirty), Some(ref pixmap)) = (curr_dirty_rect, &self.pixmap) {
             let src = pixmap.data();
             let len = canvas.len().min(src.len());
             canvas[..len].copy_from_slice(&src[..len]);
-            // Convert tiny-skia premultiplied RGBA -> Wayland Argb8888 (little-endian BGRA)
-            for px in canvas[..len].chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
+            swap_rb_in_rect(canvas, w as usize * 4, dirty);
         } else {
             canvas.fill(0);
         }
 
         let surf = self.layer.wl_surface();
-        let _ = surf.damage_buffer(0, 0, w as i32, h as i32);
+        if let Some(r) = union_rect(self.last_dirty_rect, curr_dirty_rect) {
+            let _ = surf.damage_buffer(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        } else {
+            let _ = surf.damage_buffer(0, 0, w as i32, h as i32);
+        }
         let _ = buffer.attach_to(surf);
         surf.commit();
+        self.last_dirty_rect = curr_dirty_rect;
     }
 }
 
@@ -568,6 +681,8 @@ impl LayerShellHandler for WaylandApp {
                 self.width = configure.new_size.0;
                 self.height = configure.new_size.1;
                 self.pool = None;
+                self.pixmap = None;
+                self.last_dirty_rect = None;
             }
         }
         self.configured = true;
@@ -645,6 +760,8 @@ impl WaylandLayerOverlay {
             _layer_shell: layer_shell,
             layer,
             pool: None,
+            pixmap: None,
+            last_dirty_rect: None,
             configured: false,
             width: mon_w,
             height: mon_h,
@@ -670,6 +787,10 @@ impl WaylandLayerOverlay {
 
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(OverlayCmd::Render { items, ack }) => {
+                    if app.current_items == items {
+                        let _ = ack.send(());
+                        continue;
+                    }
                     app.current_items = items;
                     app.draw_current();
                     let _ = conn.flush();
@@ -677,6 +798,10 @@ impl WaylandLayerOverlay {
                     let _ = ack.send(());
                 }
                 Ok(OverlayCmd::SetVisible { visible, ack }) => {
+                    if app.visible == visible {
+                        let _ = ack.send(());
+                        continue;
+                    }
                     app.visible = visible;
                     app.draw_current();
                     let _ = conn.flush();

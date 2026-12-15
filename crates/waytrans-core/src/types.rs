@@ -185,6 +185,9 @@ pub struct DialogueTurn {
 /// Cross-platform screen capture backend.
 pub trait ScreenCapture: Send {
     fn capture(&mut self) -> Result<Frame>;
+    fn capture_fresh(&mut self, _timeout: std::time::Duration) -> Result<Frame> {
+        self.capture()
+    }
     fn scan_geometry(&self) -> (i32, i32, u32, u32);
     fn monitor_geometry(&self) -> (i32, i32, u32, u32);
     fn captures_own_overlay(&self) -> bool {

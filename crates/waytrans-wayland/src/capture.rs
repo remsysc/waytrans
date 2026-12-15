@@ -1,4 +1,5 @@
 use std::process::Command;
+use std::time::Duration;
 
 use serde::Deserialize;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -409,6 +410,11 @@ impl ScreenCapture for GrimCapture {
         parse_ppm_p6(&out.stdout)
     }
 
+    fn capture_fresh(&mut self, timeout: Duration) -> Result<Frame> {
+        std::thread::sleep(timeout.min(Duration::from_millis(25)));
+        self.capture()
+    }
+
     fn scan_geometry(&self) -> (i32, i32, u32, u32) {
         (self.scan_x, self.scan_y, self.scan_w, self.scan_h)
     }
@@ -528,6 +534,13 @@ impl ScreenCapture for WaylandCapture {
         match self {
             Self::Portal(c) => c.capture(),
             Self::Grim(c) => c.capture(),
+        }
+    }
+
+    fn capture_fresh(&mut self, timeout: Duration) -> Result<Frame> {
+        match self {
+            Self::Portal(c) => c.capture_fresh(timeout),
+            Self::Grim(c) => c.capture_fresh(timeout),
         }
     }
 
