@@ -309,8 +309,9 @@ pub fn extract_boxes_from_prob_map(
             let raw_top = (min_y as f32 * inv_sy).floor() as i32;
             let raw_bottom = ((max_y + 1) as f32 * inv_sy).ceil() as i32;
             let raw_h = (raw_bottom - raw_top).max(1);
-            let pad_x = ((raw_h as f32 * 0.30).round() as i32).clamp(4, 14);
-            let pad_y = ((raw_h as f32 * 0.22).round() as i32).clamp(2, 10);
+            let pad_x = ((raw_h as f32 * 0.36).round() as i32)
+                .clamp(4, ((raw_h as f32 * 0.55).round() as i32).max(24));
+            let pad_y = ((raw_h as f32 * 0.22).round() as i32).clamp(2, 12);
             let left = ((min_x as f32 * inv_sx).floor() as i32 - pad_x).clamp(0, frame_w as i32 - 1);
             let top = (raw_top - pad_y).clamp(0, frame_h as i32 - 1);
             let right =

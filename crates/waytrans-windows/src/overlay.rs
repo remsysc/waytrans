@@ -656,20 +656,26 @@ pub fn prepare_layout_items(
                         + pad_y * 2;
                     wrap_w = (natural_w + pad_x * 2).max(base_w).min(max_room);
                 }
-            } else if src_h as f32 <= font_px * 2.4 && inner_grow > inner_base {
-                let (_, natural_w, natural_h, lines) =
-                    measure_text(font_system, &item.trans, font_px, None, font_family);
-                let candidate_h = natural_h as i32 + pad_y * 2;
-                let single_line_h_slack = (font_px * 0.25).ceil() as i32;
-                let fits_max_h = max_allowed_h.map(|mh| candidate_h <= mh).unwrap_or(true);
-                if lines <= 1
-                    && natural_w as i32 <= inner_grow
-                    && fits_max_h
-                    && (base_h == 0 || candidate_h <= base_h + single_line_h_slack)
-                {
-                    wrapped_text = item.trans.clone();
-                    measured_h = candidate_h;
-                    wrap_w = (natural_w as i32 + pad_x * 2).max(base_w).min(col_limit);
+            } else if src_h as f32 <= font_px * 2.4 && !item.trans.contains('\n') {
+                let orig_font_px = font_px;
+                let min_single_line_px = (orig_font_px * 0.72).max(13.0);
+                let mut try_px = orig_font_px;
+                loop {
+                    let (_, natural_w, natural_h, lines) =
+                        measure_text(font_system, &item.trans, try_px, None, font_family);
+                    let candidate_h = natural_h as i32 + pad_y * 2;
+                    let fits_max_h = max_allowed_h.map(|mh| candidate_h <= mh).unwrap_or(true);
+                    if lines <= 1 && natural_w as i32 <= inner_grow && fits_max_h {
+                        font_px = try_px;
+                        wrapped_text = item.trans.clone();
+                        measured_h = candidate_h;
+                        wrap_w = (natural_w as i32 + pad_x * 2).max(base_w).min(col_limit);
+                        break;
+                    }
+                    if try_px <= min_single_line_px + 0.25 {
+                        break;
+                    }
+                    try_px = (try_px * 0.92).max(min_single_line_px);
                 }
             }
             if base_h > 0 && wrap_w == base_w {

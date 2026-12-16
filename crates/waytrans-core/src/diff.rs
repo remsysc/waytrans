@@ -4,6 +4,60 @@ use crate::types::{BackgroundGradient, BackgroundPatch, Frame, Rect, TextBlockSt
 pub const SIGNATURE_W: u32 = 160;
 pub const SIGNATURE_H: u32 = 90;
 
+#[inline]
+fn find_histogram_peak_8x8x8(hist: &[u32; 512]) -> (usize, usize, usize) {
+    let mut tmp1 = [0u32; 512];
+    for r in 0..8 {
+        for g in 0..8 {
+            for b in 0..8 {
+                let mut s = hist[r * 64 + g * 8 + b];
+                if r > 0 {
+                    s += hist[(r - 1) * 64 + g * 8 + b];
+                }
+                if r + 1 < 8 {
+                    s += hist[(r + 1) * 64 + g * 8 + b];
+                }
+                tmp1[r * 64 + g * 8 + b] = s;
+            }
+        }
+    }
+    let mut tmp2 = [0u32; 512];
+    for r in 0..8 {
+        for g in 0..8 {
+            for b in 0..8 {
+                let mut s = tmp1[r * 64 + g * 8 + b];
+                if g > 0 {
+                    s += tmp1[r * 64 + (g - 1) * 8 + b];
+                }
+                if g + 1 < 8 {
+                    s += tmp1[r * 64 + (g + 1) * 8 + b];
+                }
+                tmp2[r * 64 + g * 8 + b] = s;
+            }
+        }
+    }
+    let mut best = (0usize, 0usize, 0usize);
+    let mut best_score = 0u32;
+    for r in 0..8 {
+        for g in 0..8 {
+            for b in 0..8 {
+                let mut s = tmp2[r * 64 + g * 8 + b];
+                if b > 0 {
+                    s += tmp2[r * 64 + g * 8 + (b - 1)];
+                }
+                if b + 1 < 8 {
+                    s += tmp2[r * 64 + g * 8 + (b + 1)];
+                }
+                if s > best_score {
+                    best_score = s;
+                    best = (r, g, b);
+                }
+            }
+        }
+    }
+    best
+}
+
 pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPatch> {
     if frame.width == 0 || frame.height == 0 {
         return None;
@@ -23,7 +77,7 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
         return None;
     }
     let core_h = (y1 - y0).max(1);
-    let sweep_left_pad = ((core_h as f32 * 0.45).round() as usize).clamp(10, 26);
+    let sweep_left_pad = ((core_h as f32 * 0.75).round() as usize).clamp(16, 48);
     let sweep_right_pad = ((core_h as f32 * 1.15).round() as usize).clamp(16, 52);
     let (wx0, wy0, wx1, wy1) = (
         x0.saturating_sub(sweep_left_pad + 8),
@@ -40,43 +94,21 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
             crop.push([frame.rgb[i], frame.rgb[i + 1], frame.rgb[i + 2]]);
         }
     }
-    let mut hist = [0u32; 4096];
+    let mut hist = [0u32; 512];
     for y in (cy0..cy1).step_by(2) {
         for x in (cx0..cx1).step_by(2) {
             let p = crop[y * cw + x];
-            hist[(p[0] as usize >> 4) * 256 + (p[1] as usize >> 4) * 16 + (p[2] as usize >> 4)] +=
-                1;
+            hist[(p[0] as usize >> 5) * 64 + (p[1] as usize >> 5) * 8 + (p[2] as usize >> 5)] += 1;
         }
     }
-    let mut peak_bin = None;
-    let mut peak_score = 0u32;
-    for i in 0..4096 {
-        let (r, g, b) = (i / 256, i / 16 % 16, i % 16);
-        let mut score = 0;
-        for dr in -1i32..=1 {
-            for dg in -1i32..=1 {
-                for db in -1i32..=1 {
-                    let (rr, gg, bb) = (r as i32 + dr, g as i32 + dg, b as i32 + db);
-                    if (0..16).contains(&rr) && (0..16).contains(&gg) && (0..16).contains(&bb) {
-                        score += hist[(rr * 256 + gg * 16 + bb) as usize];
-                    }
-                }
-            }
-        }
-        if peak_bin.is_none() || score > peak_score {
-            peak_bin = Some(i);
-            peak_score = score;
-        }
-    }
-    let pi = peak_bin?;
-    let (pr, pg, pb) = (pi / 256, pi / 16 % 16, pi % 16);
+    let (pr, pg, pb) = find_histogram_peak_8x8x8(&hist);
     let mut rs = Vec::new();
     let mut gs = Vec::new();
     let mut bs = Vec::new();
     for y in (cy0..cy1).step_by(2) {
         for x in (cx0..cx1).step_by(2) {
             let p = crop[y * cw + x];
-            let (r, g, b) = (p[0] as usize >> 4, p[1] as usize >> 4, p[2] as usize >> 4);
+            let (r, g, b) = (p[0] as usize >> 5, p[1] as usize >> 5, p[2] as usize >> 5);
             if r.abs_diff(pr) <= 1 && g.abs_diff(pg) <= 1 && b.abs_diff(pb) <= 1 {
                 rs.push(p[0]);
                 gs.push(p[1]);
@@ -91,9 +123,9 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
     };
     let peak_rgb = if rs.is_empty() {
         [
-            (pr * 16 + 8) as u8,
-            (pg * 16 + 8) as u8,
-            (pb * 16 + 8) as u8,
+            (pr * 32 + 16) as u8,
+            (pg * 32 + 16) as u8,
+            (pb * 32 + 16) as u8,
         ]
     } else {
         [median(&mut rs), median(&mut gs), median(&mut bs)]
@@ -253,15 +285,21 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
         let non_bg: Vec<bool> = bg_min_dist2.iter().map(|&d2| d2 > 26 * 26).collect();
         let core_w = (cx1 - cx0).max(1);
         let band_h = (cy1 - cy0).max(1);
-        let max_gap = ((band_h as f32 * 0.35).round() as usize).clamp(6, 16);
+        let max_gap = ((band_h as f32 * 0.42).round() as usize).clamp(10, 24);
         let left_limit = cx0.saturating_sub(sweep_left_pad);
         let right_limit = (cx1 + sweep_right_pad).min(cw);
         let col_ink_kind = |x: usize| -> i8 {
-            let touches_top_foreign =
-                cy0 > 0 && non_bg[(cy0 - 1) * cw + x] && non_bg[cy0 * cw + x];
-            let touches_bot_foreign =
-                cy1 < ch && non_bg[cy1 * cw + x] && non_bg[(cy1 - 1) * cw + x];
-            if touches_top_foreign || touches_bot_foreign {
+            let top_border = cy0 >= 3
+                && non_bg[(cy0 - 3) * cw + x]
+                && non_bg[(cy0 - 2) * cw + x]
+                && non_bg[(cy0 - 1) * cw + x]
+                && non_bg[cy0 * cw + x];
+            let bot_border = cy1 + 3 <= ch
+                && non_bg[(cy1 - 1) * cw + x]
+                && non_bg[cy1 * cw + x]
+                && non_bg[(cy1 + 1) * cw + x]
+                && non_bg[(cy1 + 2) * cw + x];
+            if top_border || bot_border {
                 return -1;
             }
             let mut count = 0usize;
@@ -270,7 +308,7 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
                     count += 1;
                 }
             }
-            if count * 100 >= band_h * 82 {
+            if count * 100 >= band_h * 88 {
                 -1
             } else if count >= 2 {
                 1
@@ -505,7 +543,8 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
             }
         }
     }
-    for _ in 0..14 {
+    let relax_iters = if coherent { 4 } else { 8 };
+    for _ in 0..relax_iters {
         for &(x, y) in &coords {
             let i = y * cw + x;
             let mut sum = [0f32; 3];
@@ -751,7 +790,7 @@ pub fn border_ring_polarity_delta(prev: &[u8], curr: &[u8]) -> i8 {
     let mut neg_strong = 0usize;
     let mut signed_sum = 0i64;
     for (&a, &b) in prev.iter().zip(curr.iter()) {
-        if a == 128 && b == 128 {
+        if a == 128 || b == 128 {
             continue;
         }
         active += 1;
@@ -895,57 +934,21 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
         return None;
     }
 
-    let mut histogram = [0u32; 4096];
+    let mut histogram = [0u32; 512];
     let mut sample_bins: Vec<(usize, usize, usize)> = Vec::with_capacity(samples.len());
     for s in &samples {
-        let rb = (s.rgb[0] >> 4) as usize;
-        let gb = (s.rgb[1] >> 4) as usize;
-        let bb = (s.rgb[2] >> 4) as usize;
-        histogram[rb * 256 + gb * 16 + bb] += 1;
+        let rb = (s.rgb[0] >> 5) as usize;
+        let gb = (s.rgb[1] >> 5) as usize;
+        let bb = (s.rgb[2] >> 5) as usize;
+        histogram[rb * 64 + gb * 8 + bb] += 1;
         sample_bins.push((rb, gb, bb));
     }
-
-    let mut peak = (0usize, 0usize, 0usize);
-    let mut best_sum = 0u32;
-    for r in 0..16usize {
-        for g in 0..16usize {
-            for b in 0..16usize {
-                let mut sum = 0u32;
-                for dr in -1i32..=1 {
-                    let rr = r as i32 + dr;
-                    if !(0..16).contains(&rr) {
-                        continue;
-                    }
-                    for dg in -1i32..=1 {
-                        let gg = g as i32 + dg;
-                        if !(0..16).contains(&gg) {
-                            continue;
-                        }
-                        for db in -1i32..=1 {
-                            let bb = b as i32 + db;
-                            if !(0..16).contains(&bb) {
-                                continue;
-                            }
-                            sum +=
-                                histogram[(rr as usize) * 256 + (gg as usize) * 16 + bb as usize];
-                        }
-                    }
-                }
-                if sum > best_sum {
-                    best_sum = sum;
-                    peak = (r, g, b);
-                }
-            }
-        }
-    }
+    let peak = find_histogram_peak_8x8x8(&histogram);
 
     let mut peak_sum = [0u32; 3];
     let mut peak_count = 0u32;
     for (s, &(rb, gb, bb)) in samples.iter().zip(sample_bins.iter()) {
-        if (rb as i32 - peak.0 as i32).abs() <= 1
-            && (gb as i32 - peak.1 as i32).abs() <= 1
-            && (bb as i32 - peak.2 as i32).abs() <= 1
-        {
+        if rb.abs_diff(peak.0) <= 1 && gb.abs_diff(peak.1) <= 1 && bb.abs_diff(peak.2) <= 1 {
             peak_sum[0] += s.rgb[0] as u32;
             peak_sum[1] += s.rgb[1] as u32;
             peak_sum[2] += s.rgb[2] as u32;
@@ -1907,5 +1910,55 @@ mod tests {
         let shimmer = vec![38u8; 48 * 24];
         assert_eq!(border_ring_polarity_delta(&dark, &shimmer), 0);
     }
+
+    #[test]
+    fn background_patch_sweeps_tall_clipped_leading_kanji_with_ascender_and_85pct_stroke() {
+        // Light gray choice pill at x=20..270, y=10..54 on dark background.
+        let mut frame = test_frame(300, 64, |x, y| {
+            if (20..270).contains(&x) && (10..54).contains(&y) {
+                [232, 232, 232]
+            } else {
+                [18, 22, 30]
+            }
+        });
+        // Core OCR rect is x=52..180, y=18..46 (height=28).
+        // Draw tall clipped leading kanji stroke 11px left of OCR rect (x=40..44) with
+        // 85% vertical stroke height and a 1px ascender touching cy0-1 (y=17..42).
+        for y in 17..42 {
+            for x in 40..44 {
+                let i = (y * 300 + x) * 3;
+                frame.rgb[i..i + 3].copy_from_slice(&[24, 24, 28]);
+            }
+        }
+        // Core strokes inside OCR rect
+        for gx in (56..172).step_by(14) {
+            for y in 20..44 {
+                for x in gx..(gx + 4) {
+                    let i = (y * 300 + x) * 3;
+                    frame.rgb[i..i + 3].copy_from_slice(&[24, 24, 28]);
+                }
+            }
+        }
+
+        let patch = sample_background_patch(&frame, Rect::from_xywh(52, 18, 128, 28))
+            .expect("coherent pill patch");
+
+        let (lead_rgb, lead_mask) =
+            patch_pixel(&patch, 41, 30).expect("clipped leading kanji must be inside patch");
+        assert!(
+            lead_mask >= 200,
+            "tall clipped leading kanji with 1px ascender must be masked; got mask={lead_mask}"
+        );
+        assert!(
+            lead_rgb[0] >= 224 && lead_rgb[1] >= 224 && lead_rgb[2] >= 224,
+            "masked leading kanji must reconstruct as light pill bg; got {lead_rgb:?}"
+        );
+
+        // Real dark UI border outside the pill must never be masked.
+        if let Some((_, border_mask)) = patch_pixel(&patch, 16, 30) {
+            assert_eq!(border_mask, 0, "solid UI border at x=16 must not be masked");
+        }
+    }
 }
+
 

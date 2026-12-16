@@ -552,7 +552,10 @@ fn run_pipewire_loop(
                 Choice,
                 Range,
                 Fraction,
-                Fraction { num: 30, denom: 1 },
+                Fraction {
+                    num: 120,
+                    denom: 1
+                },
                 Fraction { num: 0, denom: 1 },
                 Fraction {
                     num: 144,
