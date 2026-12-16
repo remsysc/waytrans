@@ -325,7 +325,7 @@ impl OcrEngine for MeikiOcr {
         let det_outputs = if sessions.det_needs_orig_sizes {
             let orig_sizes = Tensor::from_array((
                 [1usize, 2],
-                vec![det_tensor.height as i64, det_tensor.width as i64],
+                vec![det_tensor.width as i64, det_tensor.height as i64],
             ))
             .map_err(|e| WaytransError::Ocr(format!("Failed building orig_target_sizes: {e}")))?;
             sessions

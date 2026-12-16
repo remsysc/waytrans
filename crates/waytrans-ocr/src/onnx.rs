@@ -309,9 +309,9 @@ pub fn extract_boxes_from_prob_map(
             let raw_top = (min_y as f32 * inv_sy).floor() as i32;
             let raw_bottom = ((max_y + 1) as f32 * inv_sy).ceil() as i32;
             let raw_h = (raw_bottom - raw_top).max(1);
-            let pad_x = ((raw_h as f32 * 0.36).round() as i32)
-                .clamp(4, ((raw_h as f32 * 0.55).round() as i32).max(24));
-            let pad_y = ((raw_h as f32 * 0.22).round() as i32).clamp(2, 12);
+            let pad_x = ((raw_h as f32 * 0.50).round() as i32)
+                .clamp(4, ((raw_h as f32 * 0.70).round() as i32).max(32));
+            let pad_y = ((raw_h as f32 * 0.60).round() as i32).clamp(4, 28);
             let left = ((min_x as f32 * inv_sx).floor() as i32 - pad_x).clamp(0, frame_w as i32 - 1);
             let top = (raw_top - pad_y).clamp(0, frame_h as i32 - 1);
             let right =
@@ -393,11 +393,26 @@ pub fn ctc_decode(logits: &[f32], steps: usize, classes: usize, dict: &[String])
 
         if best_idx != 0 && prev_idx != Some(best_idx) {
             if let Some(ch) = dict.get(best_idx - 1) {
-                let mut denom = 0.0f32;
+                let mut row_min = f32::INFINITY;
+                let mut row_sum = 0.0f32;
                 for &v in row {
-                    denom += (v - best_val).exp();
+                    if v < row_min {
+                        row_min = v;
+                    }
+                    row_sum += v;
                 }
-                let prob = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                let already_probs = row_min >= -1e-4
+                    && best_val <= 1.0 + 1e-4
+                    && (0.98..=1.02).contains(&row_sum);
+                let prob = if already_probs {
+                    best_val.clamp(0.0, 1.0)
+                } else {
+                    let mut denom = 0.0f32;
+                    for &v in row {
+                        denom += (v - best_val).exp();
+                    }
+                    if denom > 0.0 { 1.0 / denom } else { 0.0 }
+                };
                 out.push_str(ch);
                 conf_sum += prob * 100.0;
                 conf_count += 1;

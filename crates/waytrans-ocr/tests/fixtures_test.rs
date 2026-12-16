@@ -470,11 +470,14 @@ fn ab_benchmark_ocr_engines_on_fixtures() {
             let t0 = Instant::now();
             let lines = engine
                 .read_lines(frame, &masks, "ja", 11, 30.0, 62.0)
-                .unwrap_or_default();
+                .unwrap_or_else(|e| { eprintln!("[ocr-bench] {engine_name} ERR: {e}"); Vec::new() });
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             total_ms += elapsed_ms;
             total_lines += lines.len().max(1);
 
+            for l in &lines {
+                eprintln!("[ocr-bench]   {engine_name} line ({},{} {}x{} conf={:.1}): {:?}", l.left, l.top, l.width, l.height, l.conf, l.text);
+            }
             let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("");
             if !spec.contains.is_empty() {
                 let expected_joined = spec.contains.join("");
