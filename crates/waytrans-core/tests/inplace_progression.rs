@@ -24,8 +24,10 @@ struct AlphaScene {
     box_bg: [u8; 3],
     speaker: Region,
     dialogue: Region,
+    extra_ink: Vec<(Rect, [u8; 3])>,
     shimmer: Vec<(Rect, [u8; 3])>,
     overlay_rects: Vec<(Rect, [u8; 3], u8)>,
+    overlay_extra_w: i32,
     overlay_visible: bool,
     renders: Vec<Vec<String>>,
     rendered_alphas: Vec<u8>,
@@ -53,8 +55,10 @@ impl AlphaScene {
                 fg: [250, 250, 242],
                 visible: true,
             },
+            extra_ink: Vec::new(),
             shimmer: Vec::new(),
             overlay_rects: Vec::new(),
+            overlay_extra_w: 0,
             overlay_visible: true,
             renders: Vec::new(),
             rendered_alphas: Vec::new(),
@@ -115,6 +119,9 @@ impl AlphaScene {
                 (reg.rect.height() - 12).max(6),
             );
             fill(&mut rgb, body, reg.fg);
+        }
+        for (r, c) in &self.extra_ink {
+            fill(&mut rgb, *r, *c);
         }
         if include_overlay && self.overlay_visible {
             for &(r, c, a) in &self.overlay_rects {
@@ -184,7 +191,8 @@ impl OverlayRenderer for AlphaOverlay {
                 0
             };
             st.rendered_alphas.push(alpha);
-            let r = Rect::from_xywh(item.pos_x, item.pos_y, item.actual_w, item.est_height);
+            let w = item.actual_w.max(item.src_w) + st.overlay_extra_w;
+            let r = Rect::from_xywh(item.pos_x, item.pos_y, w, item.est_height);
             if style == OverlayStyle::Inplace && alpha > 0 {
                 rects.push((r, color, alpha));
                 masks.push(r);
@@ -263,6 +271,7 @@ fn scene_translation(text: &str) -> String {
             "Tomorrow is Sunday, so let's all meet at Junes first thing!".into()
         }
         "日曜の朝はジュネス集合な!" => "Let's meet at Junes on Sunday morning!".into(),
+        "しかもなんか、バラエティ" => "And it's like some random variety show".into(),
         "しかもなんか、バラエティ番組みたいな" => {
             "And it's like some kind of variety show.".into()
         }
@@ -650,5 +659,60 @@ fn typewriter_same_box_progression_evicts_old_line_and_waits_for_complete_senten
         st.visibility_events
     );
     drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn right_tail_growth_past_wider_inplace_overlay_evicts_stale_partial_subtitle() {
+    let mut scene = AlphaScene::progression();
+    scene.dialogue.text = "しかもなんか、バラエティ".into();
+    scene.dialogue.rect = Rect::from_xywh(88, 184, 300, 48);
+    scene.overlay_extra_w = 140;
+    let state = Arc::new(Mutex::new(scene));
+    let t0 = Instant::now();
+    let mut session = spawn_progression_session(&state, true, t0);
+    let mut now = wait_for_render_count(&mut session, &state, t0, 2);
+    {
+        let mut st = state.lock().unwrap();
+        assert!(
+            st.renders
+                .last()
+                .is_some_and(|r| r.contains(&scene_translation("しかもなんか、バラエティ"))),
+            "initial partial line should render: {:?}",
+            st.renders
+        );
+        st.renders.clear();
+        st.visibility_events.clear();
+        let ov_right = st
+            .overlay_rects
+            .last()
+            .map(|(r, _, _)| r.right)
+            .unwrap_or(528);
+        // Now the right tail ("番組みたいな") finishes revealing immediately past the wider
+        // English overlay while the covered left portion (88..388) remains 100% pixel-identical.
+        st.dialogue.text = "しかもなんか、バラエティ番組みたいな".into();
+        st.extra_ink.push((
+            Rect::from_xywh(ov_right + 4, 190, 150, 36),
+            [250, 250, 242],
+        ));
+    }
+
+    let mut updated = false;
+    for _ in 0..12 {
+        session.tick(now);
+        std::thread::sleep(Duration::from_millis(4));
+        now += Duration::from_millis(80);
+        if state.lock().unwrap().renders.last().is_some_and(|r| {
+            r.contains(&scene_translation("しかもなんか、バラエティ番組みたいな"))
+        }) {
+            updated = true;
+            break;
+        }
+    }
+    assert!(
+        updated,
+        "stale partial inplace overlay must be evicted when right tail grows past wider overlay; renders={:?}",
+        state.lock().unwrap().renders
+    );
     session.shutdown();
 }
