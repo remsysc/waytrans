@@ -26,6 +26,7 @@ struct CompositorState {
     overlay_visible: bool,
     renders: Vec<Vec<String>>,
     render_bgs: Vec<Vec<Option<[u8; 4]>>>,
+    render_fgs: Vec<Vec<Option<[u8; 3]>>>,
     visibility_events: Vec<bool>,
     ocr_calls: usize,
 }
@@ -64,6 +65,7 @@ impl CompositorState {
             overlay_visible: true,
             renders: Vec::new(),
             render_bgs: Vec::new(),
+            render_fgs: Vec::new(),
             visibility_events: Vec::new(),
             ocr_calls: 0,
         }
@@ -170,8 +172,13 @@ impl OverlayRenderer for CompositingOverlay {
         let mut st = self.state.lock().unwrap();
         let texts: Vec<String> = items.iter().map(|i| i.trans.clone()).collect();
         let bgs: Vec<Option<[u8; 4]>> = items.iter().map(|i| i.bg_rgba).collect();
+        let fgs: Vec<Option<[u8; 3]>> = items
+            .iter()
+            .map(|i| i.text_style.and_then(|ts| ts.fg_rgb))
+            .collect();
         st.renders.push(texts);
         st.render_bgs.push(bgs);
+        st.render_fgs.push(fgs);
         let masks: Vec<Rect> = items
             .iter()
             .map(|i| {
@@ -657,5 +664,142 @@ fn choice_highlight_toggle_resamples_bg_patch_and_redraws_same_text() {
         "second choice must resample light bg after cursor moves onto it; got {:?}",
         updated_bgs[1]
     );
+    session.shutdown();
+}
+
+#[test]
+fn masked_eviction_of_one_subtitle_preserves_deferred_unmasked_peek_after_cooldown() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].visible_in_game = false;
+        st.visibility_events.clear();
+    }
+    now += Duration::from_millis(120);
+    session.tick(now);
+    now += Duration::from_millis(60);
+    session.tick(now);
+    assert_eq!(
+        state.lock().unwrap().renders.last().map(Vec::len),
+        Some(1),
+        "masked scan should evict region 0 while region 1 remains"
+    );
+    assert!(
+        state.lock().unwrap().visibility_events.is_empty(),
+        "during cooldown, masked eviction should not hide overlay immediately"
+    );
+
+    now += Duration::from_millis(550);
+    session.tick(now);
+    let st = state.lock().unwrap();
+    assert!(
+        st.visibility_events.contains(&false),
+        "deferred unmasked peek after masked eviction must fire once cooldown expires; events={:?}",
+        st.visibility_events
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn transient_border_perturbation_during_cooldown_causes_zero_peeks_and_zero_backoff() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[1].visible_in_game = false;
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+
+    let border_hit = Rect::from_xywh(64, 130, 16, 60);
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        st.shimmer_rects.push((border_hit, [250, 240, 220]));
+    }
+    now += Duration::from_millis(200);
+    session.tick(now);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.shimmer_rects.clear();
+    }
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    now += Duration::from_millis(200);
+    session.tick(now);
+    assert!(
+        state.lock().unwrap().visibility_events.is_empty(),
+        "transient border noise that cleared before cooldown must not trigger an unmasked peek; events={:?}",
+        state.lock().unwrap().visibility_events
+    );
+
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].visible_in_game = false;
+    }
+    now += Duration::from_millis(60);
+    session.tick(now);
+    assert_eq!(
+        state.lock().unwrap().renders.last(),
+        Some(&Vec::<String>::new()),
+        "real scene close right after cleared transient noise must not be delayed by backoff"
+    );
+    session.shutdown();
+}
+
+#[test]
+fn foreground_only_highlight_swap_on_identical_text_triggers_redraw() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[1].visible_in_game = false;
+        st.regions[2].visible_in_game = false;
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+
+    let renders_before = state.lock().unwrap().renders.len();
+    let initial_fg = state.lock().unwrap().render_fgs.last().unwrap()[0].unwrap();
+    assert!(
+        initial_fg[0] > 200 && initial_fg[2] > 200,
+        "expected white fg; got {:?}",
+        initial_fg
+    );
+
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].fg = [240, 70, 50];
+        st.shimmer_rects.push((Rect::from_xywh(52, 124, 24, 80), [240, 70, 50]));
+    }
+    now += Duration::from_millis(620);
+    session.tick(now);
+
+    let st = state.lock().unwrap();
+    assert!(
+        st.renders.len() > renders_before,
+        "foreground-only highlight change on identical text must trigger a redraw"
+    );
+    let updated_fg = st.render_fgs.last().unwrap()[0].unwrap();
+    assert!(
+        updated_fg[0] > 180 && updated_fg[2] < 100,
+        "updated fg should reflect red highlight; got {:?}",
+        updated_fg
+    );
+    drop(st);
     session.shutdown();
 }
