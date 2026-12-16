@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bump waytrans workspace SemVer in Cargo.toml, CHANGELOG.md, and docs/PRD.md."""
+"""Bump waytrans workspace SemVer in Cargo.toml and CHANGELOG.md."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CARGO_TOML = ROOT / "Cargo.toml"
 CHANGELOG_FILE = ROOT / "CHANGELOG.md"
-PRD_FILE = ROOT / "docs" / "PRD.md"
 
 SEMVER_RE = re.compile(
     r"^(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z]+)\.(\d+))?$"
@@ -21,7 +20,6 @@ WORKSPACE_VERSION_RE = re.compile(
     r'(\[workspace\.package\][^\[]*?^version\s*=\s*")([^"]+)(")',
     re.MULTILINE | re.DOTALL,
 )
-PRD_VERSION_RE = re.compile(r"(Rust v2 workspace `)([^`]+)(`)")
 
 
 class SemVer:
@@ -162,14 +160,10 @@ def check_tag_sync(tag: str, cargo_text: str, changelog_text: str) -> str:
     return version
 
 
-def update_prd_text(text: str, new_version: str) -> str:
-    return PRD_VERSION_RE.sub(rf"\g<1>{new_version}\g<3>", text, count=1)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="bump-version.py",
-        description="Bump workspace version in Cargo.toml, promote [Unreleased] in CHANGELOG.md, and sync docs/PRD.md.",
+        description="Bump workspace version in Cargo.toml and promote [Unreleased] in CHANGELOG.md.",
     )
     parser.add_argument(
         "target",
@@ -233,11 +227,6 @@ def main() -> None:
                 "CHANGELOG.md [Unreleased] section is empty; add entries or pass --allow-empty-changelog"
             )
         new_changelog = update_changelog_text(changelog_text, next_str, today)
-        new_prd = (
-            update_prd_text(PRD_FILE.read_text(encoding="utf-8"), next_str)
-            if PRD_FILE.is_file()
-            else None
-        )
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -248,8 +237,6 @@ def main() -> None:
 
     CARGO_TOML.write_text(new_cargo, encoding="utf-8")
     CHANGELOG_FILE.write_text(new_changelog, encoding="utf-8")
-    if new_prd is not None:
-        PRD_FILE.write_text(new_prd, encoding="utf-8")
     print(f"bumped {current_str} -> {next_str}")
 
     if args.tag:
