@@ -738,6 +738,12 @@ impl PipeWirePortalCapture {
         let node_id = negotiation.node_id;
         let source_type = negotiation.source_type;
         let captures_own_overlay = portal_stream_captures_own_overlay(source_type);
+        if captures_own_overlay {
+            warn!(
+                "Portal source {:?} includes the waytrans overlay and requires the hide-to-peek fallback. Select the specific game window in the portal picker, or exclude waytrans-hud-overlay from screencopy in compositor rules, for overlay-excluding capture.",
+                source_type
+            );
+        }
         let scan_rect = (scan_x, scan_y, scan_w, scan_h);
         let mon_rect = (mon_x, mon_y, mon_w, mon_h);
 

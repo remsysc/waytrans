@@ -29,6 +29,7 @@ struct CompositorState {
     render_fgs: Vec<Vec<Option<[u8; 3]>>>,
     visibility_events: Vec<bool>,
     ocr_calls: usize,
+    block_reveal: bool,
 }
 
 impl CompositorState {
@@ -68,6 +69,7 @@ impl CompositorState {
             render_fgs: Vec::new(),
             visibility_events: Vec::new(),
             ocr_calls: 0,
+            block_reveal: false,
         }
     }
 
@@ -134,12 +136,27 @@ struct CompositingCapture {
     state: Arc<Mutex<CompositorState>>,
     composites_overlay_in_stream: bool,
     reported_captures_own_overlay: bool,
+    last_frame: Option<Frame>,
 }
 
 impl ScreenCapture for CompositingCapture {
     fn capture(&mut self) -> Result<Frame> {
-        let st = self.state.lock().unwrap();
-        Ok(st.render_frame(self.composites_overlay_in_stream))
+        let frame = {
+            let st = self.state.lock().unwrap();
+            st.render_frame(self.composites_overlay_in_stream)
+        };
+        self.last_frame = Some(frame.clone());
+        Ok(frame)
+    }
+
+    fn capture_fresh(&mut self, _timeout: Duration) -> Result<Frame> {
+        let block_reveal = self.state.lock().unwrap().block_reveal;
+        if block_reveal {
+            if let Some(ref frame) = self.last_frame {
+                return Ok(frame.clone());
+            }
+        }
+        self.capture()
     }
 
     fn scan_geometry(&self) -> (i32, i32, u32, u32) {
@@ -277,6 +294,7 @@ fn spawn_session(
             state: Arc::clone(state),
             composites_overlay_in_stream: true,
             reported_captures_own_overlay: captures_own_overlay,
+            last_frame: None,
         },
         PixelAwareJapaneseOcr {
             state: Arc::clone(state),
@@ -1061,3 +1079,151 @@ fn cached_polarity_palette_swaps_with_zero_hide_and_zero_ocr() {
 }
 
 
+
+#[test]
+fn selective_peek_reveal_timeout_skips_ocr_and_restores_overlay() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.block_reveal = true;
+        st.renders.clear();
+        st.visibility_events.clear();
+        st.ocr_calls = 0;
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+    }
+
+    now += Duration::from_millis(620);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.ocr_calls, 0,
+            "selective peek reveal timeout must skip OCR on the occluded frame"
+        );
+        assert_eq!(
+            st.renders.last().map(Vec::len),
+            Some(3),
+            "selective peek reveal timeout must restore all sticky subtitles; renders={:?}",
+            st.renders
+        );
+        let restored = st.renders.last().unwrap();
+        for text in [
+            translate_persona4("部屋で見てみる"),
+            translate_persona4("まだ戻らない"),
+            translate_persona4("マヨナカテレビを見てみようか…"),
+        ] {
+            assert!(
+                restored.contains(&text),
+                "restored overlay missing {text:?}: {restored:?}"
+            );
+        }
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.block_reveal = false;
+    }
+    now += Duration::from_millis(20);
+    session.tick(now);
+
+    let st = state.lock().unwrap();
+    let bgs = st
+        .render_bgs
+        .last()
+        .cloned()
+        .expect("expected render after selective reveal retry");
+    assert_eq!(bgs.len(), 3, "all subtitles must render after reveal retry");
+    assert!(
+        bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+        "dirty choice must resample dark highlight background after reveal retry; got {:?}",
+        bgs[0]
+    );
+    assert!(
+        st.ocr_calls >= 1,
+        "reveal retry must run OCR on the unmasked frame"
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn full_peek_reveal_timeout_skips_ocr_and_restores_visibility_without_backoff() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[1].visible_in_game = false;
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.block_reveal = true;
+        st.visibility_events.clear();
+        st.renders.clear();
+        st.ocr_calls = 0;
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+    }
+
+    now += Duration::from_millis(620);
+    let timeout_delay = session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.ocr_calls, 0,
+            "full peek reveal timeout must skip OCR on the occluded frame"
+        );
+        assert!(
+            st.visibility_events.contains(&false),
+            "full peek must hide the overlay before waiting for reveal; events={:?}",
+            st.visibility_events
+        );
+        assert_eq!(
+            st.visibility_events.last(),
+            Some(&true),
+            "full peek reveal timeout must restore overlay visibility; events={:?}",
+            st.visibility_events
+        );
+    }
+    assert!(
+        timeout_delay <= Duration::from_millis(16),
+        "full peek reveal timeout must not arm a long peek backoff; got {timeout_delay:?}"
+    );
+
+    {
+        let mut st = state.lock().unwrap();
+        st.block_reveal = false;
+        st.visibility_events.clear();
+    }
+    now += Duration::from_millis(20);
+    session.tick(now);
+
+    let st = state.lock().unwrap();
+    assert!(
+        st.visibility_events.contains(&false),
+        "immediate next tick must retry the full peek without peek backoff; events={:?}",
+        st.visibility_events
+    );
+    assert_eq!(
+        st.visibility_events.last(),
+        Some(&true),
+        "successful retry peek must restore overlay visibility; events={:?}",
+        st.visibility_events
+    );
+    assert!(
+        st.ocr_calls >= 1,
+        "successful retry peek must run OCR on the revealed frame"
+    );
+    drop(st);
+    session.shutdown();
+}

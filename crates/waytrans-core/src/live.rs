@@ -187,6 +187,37 @@ impl LiveLoopState {
     }
 }
 
+enum PeekOutcome {
+    None,
+    PaletteSwapped,
+    FullRevealed,
+    SelectiveRevealed {
+        clean_masks: Vec<Rect>,
+        dirty_rects: Vec<Rect>,
+    },
+}
+
+impl PeekOutcome {
+    fn has_revealed_frame(&self) -> bool {
+        matches!(
+            self,
+            PeekOutcome::FullRevealed | PeekOutcome::SelectiveRevealed { .. }
+        )
+    }
+
+    fn is_full_reveal(&self) -> bool {
+        matches!(self, PeekOutcome::FullRevealed)
+    }
+
+    fn is_selective_reveal(&self) -> bool {
+        matches!(self, PeekOutcome::SelectiveRevealed { .. })
+    }
+
+    fn is_palette_swapped(&self) -> bool {
+        matches!(self, PeekOutcome::PaletteSwapped)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SelfCaptureGuard {
     active_mask_rects: Vec<Rect>,
@@ -969,6 +1000,18 @@ where
         blocks
     }
 
+    fn restore_full_overlay(&mut self) {
+        let underlay_self_capture = self.self_capture_guard.is_some();
+        let mut restore_items: Vec<OverlayItem> = self
+            .sticky_subtitles
+            .iter()
+            .map(|s| build_overlay_item(s, self.scan_offset, underlay_self_capture))
+            .collect();
+        let _ = self
+            .overlay
+            .update_subtitles(&mut restore_items, &[], self.scan_offset);
+    }
+
     pub fn tick(&mut self, now: Instant) -> Duration {
         if self.state.is_paused() {
             return Duration::from_millis(100);
@@ -1193,21 +1236,15 @@ where
             }
         }
 
-        let mut attempted_inplace_peek = false;
+        let mut peek_outcome = PeekOutcome::None;
         let mut unmasked_scan = false;
-        let mut deferred_restore_visible = false;
-        let mut selective_peek_active = false;
         let mut style_refreshed = false;
-        let mut palette_swapped = false;
 
         let raw_blocks = if let Some(mut frame) = maybe_frame
             .take()
             .filter(|_| frame_changed || self.state.must_scan(now) || deferred_peek_due)
         {
-            let mut hid_for_inplace = false;
             let mut cleared_transient_border_peek = false;
-            let mut selective_clean_masks: Vec<Rect> = Vec::new();
-            let mut dirty_rects: Vec<Rect> = Vec::new();
             if let Some(ref mut guard) = self.self_capture_guard {
                 if (frame_changed || deferred_peek_due)
                     && true
@@ -1267,24 +1304,23 @@ where
                             }
                             guard.pending_border_peek = false;
                             style_refreshed = true;
-                            palette_swapped = true;
+                            peek_outcome = PeekOutcome::PaletteSwapped;
                         }
                     }
-                    if !palette_swapped
+                    if !peek_outcome.is_palette_swapped()
                         && (underlay_changed || !dirty_indices.is_empty() || eviction_peek_due)
                     {
                         if underlay_changed
                             || high_confidence_flip
-                            || guard.should_peek_inplace( true, now)
+                            || guard.should_peek_inplace(true, now)
                         {
                             guard.pending_border_peek = false;
                             guard.pending_eviction_peek = false;
-                            attempted_inplace_peek = true;
                             let use_selective = !dirty_indices.is_empty()
                                 && dirty_indices.len() < self.sticky_subtitles.len()
                                 && !eviction_peek_due;
                             if use_selective {
-                                dirty_rects = dirty_indices
+                                let dirty_rects: Vec<Rect> = dirty_indices
                                     .iter()
                                     .filter_map(|&idx| {
                                         self.sticky_subtitles.get(idx).map(|s| s.src_rect)
@@ -1296,21 +1332,30 @@ where
                                         &mut self.overlay,
                                         &self.sticky_subtitles,
                                         &dirty_indices,
-                                                                                self.scan_offset,
+                                        self.scan_offset,
                                     );
-                                selective_peek_active = true;
-                                for (idx, s) in self.sticky_subtitles.iter().enumerate() {
-                                    if !dirty_indices.contains(&idx) {
-                                        clean_masks.push(s.src_rect);
+                                match clean_opt {
+                                    Some(clean_frame) => {
+                                        for (idx, s) in self.sticky_subtitles.iter().enumerate() {
+                                            if !dirty_indices.contains(&idx) {
+                                                clean_masks.push(s.src_rect);
+                                            }
+                                        }
+                                        frame = clean_frame;
+                                        unmasked_scan = true;
+                                        peek_outcome = PeekOutcome::SelectiveRevealed {
+                                            clean_masks,
+                                            dirty_rects,
+                                        };
                                     }
-                                }
-                                selective_clean_masks = clean_masks;
-                                if let Some(clean_frame) = clean_opt {
-                                    frame = clean_frame;
-                                    hid_for_inplace = true;
-                                    unmasked_scan = true;
-                                } else {
-                                    self.state.needs_followup_scan = true;
+                                    None => {
+                                        self.restore_full_overlay();
+                                        self.state.last_img_sig = None;
+                                        self.state.needs_followup_scan = true;
+                                        return self
+                                            .state
+                                            .next_poll_delay(self.config.base_interval);
+                                    }
                                 }
                             } else {
                                 let (clean_opt, kept_hidden) = guard.capture_unmasked_inplace_frame(
@@ -1318,26 +1363,35 @@ where
                                     &mut self.overlay,
                                     &self.sticky_subtitles,
                                 );
-                                deferred_restore_visible |= kept_hidden;
-                                if let Some(clean_frame) = clean_opt {
-                                    frame = clean_frame;
-                                    hid_for_inplace = true;
-                                    unmasked_scan = true;
-                                } else {
-                                    self.state.needs_followup_scan = true;
+                                match clean_opt {
+                                    Some(clean_frame) => {
+                                        frame = clean_frame;
+                                        unmasked_scan = true;
+                                        peek_outcome = PeekOutcome::FullRevealed;
+                                    }
+                                    None => {
+                                        if kept_hidden {
+                                            let _ = self.overlay.set_visible(true);
+                                        }
+                                        self.state.last_img_sig = None;
+                                        self.state.needs_followup_scan = true;
+                                        return self
+                                            .state
+                                            .next_poll_delay(self.config.base_interval);
+                                    }
                                 }
                             }
                         } else {
                             guard.mark_border_changed();
                         }
-                    } else if !palette_swapped && deferred_peek_due {
+                    } else if !peek_outcome.is_palette_swapped() && deferred_peek_due {
                         guard.pending_border_peek = false;
                         cleared_transient_border_peek = true;
                     }
                 }
             }
 
-            if style_refreshed && !attempted_inplace_peek {
+            if style_refreshed && !peek_outcome.has_revealed_frame() {
                 self.last_raw_blocks.clone()
             } else {
 
@@ -1345,33 +1399,24 @@ where
                 return self.state.next_poll_delay(self.config.base_interval);
             }
 
-            let ocr_masks = if selective_peek_active {
-                selective_clean_masks
-            } else {
-                self.self_capture_guard
+            let ocr_masks = match &peek_outcome {
+                PeekOutcome::SelectiveRevealed { clean_masks, .. } => clean_masks.clone(),
+                PeekOutcome::FullRevealed
+                | PeekOutcome::PaletteSwapped
+                | PeekOutcome::None => self
+                    .self_capture_guard
                     .as_ref()
-                    .map(|g| g.ocr_masks( &self.sticky_subtitles, hid_for_inplace))
-                    .unwrap_or_default()
+                    .map(|g| g.ocr_masks(&self.sticky_subtitles, peek_outcome.is_full_reveal()))
+                    .unwrap_or_default(),
             };
 
             let mut raw_blocks = match self.read_and_process_blocks(&frame, &ocr_masks) {
                 Ok(b) => b,
                 Err(e) => {
-                    if deferred_restore_visible {
+                    if peek_outcome.is_full_reveal() {
                         let _ = self.overlay.set_visible(true);
-                    } else if selective_peek_active {
-                        let underlay_self_capture =
-                            self.self_capture_guard.is_some() && true;
-                        let mut restore_items: Vec<OverlayItem> = self
-                            .sticky_subtitles
-                            .iter()
-                            .map(|s| build_overlay_item(s, self.scan_offset, underlay_self_capture))
-                            .collect();
-                        let _ = self.overlay.update_subtitles(
-                            &mut restore_items,
-                            &[],
-                                                        self.scan_offset,
-                        );
+                    } else if peek_outcome.is_selective_reveal() {
+                        self.restore_full_overlay();
                     }
                     warn!("OCR failed: {e}");
                     return self.state.next_poll_delay(self.config.base_interval);
@@ -1397,8 +1442,11 @@ where
             let mut rec = {
                 let guard_ref = self.self_capture_guard.as_ref();
                 let inplace_covered =
-                    guard_ref.is_some() && !hid_for_inplace && true;
-                let dirty_rects_ref = &dirty_rects;
+                    guard_ref.is_some() && !peek_outcome.has_revealed_frame();
+                let dirty_rects_ref: &[Rect] = match &peek_outcome {
+                    PeekOutcome::SelectiveRevealed { dirty_rects, .. } => dirty_rects.as_slice(),
+                    _ => &[],
+                };
                 self.reconciler.reconcile(
                     &self.sticky_subtitles,
                     &raw_blocks,
@@ -1409,7 +1457,7 @@ where
                                 .map(|g| g.border_unchanged(&frame, s))
                                 .unwrap_or(false)
                         }) as Box<dyn Fn(&StickySubtitle) -> bool>)
-                    } else if selective_peek_active {
+                    } else if peek_outcome.is_selective_reveal() {
                         Some(Box::new(|s: &StickySubtitle| {
                             !dirty_rects_ref.iter().any(|&r| r == s.src_rect)
                         }) as Box<dyn Fn(&StickySubtitle) -> bool>)
@@ -1418,7 +1466,7 @@ where
                     },
                     if inplace_covered {
                         None
-                    } else if selective_peek_active {
+                    } else if peek_outcome.is_selective_reveal() {
                         Some(Box::new(|s: &StickySubtitle| {
                             !dirty_rects_ref.iter().any(|&r| r == s.src_rect)
                                 || source_patch_unchanged(&frame, s)
@@ -1429,7 +1477,7 @@ where
                     },
                     if inplace_covered {
                         None
-                    } else if selective_peek_active {
+                    } else if peek_outcome.is_selective_reveal() {
                         Some(Box::new(|s: &StickySubtitle| {
                             if dirty_rects_ref.iter().any(|&r| r == s.src_rect) {
                                 region_patch_signature(&frame, s.src_rect)
@@ -1447,7 +1495,7 @@ where
                 )
             };
 
-            if !hid_for_inplace {
+            if !peek_outcome.has_revealed_frame() {
                 let should_peek_intrusion = self
                     .self_capture_guard
                     .as_mut()
@@ -1456,7 +1504,6 @@ where
                     })
                     .unwrap_or(false);
                 if should_peek_intrusion {
-                    attempted_inplace_peek = true;
                     if let Some(ref mut guard) = self.self_capture_guard {
                         guard.pending_border_peek = false;
                         guard.pending_eviction_peek = false;
@@ -1472,10 +1519,10 @@ where
                             )
                         })
                         .unwrap_or((None, false));
-                    deferred_restore_visible |= kept_hidden;
                     if let Some(clean_frame) = clean_frame {
                         frame = clean_frame;
                         unmasked_scan = true;
+                        peek_outcome = PeekOutcome::FullRevealed;
                         if let Ok(rb) = self.read_and_process_blocks(&frame, &[]) {
                             raw_blocks = rb;
                             let (sb, p2) = self.tracker.update(&raw_blocks, |b| {
@@ -1506,6 +1553,13 @@ where
                                 }),
                             );
                         }
+                    } else {
+                        if kept_hidden {
+                            let _ = self.overlay.set_visible(true);
+                        }
+                        self.state.last_img_sig = None;
+                        self.state.needs_followup_scan = true;
+                        return self.state.next_poll_delay(self.config.base_interval);
                     }
                 }
             }
@@ -1688,7 +1742,7 @@ where
         }
 
         let mask_hits_source = !unmasked_scan
-            && !palette_swapped
+            && !peek_outcome.is_palette_swapped()
             && self
                 .self_capture_guard
                 .as_ref()
@@ -1713,12 +1767,12 @@ where
         if text_sig == self.state.last_text_hash
             && !mask_hits_source
             && !style_refreshed
-            && !selective_peek_active
+            && !peek_outcome.is_selective_reveal()
         {
-            if deferred_restore_visible {
+            if peek_outcome.is_full_reveal() {
                 let _ = self.overlay.set_visible(true);
             }
-            if attempted_inplace_peek {
+            if peek_outcome.has_revealed_frame() {
                 if let Some(ref mut guard) = self.self_capture_guard {
                     let (sig_opt, flipped) = guard.settle_after_render(
                         &mut self.capture,
@@ -1768,7 +1822,7 @@ where
             &source_obstacles,
                         self.scan_offset,
         );
-        if deferred_restore_visible {
+        if peek_outcome.is_full_reveal() {
             let _ = self.overlay.set_visible(true);
         }
         if let Ok(new_masks) = update_res {
