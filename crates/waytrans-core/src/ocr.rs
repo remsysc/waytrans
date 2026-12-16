@@ -1,4 +1,6 @@
-use crate::layout::{cluster_text_lines, is_valid_japanese_dialogue, is_valid_text_line};
+use crate::layout::{
+    cluster_text_lines_with_frame, is_valid_japanese_dialogue, is_valid_text_line,
+};
 use crate::types::{DialogueBlock, Frame, OcrEngine, Rect, Result};
 
 /// Run OCR on a raw RGB frame with optional mask rectangles, filter non-dialogue noise,
@@ -43,7 +45,7 @@ pub fn read_blocks_from_frame(
         lines.retain(|l| is_valid_text_line(&l.text, source_lang));
     }
 
-    let mut blocks = cluster_text_lines(&lines);
+    let mut blocks = cluster_text_lines_with_frame(&lines, Some(frame));
     if is_ja {
         blocks.retain(|b| is_valid_japanese_dialogue(&b.combined_text, true));
     } else {

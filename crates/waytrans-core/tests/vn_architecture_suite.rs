@@ -272,9 +272,14 @@ fn vn_layout_detects_choice_menu_and_nvl_incremental_paragraphs() {
         720,
     );
     match menu {
-        VnSceneArchetype::ChoiceMenu { choices, prompt } => {
+        VnSceneArchetype::ChoiceMenu {
+            choices,
+            prompt,
+            extra_blocks,
+        } => {
             assert_eq!(choices.len(), 2);
             assert_eq!(prompt.expect("prompt").combined_text, "マヨナカテレビを見てみようか");
+            assert!(extra_blocks.is_empty());
         }
         other => panic!("expected ChoiceMenu, got {:?}", other),
     }
@@ -765,4 +770,36 @@ fn mask_mode_matches_zone_archetype() {
     assert_eq!(MaskMode::from_role("prompt"), MaskMode::InkPatch);
     assert_eq!(MaskMode::from_role("speaker"), MaskMode::Ignore);
     assert_eq!(MaskMode::from_role("hud"), MaskMode::Ignore);
+}
+
+#[test]
+fn vn_layout_choice_menu_preserves_extra_lower_blocks() {
+    let mut tracker = VnLayoutTracker::new(12);
+    let menu = tracker.classify(
+        vec![
+            make_block("落ち着け", 80, 120, 260, 44),
+            make_block("雪子に連絡を", 80, 190, 320, 44),
+            make_block("千枝に連絡を", 80, 260, 320, 44),
+            make_block("花村 陽介", 80, 500, 480, 40),
+            make_block("どうなってんだ一体…？", 120, 560, 620, 48),
+        ],
+        1280,
+        720,
+    );
+    match menu {
+        VnSceneArchetype::ChoiceMenu {
+            choices,
+            prompt,
+            extra_blocks,
+        } => {
+            assert_eq!(choices.len(), 3);
+            assert!(prompt.is_some());
+            assert_eq!(
+                extra_blocks.len(),
+                1,
+                "ChoiceMenu must preserve all lower blocks instead of dropping extra lower lines"
+            );
+        }
+        other => panic!("expected ChoiceMenu, got {:?}", other),
+    }
 }

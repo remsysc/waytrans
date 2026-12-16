@@ -227,6 +227,7 @@ pub struct SelfCaptureGuard {
     settle_delay: Duration,
     pending_border_peek: bool,
     pending_eviction_peek: bool,
+    consecutive_reveal_timeouts: u32,
 }
 
 impl SelfCaptureGuard {
@@ -239,6 +240,7 @@ impl SelfCaptureGuard {
             settle_delay: Duration::from_millis(32),
             pending_border_peek: false,
             pending_eviction_peek: false,
+            consecutive_reveal_timeouts: 0,
         }
     }
 
@@ -251,6 +253,7 @@ impl SelfCaptureGuard {
         self.last_intrusion_sig.clear();
         self.pending_border_peek = false;
         self.pending_eviction_peek = false;
+        self.consecutive_reveal_timeouts = 0;
     }
 
     pub fn should_peek_inplace(
@@ -451,10 +454,11 @@ impl SelfCaptureGuard {
     }
 
     fn wait_for_revealed_frame(
-        &self,
+        &mut self,
         capture: &mut dyn ScreenCapture,
         pre_sigs: &[(&StickySubtitle, Vec<u8>)],
     ) -> Option<Frame> {
+        let mut last_candidate: Option<Frame> = None;
         for _ in 0..4 {
             let Ok(candidate) = capture.capture_fresh(Duration::from_millis(25)) else {
                 continue;
@@ -466,14 +470,21 @@ impl SelfCaptureGuard {
                         .unwrap_or(false)
                 });
             if all_revealed {
+                self.consecutive_reveal_timeouts = 0;
                 return Some(candidate);
             }
+            last_candidate = Some(candidate);
+        }
+        self.consecutive_reveal_timeouts = self.consecutive_reveal_timeouts.saturating_add(1);
+        if self.consecutive_reveal_timeouts >= 2 {
+            self.consecutive_reveal_timeouts = 0;
+            return last_candidate.or_else(|| capture.capture().ok());
         }
         None
     }
 
     pub fn capture_unmasked_inplace_frame(
-        &self,
+        &mut self,
         capture: &mut dyn ScreenCapture,
         overlay: &mut dyn OverlayRenderer,
         sticky: &[StickySubtitle],
@@ -495,7 +506,7 @@ impl SelfCaptureGuard {
     }
 
     pub fn capture_selective_unmasked_frame(
-        &self,
+        &mut self,
         capture: &mut dyn ScreenCapture,
         overlay: &mut dyn OverlayRenderer,
         sticky: &[StickySubtitle],
@@ -560,6 +571,7 @@ impl SelfCaptureGuard {
         self.inplace_peek_backoff_secs = 0.0;
         self.last_intrusion_sig.clear();
         self.pending_border_peek = false;
+        self.consecutive_reveal_timeouts = 0;
         if false || !has_subtitles {
             self.pending_eviction_peek = false;
         }
@@ -652,7 +664,7 @@ fn intrusion_signature(
     raw_blocks: &[DialogueBlock],
     active_masks: &[Rect],
 ) -> String {
-    if false || sticky.is_empty() || raw_blocks.is_empty() {
+    if sticky.is_empty() || raw_blocks.is_empty() {
         return String::new();
     }
     let mut hits = Vec::new();
@@ -982,10 +994,15 @@ where
                     out.extend(extra_blocks);
                     out
                 }
-                VnSceneArchetype::ChoiceMenu { mut choices, prompt } => {
+                VnSceneArchetype::ChoiceMenu {
+                    mut choices,
+                    prompt,
+                    extra_blocks,
+                } => {
                     if let Some(p) = prompt {
                         choices.push(p);
                     }
+                    choices.extend(extra_blocks);
                     choices
                 }
                 VnSceneArchetype::NvlPage {
@@ -1029,6 +1046,7 @@ where
                     resp.viewport_height,
                 );
                 let mut any_failed = false;
+                let mut rejected_stale = false;
                 let active_masks: Vec<Rect> = self
                     .self_capture_guard
                     .as_ref()
@@ -1082,14 +1100,45 @@ where
                                 }
                                 _ => false,
                             };
-                            let border_flipped = match (&border_sig, &live_border_sig) {
+                            let polarity_flipped = match (&border_sig, &live_border_sig) {
                                 (Some(prev), Some(curr)) => {
                                     border_ring_polarity_delta(prev, curr) != 0
-                                        || has_significant_change(prev, curr, 2400, 24, 28)
                                 }
                                 _ => false,
                             };
-                            if patch_changed || border_flipped {
+                            let border_flipped = polarity_flipped
+                                || match (&border_sig, &live_border_sig) {
+                                    (Some(prev), Some(curr)) => {
+                                        has_significant_change(prev, curr, 2400, 24, 28)
+                                    }
+                                    _ => false,
+                                };
+                            if patch_changed {
+                                let live_bg_patch =
+                                    sample_background_patch(live_frame, block_rect).map(Arc::new);
+                                if !polarity_flipped || live_bg_patch.is_none() {
+                                    rejected_stale = true;
+                                    continue;
+                                }
+                                bg_patch = live_bg_patch;
+                                let sampled_style =
+                                    sample_text_block_style(live_frame, block_rect);
+                                bg_rgba = sampled_style.map(|s| s.bg_rgba);
+                                bg_gradient = sampled_style.and_then(|s| s.bg_gradient);
+                                text_style = sampled_style;
+                                patch_sig = live_patch_sig;
+                                border_sig = live_border_sig;
+                                if let Some(ref bsig) = border_sig {
+                                    palette.insert(SurfaceSample {
+                                        polarity: SurfacePolarity::from_bg_rgba(bg_rgba),
+                                        border_sig: bsig.clone(),
+                                        bg_patch: bg_patch.clone(),
+                                        bg_rgba,
+                                        bg_gradient,
+                                        text_style,
+                                    });
+                                }
+                            } else if border_flipped {
                                 bg_patch =
                                     sample_background_patch(live_frame, block_rect).map(Arc::new);
                                 let sampled_style =
@@ -1156,6 +1205,10 @@ where
                     !self.sticky_subtitles.is_empty(),
                     now,
                 );
+                if rejected_stale {
+                    self.state.needs_followup_scan = true;
+                    self.state.last_img_sig = None;
+                }
                 if !any_failed {
                     if let Some(ref translator) = self.translator {
                         translator.save_persistent_cache();
@@ -1510,7 +1563,7 @@ where
                     }
                     let (clean_frame, kept_hidden) = self
                         .self_capture_guard
-                        .as_ref()
+                        .as_mut()
                         .map(|g| {
                             g.capture_unmasked_inplace_frame(
                                 &mut self.capture,
@@ -1657,27 +1710,29 @@ where
                             let role = metas
                                 .iter()
                                 .find(|m| {
-                                    m.text == block.combined_text
-                                        || significant_overlap(
-                                            Rect::from_xywh(
-                                                block.left,
-                                                block.top,
-                                                block.width(),
-                                                block.height(),
-                                            ),
-                                            block.rect(),
-                                            0.5,
-                                        )
+                                    context_blocks
+                                        .get(m.index)
+                                        .map(|cb| {
+                                            cb.combined_text == block.combined_text
+                                                && cb.top == block.top
+                                                && cb.left == block.left
+                                        })
+                                        .unwrap_or(false)
+                                })
+                                .or_else(|| {
+                                    metas.iter().find(|m| {
+                                        context_blocks
+                                            .get(m.index)
+                                            .map(|cb| {
+                                                significant_overlap(cb.rect(), block.rect(), 0.5)
+                                            })
+                                            .unwrap_or(false)
+                                    })
                                 })
                                 .map(|m| m.role)
                                 .unwrap_or("dialogue");
                             let mask_mode = MaskMode::from_role(role);
-                            let mut sampled_style = sample_text_block_style(&frame, block.rect());
-                            if mask_mode == MaskMode::OpaqueFill {
-                                if let Some(ref mut st) = sampled_style {
-                                    st.centered_in_surface = true;
-                                }
-                            }
+                            let sampled_style = sample_text_block_style(&frame, block.rect());
                             PendingTranslationBlock {
                                 bg_patch: if mask_mode == MaskMode::InkPatch {
                                     sample_background_patch(&frame, block.rect()).map(Arc::new)

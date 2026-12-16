@@ -12,6 +12,7 @@ pub enum VnSceneArchetype {
     ChoiceMenu {
         choices: Vec<DialogueBlock>,
         prompt: Option<DialogueBlock>,
+        extra_blocks: Vec<DialogueBlock>,
     },
     NvlPage {
         pinned_blocks: Vec<DialogueBlock>,
@@ -150,15 +151,17 @@ fn detect_choice_menu(
         return None;
     }
 
-    let prompt = if upper.len() >= 2 {
-        lower.into_iter().next()
+    let (prompt, extra_blocks) = if upper.len() >= 2 {
+        let mut iter = lower.into_iter();
+        (iter.next(), iter.collect())
     } else {
-        None
+        (None, Vec::new())
     };
 
     Some(VnSceneArchetype::ChoiceMenu {
         choices: candidates.to_vec(),
         prompt,
+        extra_blocks,
     })
 }
 

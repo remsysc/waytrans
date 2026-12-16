@@ -393,13 +393,19 @@ impl SubtitleReconciler {
                 continue;
             }
 
-            if let Some(ref f_src) = source_unchanged_fn {
-                if f_src(&sub) {
-                    sub.miss_count = 0;
-                    let idx = surviving.len();
-                    surviving.push(sub);
-                    patch_locked_indices.push(idx);
-                    continue;
+            let replaced_in_raw = raw_blocks.iter().any(|rb| {
+                significant_overlap(sub.src_rect, rb.rect(), 0.30)
+                    && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+            });
+            if !replaced_in_raw {
+                if let Some(ref f_src) = source_unchanged_fn {
+                    if f_src(&sub) {
+                        sub.miss_count = 0;
+                        let idx = surviving.len();
+                        surviving.push(sub);
+                        patch_locked_indices.push(idx);
+                        continue;
+                    }
                 }
             }
 
@@ -418,7 +424,13 @@ impl SubtitleReconciler {
                 .as_ref()
                 .map(|f_src| sub.src_patch_sig.is_some() && !f_src(&sub))
                 .unwrap_or(false);
-            if !source_changed && sub.miss_count < self.miss_limit {
+            let replaced_in_raw = raw_blocks.iter().any(|rb| {
+                significant_overlap(sub.src_rect, rb.rect(), 0.30)
+                    && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+            });
+            let evict_immediately =
+                source_changed && (raw_blocks.is_empty() || replaced_in_raw);
+            if !evict_immediately && sub.miss_count < self.miss_limit {
                 surviving.push(sub);
             } else {
                 removed_any = true;

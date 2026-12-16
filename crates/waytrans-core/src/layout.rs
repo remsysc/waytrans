@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::types::{significant_overlap, DialogueBlock, OcrLine, OverlayItem, Rect};
+use crate::appearance::relative_luminance;
+use crate::diff::sample_local_background_rgba;
+use crate::types::{significant_overlap, DialogueBlock, Frame, OcrLine, OverlayItem, Rect};
 
 static DATE_CLOCK_HUD_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^(?:\d{1,2}\s*[/:]\s*\d{1,2}|\d{3,4}[日月火水木金土]?)(?:\s*[日月火水木金土昼朝夕夜]{0,2})?$")
@@ -286,7 +288,7 @@ fn cluster_bounds(cluster: &[OcrLine]) -> (i32, i32, i32, i32, i32, String) {
     (min_left, min_top, max_right, max_bottom, avg_h, combined)
 }
 
-fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
+fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine], frame: Option<&Frame>) -> bool {
     let (u_left, u_top, u_right, u_bottom, u_h, u_text) = cluster_bounds(upper);
     let (l_left, l_top, l_right, l_bottom, l_h, l_text) = cluster_bounds(lower);
 
@@ -314,6 +316,33 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
         return false;
     }
 
+    // Never merge rows sitting on different background surface polarities
+    // (e.g. an unselected dark choice above a white highlighted choice pill).
+    if let Some(frame) = frame {
+        let u_rect = Rect {
+            left: u_left,
+            top: u_top,
+            right: u_right,
+            bottom: u_bottom,
+        };
+        let l_rect = Rect {
+            left: l_left,
+            top: l_top,
+            right: l_right,
+            bottom: l_bottom,
+        };
+        if let (Some([ur, ug, ub, _]), Some([lr, lg, lb, _])) = (
+            sample_local_background_rgba(frame, u_rect),
+            sample_local_background_rgba(frame, l_rect),
+        ) {
+            let u_luma = relative_luminance([ur, ug, ub]);
+            let l_luma = relative_luminance([lr, lg, lb]);
+            if (u_luma - l_luma).abs() >= 0.28 {
+                return false;
+            }
+        }
+    }
+
     let u_chars = u_text.chars().count();
     let l_chars = l_text.chars().count();
     let u_last = match u_text.chars().last() {
@@ -325,7 +354,6 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
     let l_ends_sentence = matches!(l_last, '。' | '！' | '？' | '!' | '?' | '…');
 
     let u_width = u_right - u_left;
-    let l_width = l_right - l_left;
 
     // Never merge a speaker nameplate (short, unpunctuated) into dialogue below it.
     if !u_ends_sentence && u_chars < 6 && (u_width as f64) < avg_h * 5.0 {
@@ -334,12 +362,13 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
 
     // Two consecutive sentences inside the same dialogue box (e.g. "天城だよな！" followed by
     // "顔本人だったし、つーか名乗ってたぜ！") should merge into a single unified dialogue block
-    // when the lower line is clearly dialogue, while avoiding merging short stacked UI badges.
+    // when the lower line is clearly dialogue, while avoiding merging stacked menu choices
+    // where the first choice is a short question (e.g. "お父さんは？" above "早起きだね").
     if u_ends_sentence {
         if u_chars < 3 {
             return false;
         }
-        let lower_is_dialogue = l_chars >= 6 || l_ends_sentence || (l_width as f64) >= avg_h * 5.0;
+        let lower_is_dialogue = l_chars >= 10 || (l_chars >= 6 && l_ends_sentence);
         return lower_is_dialogue;
     }
 
@@ -368,6 +397,13 @@ fn lines_share_row(a: &OcrLine, b: &OcrLine) -> bool {
 }
 
 pub fn cluster_text_lines(raw_lines: &[OcrLine]) -> Vec<DialogueBlock> {
+    cluster_text_lines_with_frame(raw_lines, None)
+}
+
+pub fn cluster_text_lines_with_frame(
+    raw_lines: &[OcrLine],
+    frame: Option<&Frame>,
+) -> Vec<DialogueBlock> {
     let mut lines: Vec<OcrLine> = raw_lines
         .iter()
         .filter(|l| !l.text.trim().is_empty())
@@ -433,7 +469,7 @@ pub fn cluster_text_lines(raw_lines: &[OcrLine]) -> Vec<DialogueBlock> {
         let should_merge = merged_paragraphs
             .last()
             .and_then(|p| p.last())
-            .map(|prev| can_merge_paragraph_rows(prev, &row))
+            .map(|prev| can_merge_paragraph_rows(prev, &row, frame))
             .unwrap_or(false);
         if should_merge {
             if let Some(last) = merged_paragraphs.last_mut() {

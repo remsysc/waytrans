@@ -27,6 +27,8 @@ struct CompositorState {
     renders: Vec<Vec<String>>,
     render_bgs: Vec<Vec<Option<[u8; 4]>>>,
     render_fgs: Vec<Vec<Option<[u8; 3]>>>,
+    render_mask_modes: Vec<Vec<waytrans_core::types::MaskMode>>,
+    render_centered: Vec<Vec<bool>>,
     visibility_events: Vec<bool>,
     ocr_calls: usize,
     block_reveal: bool,
@@ -67,6 +69,8 @@ impl CompositorState {
             renders: Vec::new(),
             render_bgs: Vec::new(),
             render_fgs: Vec::new(),
+            render_mask_modes: Vec::new(),
+            render_centered: Vec::new(),
             visibility_events: Vec::new(),
             ocr_calls: 0,
             block_reveal: false,
@@ -192,9 +196,17 @@ impl OverlayRenderer for CompositingOverlay {
             .iter()
             .map(|i| i.text_style.and_then(|ts| ts.fg_rgb))
             .collect();
+        let modes: Vec<waytrans_core::types::MaskMode> =
+            items.iter().map(|i| i.mask_mode).collect();
+        let centered: Vec<bool> = items
+            .iter()
+            .map(|i| i.text_style.map(|ts| ts.centered_in_surface).unwrap_or(false))
+            .collect();
         st.renders.push(texts);
         st.render_bgs.push(bgs);
         st.render_fgs.push(fgs);
+        st.render_mask_modes.push(modes);
+        st.render_centered.push(centered);
         let masks: Vec<Rect> = items
             .iter()
             .map(|i| {
@@ -1227,3 +1239,426 @@ fn full_peek_reveal_timeout_skips_ocr_and_restores_visibility_without_backoff() 
     drop(st);
     session.shutdown();
 }
+
+#[test]
+fn persistent_reveal_timeout_breaks_livelock_evicts_ghost_and_translates_new_dialogue() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        // Start with only choice 1 active so we trigger full peek when scene advances.
+        st.regions[1].visible_in_game = false;
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+
+    // Choice closes, new dialogue appears, AND capture stops revealing pixel deltas
+    // (simulates low-contrast ghost overlay over dark room or stalled compositor reveal).
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].visible_in_game = false;
+        st.regions.push(TextRegion {
+            text: "別の会話に変わったよ！".into(),
+            rect: Rect::from_xywh(140, 444, 520, 50),
+            bg: [115, 102, 74],
+            fg: [220, 215, 200],
+            visible_in_game: true,
+        });
+        st.block_reveal = true;
+        st.renders.clear();
+        st.ocr_calls = 0;
+    }
+
+    // Tick 1: transient reveal timeout should still restore overlay and skip OCR.
+    now += Duration::from_millis(620);
+    session.tick(now);
+    assert_eq!(
+        state.lock().unwrap().ocr_calls,
+        0,
+        "first transient reveal timeout must skip OCR"
+    );
+
+    // Subsequent ticks with persistent reveal failure must break the livelock,
+    // evict the ghost choice overlay, and translate the new dialogue.
+    let mut saw_new_dialogue = false;
+    for _ in 0..25 {
+        now += Duration::from_millis(30);
+        session.tick(now);
+        std::thread::sleep(Duration::from_millis(5));
+        let st = state.lock().unwrap();
+        if let Some(last) = st.renders.last() {
+            if last.iter().any(|t| t == &translate_persona4("別の会話に変わったよ！"))
+                && !last.iter().any(|t| t == &translate_persona4("部屋で見てみる"))
+            {
+                saw_new_dialogue = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_new_dialogue,
+        "persistent reveal timeout livelocked: ghost overlay never cleared and new dialogue never translated; renders={:?}",
+        state.lock().unwrap().renders
+    );
+    session.shutdown();
+}
+
+#[test]
+fn stale_async_translation_is_rejected_when_source_text_vanishes_in_flight() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].visible_in_game = false;
+        st.regions[2].visible_in_game = false;
+        // Only choice 2 ("まだ戻らない") is visible initially.
+    }
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = TranslationWorker::spawn_with_fn(move |req| {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        req.context_blocks
+            .iter()
+            .map(|b| translate_persona4(&b.combined_text))
+            .collect()
+    });
+
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, worker, t0);
+    let mut now = t0;
+
+    // Stabilize choice 2 and dispatch async translation.
+    for _ in 0..10 {
+        session.tick(now);
+        now += Duration::from_millis(30);
+        if started_rx.try_recv().is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Choice menu closes while translation is still in flight: region is now empty dark room.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[1].visible_in_game = false;
+        st.renders.clear();
+    }
+
+    // Release the stale translation response and wait for it to reach the main thread.
+    let _ = release_tx.send(());
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Tick the session — the stale translation MUST NOT be rendered over the empty room.
+    now += Duration::from_millis(40);
+    session.tick(now);
+
+    let renders = state.lock().unwrap().renders.clone();
+    let ghost_rendered = renders
+        .iter()
+        .any(|r| r.iter().any(|t| t == &translate_persona4("まだ戻らない")));
+    assert!(
+        !ghost_rendered,
+        "stale in-flight translation must not render as a ghost overlay after source text vanished; renders={:?}",
+        renders
+    );
+    session.shutdown();
+}
+
+#[test]
+fn single_frame_ocr_drop_during_background_shift_does_not_evict_unchanged_dialogue() {
+    // Reproduces 00:00-00:06: while choices + dialogue are on screen and background shifts
+    // slightly (3D character movement or highlight move), a 1-frame OCR drop on dialogue
+    // must NOT immediately evict the dialogue overlay.
+    let rec = waytrans_core::tracking::SubtitleReconciler::new(2);
+    let dialogue_sub = waytrans_core::tracking::StickySubtitle {
+        bg_patch: None,
+        source_text: "どうなってんだ一体…？".into(),
+        trans: "What's going on...?".into(),
+        src_rect: Rect::from_xywh(140, 444, 420, 50),
+        pos_x: 140,
+        pos_y: 444,
+        font_size: 22,
+        max_width: 420,
+        est_height: 50,
+        src_patch_sig: Some(vec![10; 256]),
+        border_sig: None,
+        bg_rgba: None,
+        bg_gradient: None,
+        text_style: None,
+        surface_palette: Default::default(),
+        underlay_sig: None,
+        right_tail_sig: None,
+        mask_mode: waytrans_core::types::MaskMode::InkPatch,
+        miss_count: 0,
+    };
+    let other_choice = waytrans_core::types::DialogueBlock {
+        lines: Vec::new(),
+        left: 80,
+        top: 140,
+        right: 300,
+        bottom: 188,
+        combined_text: "落ち着け".into(),
+        avg_line_height: 48,
+    };
+
+    // Frame 1: OCR sees the choice, misses dialogue for 1 frame, and source_patch_unchanged
+    // returns false due to animated 3D background behind the translucent box.
+    let res1 = rec.reconcile(
+        &[dialogue_sub],
+        std::slice::from_ref(&other_choice),
+        std::slice::from_ref(&other_choice),
+        None::<fn(&waytrans_core::tracking::StickySubtitle) -> bool>,
+        Some(|_: &waytrans_core::tracking::StickySubtitle| false),
+        None::<fn(&waytrans_core::tracking::StickySubtitle) -> Option<Vec<u8>>>,
+    );
+    assert_eq!(
+        res1.surviving.len(),
+        1,
+        "1-frame OCR drop while scene is still active must not immediately evict dialogue"
+    );
+    assert_eq!(res1.surviving[0].miss_count, 1);
+
+    // Frame 2: if dialogue is still missing on the 2nd consecutive frame, evict it.
+    let res2 = rec.reconcile(
+        &res1.surviving,
+        std::slice::from_ref(&other_choice),
+        std::slice::from_ref(&other_choice),
+        None::<fn(&waytrans_core::tracking::StickySubtitle) -> bool>,
+        Some(|_: &waytrans_core::tracking::StickySubtitle| false),
+        None::<fn(&waytrans_core::tracking::StickySubtitle) -> Option<Vec<u8>>>,
+    );
+    assert!(
+        res2.surviving.is_empty(),
+        "2 consecutive OCR misses must evict the subtitle"
+    );
+}
+
+#[test]
+fn partial_choice_overlay_triggers_intrusion_peek_and_replaces_with_full_choice() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions.clear();
+        // Start with only the right half ("連絡を") visible so a partial pill is placed.
+        st.regions.push(TextRegion {
+            text: "連絡を".into(),
+            rect: Rect::from_xywh(220, 224, 160, 48),
+            bg: [34, 30, 26],
+            fg: [240, 240, 240],
+            visible_in_game: true,
+        });
+    }
+
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+
+    // Now the full choice text "雪子に連絡を" is present (left part "雪子に" peeks out
+    // immediately left of the active mask on the same row).
+    {
+        let mut st = state.lock().unwrap();
+        st.regions.clear();
+        st.regions.push(TextRegion {
+            text: "雪子に".into(),
+            rect: Rect::from_xywh(80, 224, 130, 48),
+            bg: [34, 30, 26],
+            fg: [240, 240, 240],
+            visible_in_game: true,
+        });
+        st.regions.push(TextRegion {
+            text: "連絡を".into(),
+            rect: Rect::from_xywh(220, 224, 160, 48),
+            bg: [34, 30, 26],
+            fg: [240, 240, 240],
+            visible_in_game: true,
+        });
+        st.renders.clear();
+    }
+
+    let mut replaced_with_full = false;
+    for _ in 0..25 {
+        now += Duration::from_millis(30);
+        session.tick(now);
+        std::thread::sleep(Duration::from_millis(5));
+        let st = state.lock().unwrap();
+        if let Some(last) = st.renders.last() {
+            if last.iter().any(|t| t == &translate_persona4("雪子に連絡を"))
+                && !last.iter().any(|t| t == &translate_persona4("連絡を"))
+            {
+                replaced_with_full = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        replaced_with_full,
+        "exposed left fragment next to partial choice pill must trigger intrusion peek and expand to full choice; renders={:?}",
+        state.lock().unwrap().renders
+    );
+    session.shutdown();
+}
+
+#[test]
+fn choices_plus_prompt_assigns_distinct_mask_modes_and_never_centers_dialogue() {
+    use waytrans_core::types::MaskMode;
+
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let _ = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    let st = state.lock().unwrap();
+    let texts = st.renders.last().expect("expected rendered items");
+    let modes = st.render_mask_modes.last().expect("expected mask modes");
+    let centered = st.render_centered.last().expect("expected centered flags");
+
+    let prompt_idx = texts
+        .iter()
+        .position(|t| t == &translate_persona4("マヨナカテレビを見てみようか…"))
+        .expect("prompt must be rendered");
+    assert_eq!(
+        modes[prompt_idx],
+        MaskMode::InkPatch,
+        "bottom dialogue prompt must use InkPatch, not inherit OpaqueFill from choice[0]; modes={:?}",
+        modes
+    );
+    assert!(
+        !centered[prompt_idx],
+        "bottom dialogue prompt must not be centered inside the dialogue box"
+    );
+
+    let choice_idx = texts
+        .iter()
+        .position(|t| t == &translate_persona4("部屋で見てみる"))
+        .expect("choice must be rendered");
+    assert_eq!(
+        modes[choice_idx],
+        MaskMode::OpaqueFill,
+        "choice item must use OpaqueFill; modes={:?}",
+        modes
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn speaker_plus_dialogue_never_marks_dialogue_as_ignore() {
+    use waytrans_core::types::MaskMode;
+
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions = vec![
+            TextRegion {
+                text: "花村陽介".into(),
+                rect: Rect::from_xywh(120, 360, 160, 36),
+                bg: [235, 190, 40],
+                fg: [25, 20, 15],
+                visible_in_game: true,
+            },
+            TextRegion {
+                text: "マヨナカテレビを見てみようか…".into(),
+                rect: Rect::from_xywh(140, 444, 780, 50),
+                bg: [115, 102, 74],
+                fg: [220, 215, 200],
+                visible_in_game: true,
+            },
+        ];
+    }
+
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let _ = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    let st = state.lock().unwrap();
+    let texts = st.renders.last().expect("expected rendered items");
+    let modes = st.render_mask_modes.last().expect("expected mask modes");
+
+    let speaker_idx = texts
+        .iter()
+        .position(|t| t == &translate_persona4("花村陽介"))
+        .expect("speaker item present");
+    let body_idx = texts
+        .iter()
+        .position(|t| t == &translate_persona4("マヨナカテレビを見てみようか…"))
+        .expect("dialogue body item present");
+
+    assert_eq!(modes[speaker_idx], MaskMode::Ignore);
+    assert_eq!(
+        modes[body_idx],
+        MaskMode::InkPatch,
+        "dialogue body below speaker nameplate must be InkPatch, not MaskMode::Ignore; modes={:?}",
+        modes
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn question_mark_choice_above_highlighted_choice_never_merges() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        // Reproduces P4G screenshot: "お父さんは？" on dark unselected bg directly above
+        // "早起きだね" on bright white highlight pill (gap = 20px, within 0.72 * line_h).
+        st.regions = vec![
+            TextRegion {
+                text: "お父さんは？".into(),
+                rect: Rect::from_xywh(80, 140, 260, 48),
+                bg: [34, 30, 26],
+                fg: [240, 240, 240],
+                visible_in_game: true,
+            },
+            TextRegion {
+                text: "早起きだね".into(),
+                rect: Rect::from_xywh(80, 208, 240, 48),
+                bg: [245, 245, 245],
+                fg: [30, 26, 22],
+                visible_in_game: true,
+            },
+            TextRegion {
+                text: "菜々子だけだ。".into(),
+                rect: Rect::from_xywh(140, 444, 520, 50),
+                bg: [115, 102, 74],
+                fg: [220, 215, 200],
+                visible_in_game: true,
+            },
+        ];
+    }
+
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let _ = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    let st = state.lock().unwrap();
+    let texts = st.renders.last().expect("expected 3 separate rendered items");
+    let bgs = st.render_bgs.last().expect("expected bgs");
+    assert_eq!(
+        texts.len(),
+        3,
+        "question-mark choice above highlighted choice must NEVER merge into one block; got {:?}",
+        texts
+    );
+    assert!(texts.iter().any(|t| t == "TR:お父さんは？"));
+    assert!(texts.iter().any(|t| t == "TR:早起きだね"));
+    assert!(texts.iter().any(|t| t == "TR:菜々子だけだ。"));
+
+    let c1 = texts.iter().position(|t| t == "TR:お父さんは？").unwrap();
+    let c2 = texts.iter().position(|t| t == "TR:早起きだね").unwrap();
+    assert!(
+        bgs[c1].map(|c| c[0] < 80).unwrap_or(false),
+        "dark unselected choice must sample dark bg, got {:?}",
+        bgs[c1]
+    );
+    assert!(
+        bgs[c2].map(|c| c[0] > 200).unwrap_or(false),
+        "white highlighted choice must sample light bg, got {:?}",
+        bgs[c2]
+    );
+    drop(st);
+    session.shutdown();
+}
+
+
