@@ -29,7 +29,7 @@ Run deterministic workspace checks before declaring any change done.
    - OS-specific capture, windowing, and tray code stay inside `waytrans-wayland`, `waytrans-windows`, or `waytrans-cli`, never inside `waytrans-core`.
    - Every change compiles against both `waytrans-wayland` and `waytrans-windows` (`cargo check -p waytrans-windows`).
 
-4. For UI, capture, or OCR PRs, run live visual verification against a real game or animated window and verify OCR fixtures against [tests/fixtures/expected.json](../../../tests/fixtures/expected.json).
+4. For PRs touching `live.rs`, `diff.rs`, `tracking.rs`, `layout.rs`, `preprocess.rs`, `waytrans-ocr`, `waytrans-wayland`, or `waytrans-windows`, record a live screen capture on a real compositor/game and attach it to the PR description with the `- [x]` recording checklist box checked. CI enforces this via `.github/workflows/pr-live-recording-check.yml` (`scripts/check-live-recording-gate.py`).
 
 ## Troubleshooting
 
