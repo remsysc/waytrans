@@ -377,7 +377,17 @@ impl OcrEngine for MeikiOcr {
 
         let mut lines = Vec::with_capacity(boxes.len());
         for rect in boxes {
-            let rec_tensor = preprocess_rec_crop(&masked_frame, rect);
+            let h = rect.height().max(1);
+            let pad_left = ((h as f32 * 0.04).round() as i32).clamp(1, 3);
+            let pad_right = ((h as f32 * 0.16).round() as i32).clamp(4, 14);
+            let pad_y = ((h as f32 * 0.08).round() as i32).clamp(2, 6);
+            let padded = Rect {
+                left: (rect.left - pad_left).clamp(0, frame.width as i32 - 1),
+                top: (rect.top - pad_y).clamp(0, frame.height as i32 - 1),
+                right: (rect.right + pad_right).clamp(rect.left + 1, frame.width as i32),
+                bottom: (rect.bottom + pad_y).clamp(rect.top + 1, frame.height as i32),
+            };
+            let rec_tensor = preprocess_rec_crop(&masked_frame, padded);
             let rec_input = Tensor::from_array((
                 [1usize, 3, rec_tensor.height as usize, rec_tensor.width as usize],
                 rec_tensor.data,

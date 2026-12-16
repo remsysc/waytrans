@@ -26,14 +26,21 @@ static JA_HESITANT_QUESTION_RE: Lazy<Regex> =
 static DUP_THE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\bthe\s+the\b").expect("valid regex"));
 static MULTI_NL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*\n+\s*").expect("valid regex"));
+static MULTI_WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]{2,}").expect("valid regex"));
+static SPACE_BEFORE_PUNCT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\s+([!?.,;:])").expect("valid regex"));
+static BROKEN_ELLIPSIS_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?:\.\s+\.\s+\.|\.{4,})").expect("valid regex"));
 static PIPE_SPLIT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*\|\|\|\s*").expect("valid regex"));
-static JSON_EXTRACT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(\[[\s\S]*\]|\{[\s\S]*\})").expect("valid regex"));
+static JSON_OBJECT_EXTRACT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\{[\s\S]*\}").expect("valid regex"));
+static JSON_ARRAY_EXTRACT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\[[\s\S]*\]").expect("valid regex"));
 static LLM_LEADING_TAG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(?:\d+[.)]\s*|\[[^\]]{1,24}\]\s*)+").expect("valid regex"));
 static LEAKED_ROLE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)^(?:\.\s*(?:choice|option|dialogue|speaker|prompt|line|lines|context|history|subtitle|text|translation)\s*[,:：]\s*|(?:choice|dialogue|speaker|prompt|context|subtitle|translation|話者|台詞|質問|選択肢|文脈)\s*\d*\s*[:：]\s*|(?:line|lines)\s*\d+\s*[:：]\s*)+",
+        r"(?i)^(?:\.\s*(?:choice|option|dialogue|speaker|prompt|line|lines|context|history|subtitle|text|translation|narration|thought|monologue)\s*[,:：]\s*|(?:choice|dialogue|speaker|prompt|context|subtitle|translation|narration|thought|inner\s+thought|monologue|note|話者|台詞|質問|選択肢|文脈)\s*\d*\s*[:：]\s*|(?:line|lines)\s*\d+\s*[:：]\s*)+",
     )
     .expect("valid regex")
 });
@@ -164,6 +171,19 @@ pub fn apply_glossary(text: &str, glossary: &HashMap<String, String>) -> String 
 /// If glossary substitution resolves an entire CJK block (e.g. a character nameplate)
 /// into target-language text with no remaining CJK characters, return it directly
 /// so machine translation cannot corrupt or rename it.
+fn strip_decorative_vn_brackets(s: &str) -> &str {
+    let mut t = s.trim();
+    for (open, close) in [('【', '】'), ('『', '』'), ('「', '」'), ('[', ']')] {
+        if t.starts_with(open) && t.ends_with(close) {
+            let inner = &t[open.len_utf8()..t.len() - close.len_utf8()];
+            if !inner.trim().is_empty() {
+                t = inner.trim();
+            }
+        }
+    }
+    t
+}
+
 pub fn pure_glossary_translation(
     text: &str,
     source_lang: &str,
@@ -173,7 +193,7 @@ pub fn pure_glossary_translation(
     if glossary.is_empty() || !is_cjk_lang(source_lang) || is_cjk_lang(target_lang) {
         return None;
     }
-    let trimmed = text.trim();
+    let trimmed = strip_decorative_vn_brackets(text.trim());
     if trimmed.is_empty() || !trimmed.chars().any(is_cjk_char) {
         return None;
     }
@@ -186,17 +206,55 @@ pub fn pure_glossary_translation(
     }
 }
 
-/// Normalize unambiguous colloquial Japanese contractions before sending to Google MT
-/// (which often mangles spoken slang like `つーか`), without altering LLM inputs or cache keys.
+/// Normalize unambiguous colloquial Japanese contractions, glottal stops, and VN punctuation
+/// before sending to Google MT (which often mangles spoken slang like `つーか` or `っ！`),
+/// without altering LLM inputs or cache keys.
 pub fn normalize_ja_for_mt(text: &str) -> String {
     let mut out = text.to_string();
     for (slang, std_form) in [
         ("っつーか", "っていうか"),
         ("つーか", "っていうか"),
         ("っつーの", "っていうの"),
+        ("めんどくせー", "めんどくさい"),
+        ("めんどくせえ", "めんどくさい"),
+        ("わかんねー", "わからない"),
+        ("わかんねえ", "わからない"),
+        ("わからねー", "わからない"),
+        ("わからねえ", "わからない"),
+        ("うるせー", "うるさい"),
+        ("うるせえ", "うるさい"),
+        ("できねー", "できない"),
+        ("できねえ", "できない"),
+        ("知らねー", "知らない"),
+        ("知らねえ", "知らない"),
+        ("しらねー", "しらない"),
+        ("しらねえ", "しらない"),
+        ("すまねー", "すまない"),
+        ("すまねえ", "すまない"),
+        ("いけねー", "いけない"),
         ("じゃねー", "じゃない"),
+        ("じゃねえ", "じゃない"),
+        ("ちげー", "ちがう"),
+        ("ちげえ", "ちがう"),
         ("すげー", "すごい"),
+        ("すげえ", "すごい"),
         ("やべー", "やばい"),
+        ("やべえ", "やばい"),
+        ("うめー", "うまい"),
+        ("うめえ", "うまい"),
+        ("てめー", "てめえ"),
+        ("おめー", "おまえ"),
+        ("おめえ", "おまえ"),
+        ("……", "…"),
+        ("・・・", "…"),
+        ("――", "—"),
+        ("──", "—"),
+        ("っ！", "！"),
+        ("ッ！", "！"),
+        ("っ？", "？"),
+        ("ッ？", "？"),
+        ("っ…", "…"),
+        ("ッ…", "…"),
     ] {
         if out.contains(slang) {
             out = out.replace(slang, std_form);
@@ -237,9 +295,15 @@ pub fn prepare_source_text(text: &str, source_lang: &str, _target_lang: &str) ->
 }
 
 pub fn clean_translated_text(text: &str) -> String {
-    let mut cleaned = text.trim().replace("? ...", "?...");
+    let mut cleaned = text
+        .trim()
+        .replace(['「', '」', '『', '』', '【', '】'], "")
+        .replace("? ...", "?...");
+    cleaned = BROKEN_ELLIPSIS_RE.replace_all(&cleaned, "...").into_owned();
+    cleaned = SPACE_BEFORE_PUNCT_RE.replace_all(&cleaned, "$1").into_owned();
+    cleaned = MULTI_WS_RE.replace_all(&cleaned, " ").into_owned();
     cleaned = DUP_THE_RE.replace_all(&cleaned, "the").into_owned();
-    cleaned
+    cleaned.trim().to_string()
 }
 
 fn is_leading_contraction_apostrophe(rest: &str) -> bool {
@@ -698,15 +762,20 @@ pub fn detect_block_roles_and_speakers(
     let mut speaker_indices = Vec::new();
     for i in 0..blocks.len() {
         let sp = metas[i].text.clone();
-        let char_len = sp.chars().count();
-        if sp.is_empty() || sp.contains('\n') || char_len > 8 {
+        let stripped_sp = strip_decorative_vn_brackets(&sp);
+        let char_len = stripped_sp.chars().count();
+        if stripped_sp.is_empty() || stripped_sp.contains('\n') || char_len > 16 {
             continue;
         }
-        if sp
-            .chars()
-            .last()
-            .map(|c| matches!(c, '。' | '！' | '？' | '!' | '?' | '…'))
-            .unwrap_or(false)
+        let is_mystery_speaker = stripped_sp.chars().all(|c| matches!(c, '？' | '?'));
+        if !is_mystery_speaker
+            && (stripped_sp.contains('、')
+                || stripped_sp.contains('，')
+                || stripped_sp
+                    .chars()
+                    .last()
+                    .map(|c| matches!(c, '。' | '！' | '？' | '!' | '?' | '…'))
+                    .unwrap_or(false))
         {
             continue;
         }
@@ -719,7 +788,7 @@ pub fn detect_block_roles_and_speakers(
             let gap = blocks[j].top - blocks[i].bottom;
             let speaker_narrow = (blocks[i].width() as f64) < (blocks[j].width() as f64) * 0.55;
             if blocks[j].top > blocks[i].top
-                && (0..=max_vert_gap).contains(&gap)
+                && (-16..=max_vert_gap).contains(&gap)
                 && (blocks[j].left - blocks[i].left).abs() <= 120
                 && speaker_narrow
                 && (metas[j].text.chars().count() > char_len
@@ -768,28 +837,40 @@ pub fn parse_llm_json_array(raw_text: &str, expected_len: usize) -> Option<Vec<S
         return None;
     }
     let mut cleaned = raw_text.trim().to_string();
-    if cleaned.starts_with("```") {
-        if let Some(nl) = cleaned.find('\n') {
-            cleaned = cleaned[nl + 1..].to_string();
-        }
-        if let Some(end) = cleaned.rfind("```") {
-            cleaned = cleaned[..end].trim().to_string();
+    if let Some(fence_start) = cleaned.find("```") {
+        let after_fence = &cleaned[fence_start + 3..];
+        if let Some(nl) = after_fence.find('\n') {
+            let body = &after_fence[nl + 1..];
+            if let Some(end) = body.rfind("```") {
+                cleaned = body[..end].trim().to_string();
+            }
         }
     }
 
     let mut parsed: Option<Value> = serde_json::from_str(&cleaned).ok();
     if parsed.is_none() {
-        if let Some(m) = JSON_EXTRACT_RE.find(&cleaned) {
+        if let Some(m) = JSON_OBJECT_EXTRACT_RE.find(&cleaned) {
+            parsed = serde_json::from_str(m.as_str()).ok();
+        }
+    }
+    if parsed.is_none() {
+        if let Some(m) = JSON_ARRAY_EXTRACT_RE.find(&cleaned) {
             parsed = serde_json::from_str(m.as_str()).ok();
         }
     }
 
     let arr = match parsed? {
         Value::Array(a) => a,
-        Value::Object(mut obj) => match obj.remove("translations") {
-            Some(Value::Array(a)) => a,
-            _ => return None,
-        },
+        Value::Object(mut obj) => {
+            let candidate = obj
+                .remove("translations")
+                .or_else(|| obj.remove("items"))
+                .or_else(|| obj.remove("lines"));
+            match candidate {
+                Some(Value::Array(a)) => a,
+                _ => return None,
+            }
+        }
         _ => return None,
     };
 
@@ -1408,14 +1489,16 @@ pub fn build_llm_prompts(
     glossary_lines.sort_by(|a, b| a.0.cmp(&b.0));
 
     let system_prompt = format!(
-        "You localize numbered {source_lang} game lines into natural, idiomatic {target_lang} dialogue. \
+        "You localize numbered {source_lang} visual novel and game lines into natural, idiomatic {target_lang} dialogue. \
          Use Glossary, Recent Dialogue, and any [Speaker] tag to resolve omitted pronouns (I, you, he, she, we, they). \
-         Follow each character's listed pronouns strictly when resolving omitted Japanese subjects. \
-         Translate casual spoken slang and sentence-ending particles naturally into conversational {target_lang}, not stiffly or literally. \
+         Follow each character's listed pronouns strictly and preserve exact Glossary spellings. \
+         Translate casual spoken slang, stutters, and sentence-ending particles naturally into conversational {target_lang}, not stiffly or literally. \
          For [speaker name] entries, output only the faithful romanized character name (using Glossary if listed; never invent an unrelated name). \
+         For [choice] entries, keep phrasing concise and parallel so it fits cleanly inside choice buttons. \
+         For [thought] entries, render as natural inner thought/monologue without adding narration labels. \
          If a line contains a minor 1-character OCR glitch, infer the intended word from context rather than translating nonsense literally. \
          Return ONLY valid JSON of the form {{\"translations\": [\"...\"]}} with exactly {} translated strings. \
-         Never include {source_lang} text, JSON keys, or explanations inside the strings.",
+         Never include {source_lang} text, JSON keys, role labels, or explanations inside the strings.",
         metas.len()
     );
 
@@ -1449,11 +1532,19 @@ pub fn build_llm_prompts(
         } else {
             MULTI_NL_RE.replace_all(&m.text, " ")
         };
+        let trimmed_line = clean_line.trim();
+        let is_thought = m.role == "dialogue"
+            && ((trimmed_line.starts_with('（') && trimmed_line.ends_with('）'))
+                || (trimmed_line.starts_with('(') && trimmed_line.ends_with(')')));
         let mut prefix = String::new();
         if m.role == "speaker" {
             prefix.push_str("[speaker name] ");
         } else if m.role == "choice" {
             prefix.push_str("[choice] ");
+        } else if m.role == "prompt" {
+            prefix.push_str("[prompt] ");
+        } else if is_thought {
+            prefix.push_str("[thought] ");
         }
         if !m.speaker.is_empty() {
             prefix.push_str(&format!("[{}] ", m.speaker));
@@ -1789,6 +1880,9 @@ impl TranslatorService {
         let mut prompt_indices = Vec::new();
         let mut choice_indices = Vec::new();
         for (i, b) in blocks.iter().enumerate() {
+            if metas.get(i).map(|m| m.role == "speaker").unwrap_or(false) {
+                continue;
+            }
             if b.top >= bottom_threshold || b.width() > 580 {
                 prompt_indices.push(i);
             } else {

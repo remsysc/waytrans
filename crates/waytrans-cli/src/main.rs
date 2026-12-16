@@ -299,7 +299,7 @@ struct Args {
         env = "WAYTRANS_OCR_ENGINE",
         value_enum,
         default_value_t = CliOcrEngine::Tesseract,
-        help = "OCR backend engine ('tesseract' or 'onnx')"
+        help = "OCR backend engine ('tesseract', 'onnx', or 'meiki')"
     )]
     ocr_engine: CliOcrEngine,
 

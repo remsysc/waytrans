@@ -415,7 +415,6 @@ fn char_error_rate(reference: &str, hypothesis: &str) -> f64 {
 
 #[test]
 fn ab_benchmark_ocr_engines_on_fixtures() {
-    use waytrans_core::OcrEngine;
     use waytrans_ocr::{DynamicOcr, OcrBackendKind};
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -459,7 +458,7 @@ fn ab_benchmark_ocr_engines_on_fixtures() {
         let mut total_cer = 0.0;
         let mut cer_samples = 0usize;
         let mut total_ms = 0.0;
-        let mut total_lines = 0usize;
+        let mut total_blocks = 0usize;
 
         for (name, frame, spec) in &loaded_frames {
             let masks: Vec<Rect> = spec
@@ -468,25 +467,45 @@ fn ab_benchmark_ocr_engines_on_fixtures() {
                 .map(|&[x, y, w, h]| Rect::from_xywh(x, y, w, h))
                 .collect();
             let t0 = Instant::now();
-            let lines = engine
-                .read_lines(frame, &masks, "ja", 11, 30.0, 62.0)
-                .unwrap_or_else(|e| { eprintln!("[ocr-bench] {engine_name} ERR: {e}"); Vec::new() });
+            let blocks = read_blocks_from_frame(&engine, frame, "ja", 11, &masks, 30.0, 62.0)
+                .unwrap_or_else(|e| {
+                    eprintln!("[ocr-bench] {engine_name} ERR: {e}");
+                    Vec::new()
+                });
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             total_ms += elapsed_ms;
-            total_lines += lines.len().max(1);
+            total_blocks += blocks.len().max(1);
 
-            for l in &lines {
-                eprintln!("[ocr-bench]   {engine_name} line ({},{} {}x{} conf={:.1}): {:?}", l.left, l.top, l.width, l.height, l.conf, l.text);
+            for b in &blocks {
+                eprintln!(
+                    "[ocr-bench]   {engine_name} block ({},{} {}x{}): {:?}",
+                    b.left,
+                    b.top,
+                    b.width(),
+                    b.height(),
+                    b.combined_text
+                );
             }
-            let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("");
+            let joined: String = blocks
+                .iter()
+                .map(|b| b.combined_text.as_str())
+                .collect::<Vec<_>>()
+                .join("");
             if !spec.contains.is_empty() {
                 let expected_joined = spec.contains.join("");
                 let cer = char_error_rate(&expected_joined, &joined);
                 total_cer += cer;
                 cer_samples += 1;
                 eprintln!(
-                    "[ocr-bench] {engine_name} | {name}: lines={} elapsed={elapsed_ms:.1}ms cer={cer:.3}",
-                    lines.len()
+                    "[ocr-bench] {engine_name} | {name}: blocks={} elapsed={elapsed_ms:.1}ms filtered_cer={cer:.3}",
+                    blocks.len()
+                );
+            }
+            if let Some(max_blocks) = spec.max_blocks {
+                assert!(
+                    blocks.len() <= max_blocks,
+                    "[{engine_name}] {name}: expected <= {max_blocks} blocks, got {:?}",
+                    blocks.iter().map(|b| &b.combined_text).collect::<Vec<_>>()
                 );
             }
         }
@@ -495,9 +514,13 @@ fn ab_benchmark_ocr_engines_on_fixtures() {
         } else {
             0.0
         };
-        let per_line_ms = total_ms / total_lines.max(1) as f64;
+        let per_block_ms = total_ms / total_blocks.max(1) as f64;
         eprintln!(
-            "[ocr-bench] SUMMARY {engine_name}: avg_cer={avg_cer:.3} per_line={per_line_ms:.1}ms total={total_ms:.1}ms"
+            "[ocr-bench] SUMMARY {engine_name}: filtered_avg_cer={avg_cer:.3} per_block={per_block_ms:.1}ms total={total_ms:.1}ms"
+        );
+        assert!(
+            avg_cer < 0.12,
+            "[{engine_name}] filtered dialogue avg CER {avg_cer:.3} exceeded 0.12 threshold"
         );
     }
 }
