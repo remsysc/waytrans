@@ -302,7 +302,7 @@ fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiati
             .map_err(|e| WaytransError::Capture(format!("Failed to create portal session: {e}")))?;
 
         let mut select_opts = SelectSourcesOptions::default()
-            .set_sources(SourceType::WINDOW | SourceType::MONITOR)
+            .set_sources(SourceType::WINDOW)
             .set_multiple(false)
             .set_cursor_mode(CursorMode::HIDDEN)
             .set_persist_mode(PersistMode::ExplicitlyRevoked);
