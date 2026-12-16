@@ -7,6 +7,9 @@ use cosmic_text::{
     Wrap,
 };
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
@@ -17,17 +20,17 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
     delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm,
 };
-use smithay_client_toolkit::output::{OutputHandler, OutputState};
-use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
-use smithay_client_toolkit::registry_handlers;
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Transform};
-use waytrans_core::layout::{compute_inplace_wrap_width, resolve_subtitle_collisions};
-use waytrans_core::{
-    OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result, WaytransError,
-};
+use tiny_skia::{Color, Pixmap, PremultipliedColorU8};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
+use waytrans_core::layout::{
+    compute_inplace_wrap_width, inplace_bleed_x, inplace_bleed_y, resolve_subtitle_collisions,
+};
+use waytrans_core::{
+    BackgroundGradient, OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, Rect,
+    Result, TextBlockStyle, WaytransError,
+};
 
 enum OverlayCmd {
     Render {
@@ -41,16 +44,19 @@ enum OverlayCmd {
     Shutdown,
 }
 
-#[derive(Clone)]
-struct PreparedDraw {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    font_size: f32,
-    text: String,
-    style: OverlayStyle,
-    bg_rgba: Option<[u8; 4]>,
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedDraw {
+    pub bg_patch: Option<std::sync::Arc<waytrans_core::BackgroundPatch>>,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub font_size: f32,
+    pub text: String,
+    pub style: OverlayStyle,
+    pub bg_rgba: Option<[u8; 4]>,
+    pub bg_gradient: Option<BackgroundGradient>,
+    pub text_style: Option<TextBlockStyle>,
 }
 
 struct WaylandApp {
@@ -61,6 +67,8 @@ struct WaylandApp {
     _layer_shell: LayerShell,
     layer: LayerSurface,
     pool: Option<SlotPool>,
+    pixmap: Option<Pixmap>,
+    last_dirty_rect: Option<Rect>,
     configured: bool,
     width: u32,
     height: u32,
@@ -69,6 +77,90 @@ struct WaylandApp {
     font_system: FontSystem,
     swash_cache: SwashCache,
     appearance: OverlayAppearance,
+}
+
+fn bounding_rect(items: &[PreparedDraw], w: u32, h: u32) -> Option<Rect> {
+    let pad = 4i32;
+    let mut left = w as i32;
+    let mut top = h as i32;
+    let mut right = 0i32;
+    let mut bottom = 0i32;
+    for item in items {
+        left = left.min(item.x - pad);
+        top = top.min(item.y - pad);
+        right = right.max(item.x + item.w + pad);
+        bottom = bottom.max(item.y + item.h + pad);
+        if let Some(patch) = &item.bg_patch {
+            left = left.min(patch.left);
+            top = top.min(patch.top);
+            right = right.max(patch.left + patch.width as i32);
+            bottom = bottom.max(patch.top + patch.height as i32);
+        }
+    }
+    let left = left.clamp(0, w as i32);
+    let top = top.clamp(0, h as i32);
+    let right = right.clamp(0, w as i32);
+    let bottom = bottom.clamp(0, h as i32);
+    if right > left && bottom > top {
+        Some(Rect {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+fn union_rect(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Rect {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        }),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+fn clear_pixmap_rect(pixmap: &mut Pixmap, rect: Rect) {
+    let w = pixmap.width() as i32;
+    let h = pixmap.height() as i32;
+    let x0 = rect.left.clamp(0, w) as usize;
+    let y0 = rect.top.clamp(0, h) as usize;
+    let x1 = rect.right.clamp(0, w) as usize;
+    let y1 = rect.bottom.clamp(0, h) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = pixmap.width() as usize * 4;
+    let data = pixmap.data_mut();
+    for y in y0..y1 {
+        let start = y * stride + x0 * 4;
+        let end = y * stride + x1 * 4;
+        if end <= data.len() {
+            data[start..end].fill(0);
+        }
+    }
+}
+
+fn swap_rb_in_rect(canvas: &mut [u8], stride: usize, rect: Rect) {
+    let x0 = rect.left.max(0) as usize;
+    let y0 = rect.top.max(0) as usize;
+    let x1 = rect.right.max(0) as usize;
+    let y1 = rect.bottom.max(0) as usize;
+    for y in y0..y1 {
+        let row = y * stride;
+        for x in x0..x1 {
+            let idx = row + x * 4;
+            if idx + 2 < canvas.len() {
+                canvas.swap(idx, idx + 2);
+            }
+        }
+    }
 }
 
 impl WaylandApp {
@@ -81,7 +173,7 @@ impl WaylandApp {
         let stride = (w * 4) as i32;
 
         if self.pool.is_none() {
-            if let Ok(pool) = SlotPool::new((w * h * 4) as usize, &self.shm) {
+            if let Ok(pool) = SlotPool::new((w as usize * h as usize * 4 * 2) as usize, &self.shm) {
                 self.pool = Some(pool);
             }
         }
@@ -95,62 +187,127 @@ impl WaylandApp {
             return;
         };
 
-        if !self.visible || self.current_items.is_empty() {
-            canvas.fill(0);
-        } else if let Some(mut pixmap) = Pixmap::new(w, h) {
-            for item in &self.current_items {
-                render_item_to_pixmap(
-                    &mut pixmap,
-                    &mut self.font_system,
-                    &mut self.swash_cache,
-                    item,
-                    &self.appearance,
-                );
+        let curr_dirty_rect = if self.visible && !self.current_items.is_empty() {
+            bounding_rect(&self.current_items, w, h)
+        } else {
+            None
+        };
+
+        let size_changed = self
+            .pixmap
+            .as_ref()
+            .map(|p| p.width() != w || p.height() != h)
+            .unwrap_or(false);
+        if size_changed {
+            self.pixmap = None;
+            self.last_dirty_rect = None;
+        }
+        let mut clear_previous = self.last_dirty_rect;
+        if self.pixmap.is_none() && curr_dirty_rect.is_some() {
+            if let Some(mut pixmap) = Pixmap::new(w, h) {
+                pixmap.fill(Color::TRANSPARENT);
+                self.pixmap = Some(pixmap);
+                clear_previous = None;
             }
+        }
+        if let Some(ref mut pixmap) = self.pixmap {
+            if let Some(prev) = clear_previous {
+                clear_pixmap_rect(pixmap, prev);
+            }
+            if curr_dirty_rect.is_some() {
+                for item in &self.current_items {
+                    render_item_to_pixmap(
+                        pixmap,
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        item,
+                        &self.appearance,
+                    );
+                }
+            }
+        }
+
+        if let (Some(dirty), Some(ref pixmap)) = (curr_dirty_rect, &self.pixmap) {
             let src = pixmap.data();
             let len = canvas.len().min(src.len());
             canvas[..len].copy_from_slice(&src[..len]);
-            // Convert tiny-skia premultiplied RGBA -> Wayland Argb8888 (little-endian BGRA)
-            for px in canvas[..len].chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
+            swap_rb_in_rect(canvas, w as usize * 4, dirty);
         } else {
             canvas.fill(0);
         }
 
         let surf = self.layer.wl_surface();
-        let _ = surf.damage_buffer(0, 0, w as i32, h as i32);
+        if let Some(r) = union_rect(self.last_dirty_rect, curr_dirty_rect) {
+            let _ = surf.damage_buffer(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        } else {
+            let _ = surf.damage_buffer(0, 0, w as i32, h as i32);
+        }
         let _ = buffer.attach_to(surf);
         surf.commit();
+        self.last_dirty_rect = curr_dirty_rect;
     }
 }
 
-fn fill_rounded_rect(
+fn fill_inplace_patch(
     pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    color: Color,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    solid_rgb: [u8; 3],
+    gradient: Option<BackgroundGradient>,
+    alpha: u8,
+    rounded_busy: bool,
 ) {
-    let r = r.min(w / 2.0).min(h / 2.0);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(color);
-        paint.anti_alias = true;
-        pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(pw);
+    let y1 = (y + h).min(ph);
+    if x0 >= x1 || y0 >= y1 || w <= 0 || h <= 0 {
+        return;
+    }
+    let feather = if rounded_busy { 4.0f32 } else { 2.0f32 };
+    let radius = if rounded_busy {
+        6.0f32.min((w.min(h) as f32) / 2.0)
+    } else {
+        0.0
+    };
+    let pixels = pixmap.pixels_mut();
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let lx = fx - x as f32;
+            let ly = fy - y as f32;
+            let dist = if rounded_busy {
+                let qx = (lx - w as f32 / 2.0).abs() - (w as f32 / 2.0 - radius);
+                let qy = (ly - h as f32 / 2.0).abs() - (h as f32 / 2.0 - radius);
+                let outside = qx.max(0.0).hypot(qy.max(0.0));
+                let inside = qx.max(qy).min(0.0);
+                radius - outside - inside
+            } else {
+                lx.min(w as f32 - lx).min(ly).min(h as f32 - ly)
+            };
+            let cov = if dist <= 0.0 {
+                0.0
+            } else if dist >= feather {
+                1.0
+            } else {
+                let t = dist / feather;
+                t * t * (3.0 - 2.0 * t)
+            };
+            let a = (alpha as f32 * cov).round() as u8;
+            if a == 0 {
+                continue;
+            }
+            let rgb = gradient
+                .map(|g| g.sample((fx - x as f32) / w as f32, (fy - y as f32) / h as f32))
+                .unwrap_or(solid_rgb);
+            let idx = (py as usize) * (pw as usize) + px as usize;
+            blend_pixel_premul(&mut pixels[idx], rgb[0], rgb[1], rgb[2], a);
+        }
     }
 }
 
@@ -169,6 +326,43 @@ fn blend_pixel_premul(dst: &mut PremultipliedColorU8, sr: u8, sg: u8, sb: u8, sa
 
     if let Some(px) = PremultipliedColorU8::from_rgba(out_r, out_g, out_b, out_a) {
         *dst = px;
+    }
+}
+
+fn blit_background_patch(
+    pixmap: &mut Pixmap,
+    patch: &waytrans_core::BackgroundPatch,
+    max_alpha: u8,
+) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let x0 = patch.left.max(0);
+    let y0 = patch.top.max(0);
+    let x1 = (patch.left + patch.width as i32).min(pw);
+    let y1 = (patch.top + patch.height as i32).min(ph);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let pixels = pixmap.pixels_mut();
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let li = (py - patch.top) as usize * patch.width as usize + (px - patch.left) as usize;
+            let m = patch.mask[li];
+            if m == 0 {
+                continue;
+            }
+            let a = ((m as u32 * max_alpha as u32 + 127) / 255) as u8;
+            if a == 0 {
+                continue;
+            }
+            blend_pixel_premul(
+                &mut pixels[py as usize * pw as usize + px as usize],
+                patch.rgb[li * 3],
+                patch.rgb[li * 3 + 1],
+                patch.rgb[li * 3 + 2],
+                a,
+            );
+        }
     }
 }
 
@@ -213,17 +407,24 @@ fn measure_text(
     font_size: f32,
     max_width: Option<f32>,
     font_family: Option<&str>,
-) -> (Buffer, f32, f32) {
-    let line_h = (font_size * 1.28).ceil();
+) -> (Buffer, f32, f32, usize) {
+    let line_h = (font_size * 1.22).ceil();
     let mut buf = Buffer::new(font_system, Metrics::new(font_size, line_h));
-    buf.set_wrap(font_system, if max_width.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
+    buf.set_wrap(
+        font_system,
+        if max_width.is_some() {
+            Wrap::WordOrGlyph
+        } else {
+            Wrap::None
+        },
+    );
     buf.set_size(font_system, max_width, None);
     let family = font_family
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(Family::Name)
         .unwrap_or(Family::SansSerif);
-    let attrs = Attrs::new().family(family).weight(Weight::BOLD);
+    let attrs = Attrs::new().family(family).weight(Weight::SEMIBOLD);
     buf.set_text(font_system, text, attrs, Shaping::Advanced);
     buf.shape_until_scroll(font_system, false);
 
@@ -238,23 +439,115 @@ fn measure_text(
     if line_count == 0 {
         total_h = line_h;
     }
-    (buf, max_w.ceil(), total_h.ceil())
+    (buf, max_w.ceil(), total_h.ceil(), line_count)
+}
+
+fn balanced_wrap_text(
+    font_system: &mut FontSystem,
+    text: &str,
+    font_size: f32,
+    max_width: f32,
+    font_family: Option<&str>,
+) -> String {
+    if text.contains('\n') || max_width < 8.0 {
+        return text.to_string();
+    }
+    let (_, nat_w, _, _) = measure_text(font_system, text, font_size, None, font_family);
+    if nat_w <= max_width {
+        return text.to_string();
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 2 {
+        return text.to_string();
+    }
+    let space_w = font_size * 0.32;
+    let widths: Vec<f32> = words
+        .iter()
+        .map(|w| measure_text(font_system, w, font_size, None, font_family).1)
+        .collect();
+    let max_word = widths.iter().copied().fold(0.0_f32, f32::max);
+    if max_word > max_width {
+        return text.to_string();
+    }
+    let count_lines = |limit: f32| -> usize {
+        let mut lines = 1usize;
+        let mut cur = 0.0_f32;
+        for &w in &widths {
+            let add = if cur == 0.0 { w } else { space_w + w };
+            if cur > 0.0 && cur + add > limit {
+                lines += 1;
+                cur = w;
+            } else {
+                cur += add;
+            }
+        }
+        lines
+    };
+    let target = count_lines(max_width);
+    if target <= 1 {
+        return text.to_string();
+    }
+    let mut lo = max_word;
+    let mut hi = max_width;
+    for _ in 0..18 {
+        let mid = (lo + hi) * 0.5;
+        if count_lines(mid) <= target {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let limit = hi.min(max_width);
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0.0_f32;
+    for (word, &w) in words.iter().zip(widths.iter()) {
+        let add = if cur.is_empty() { w } else { space_w + w };
+        if !cur.is_empty() && cur_w + add > limit {
+            lines.push(cur);
+            cur = (*word).to_string();
+            cur_w = w;
+        } else {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+            cur_w += add;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.len() != target {
+        return text.to_string();
+    }
+    for line in &lines {
+        let (_, lw, _, lc) = measure_text(font_system, line, font_size, None, font_family);
+        if lw > max_width || lc > 1 {
+            return text.to_string();
+        }
+    }
+    lines.join("\n")
 }
 
 pub fn inplace_palette(bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
     OverlayAppearance::default().resolve_inplace_palette(bg_rgba)
 }
 
-fn render_item_to_pixmap(
+pub fn render_item_to_pixmap(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     item: &PreparedDraw,
     appearance: &OverlayAppearance,
 ) {
-    let pad_x = if item.style == OverlayStyle::Inplace { 6.0 } else { 2.0 };
+    let pad_x = if item.style == OverlayStyle::Inplace {
+        4.0
+    } else {
+        2.0
+    };
     let text_max_w = (item.w as f32 - pad_x * 2.0).max(20.0);
-    let (buf, _tw, th) = measure_text(
+    let (buf, _tw, th, _) = measure_text(
         font_system,
         &item.text,
         item.font_size,
@@ -263,26 +556,98 @@ fn render_item_to_pixmap(
     );
 
     if item.style == OverlayStyle::Inplace {
-        let ([bg_r, bg_g, bg_b, bg_a], [fg_r, fg_g, fg_b]) =
-            appearance.resolve_inplace_palette(item.bg_rgba);
-        fill_rounded_rect(
-            pixmap,
-            item.x as f32,
-            item.y as f32,
-            item.w as f32,
-            item.h as f32,
-            4.0,
-            Color::from_rgba8(bg_r, bg_g, bg_b, bg_a),
-        );
-        let text_y = item.y + ((item.h as f32 - th) / 2.0).max(1.0) as i32;
+        let resolved =
+            appearance.resolve_inplace_style(item.bg_rgba, item.bg_gradient, item.text_style);
+        if appearance.contrast == waytrans_core::ContrastMode::Auto {
+            if let Some(patch) = &item.bg_patch {
+                blit_background_patch(pixmap, patch, resolved.bg_rgba[3]);
+            } else {
+                let (fx, fy, fw, fh) =
+                    if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+                        let x0 = item.x.max(surf.left + 1);
+                        let y0 = item.y.max(surf.top + 1);
+                        let x1 = (item.x + item.w).min(surf.right - 1).max(x0 + 1);
+                        let y1 = (item.y + item.h).min(surf.bottom - 1).max(y0 + 1);
+                        (x0, y0, x1 - x0, y1 - y0)
+                    } else {
+                        (item.x, item.y, item.w, item.h)
+                    };
+                fill_inplace_patch(
+                    pixmap,
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    [
+                        resolved.bg_rgba[0],
+                        resolved.bg_rgba[1],
+                        resolved.bg_rgba[2],
+                    ],
+                    resolved.bg_gradient,
+                    resolved.bg_rgba[3],
+                    resolved.busy_background,
+                );
+            }
+        } else {
+            fill_inplace_patch(
+                pixmap,
+                item.x,
+                item.y,
+                item.w,
+                item.h,
+                [
+                    resolved.bg_rgba[0],
+                    resolved.bg_rgba[1],
+                    resolved.bg_rgba[2],
+                ],
+                resolved.bg_gradient,
+                resolved.bg_rgba[3],
+                resolved.busy_background,
+            );
+        }
+        let centered = item
+            .text_style
+            .map(|s| s.centered_in_surface)
+            .unwrap_or(false);
+        let text_x = if centered {
+            item.x + ((item.w as f32 - _tw) / 2.0).max(pad_x).round() as i32
+        } else {
+            item.x + pad_x as i32
+        };
+        let text_y = item.y + ((item.h as f32 - th) / 2.0).max(2.0).round() as i32;
+        if let Some([out_r, out_g, out_b, out_a]) = resolved.outline_rgba {
+            if out_a > 0 {
+                let outline = TextColor::rgba(out_r, out_g, out_b, out_a);
+                for (ox, oy) in [
+                    (-1, 0),
+                    (1, 0),
+                    (0, -1),
+                    (0, 1),
+                    (-1, -1),
+                    (1, 1),
+                    (-1, 1),
+                    (1, -1),
+                ] {
+                    render_text_glyphs(
+                        pixmap,
+                        font_system,
+                        swash_cache,
+                        &buf,
+                        text_x + ox,
+                        text_y + oy,
+                        outline,
+                    );
+                }
+            }
+        }
         render_text_glyphs(
             pixmap,
             font_system,
             swash_cache,
             &buf,
-            item.x + pad_x as i32,
+            text_x,
             text_y,
-            TextColor::rgb(fg_r, fg_g, fg_b),
+            TextColor::rgb(resolved.fg_rgb[0], resolved.fg_rgb[1], resolved.fg_rgb[2]),
         );
     } else {
         let tx = item.x + pad_x as i32;
@@ -290,8 +655,25 @@ fn render_item_to_pixmap(
         let ([fg_r, fg_g, fg_b], [out_r, out_g, out_b, out_a]) = appearance.resolve_above_colors();
         if out_a > 0 {
             let outline = TextColor::rgba(out_r, out_g, out_b, out_a);
-            for (ox, oy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
-                render_text_glyphs(pixmap, font_system, swash_cache, &buf, tx + ox, ty + oy, outline);
+            for (ox, oy) in [
+                (-1, 0),
+                (1, 0),
+                (0, -1),
+                (0, 1),
+                (-1, -1),
+                (1, 1),
+                (-1, 1),
+                (1, -1),
+            ] {
+                render_text_glyphs(
+                    pixmap,
+                    font_system,
+                    swash_cache,
+                    &buf,
+                    tx + ox,
+                    ty + oy,
+                    outline,
+                );
             }
         }
         render_text_glyphs(
@@ -306,6 +688,362 @@ fn render_item_to_pixmap(
     }
 }
 
+/// Lay out subtitle items so `Inplace` replacement patches fully cover original text strokes
+/// with outward bleed padding and cleanly fitted typography.
+pub fn prepare_draw_items(
+    items: &mut [OverlayItem],
+    source_obstacles: &[Rect],
+    style: OverlayStyle,
+    scan_offset: (i32, i32),
+    mon_w: i32,
+    mon_h: i32,
+    font_system: &mut FontSystem,
+    appearance: &OverlayAppearance,
+) -> (Vec<PreparedDraw>, Vec<Rect>) {
+    let items_snapshot = items.to_vec();
+    let font_name = appearance.font_family.as_deref();
+    let mut resolved_fonts = Vec::with_capacity(items.len());
+    let mut resolved_texts: Vec<String> = Vec::with_capacity(items.len());
+
+    for item in items.iter_mut() {
+        let mut font_px = appearance.scaled_font_px(item.font_size);
+        let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
+        let src_w = item.src_w.max(0);
+
+        if style == OverlayStyle::Inplace {
+            let pad_x: i32 = 4;
+            let pad_y: i32 = 2;
+            let cover_pad_x = inplace_bleed_x(src_h);
+            let cover_pad_y = inplace_bleed_y(src_h);
+
+            let item_x0 = item.src_left_mon;
+            let item_x1 = item_x0 + src_w.max(item.max_width);
+
+            let prev_above_bottom = items_snapshot
+                .iter()
+                .filter(|other| {
+                    other.src_top_mon < item.src_top_mon - 8
+                        && other.src_bottom_mon <= item.src_top_mon + 4
+                        && {
+                            let ox0 = other.src_left_mon;
+                            let ox1 = ox0 + other.src_w.max(other.max_width);
+                            item_x0 < ox1 && ox0 < item_x1
+                        }
+                })
+                .map(|other| other.src_bottom_mon)
+                .max();
+
+            let next_below_top = items_snapshot
+                .iter()
+                .filter(|other| {
+                    other.src_top_mon > item.src_top_mon + 8
+                        && other.src_top_mon >= item.src_bottom_mon - 4
+                        && {
+                            let ox0 = other.src_left_mon;
+                            let ox1 = ox0 + other.src_w.max(other.max_width);
+                            item_x0 < ox1 && ox0 < item_x1
+                        }
+                })
+                .map(|other| other.src_top_mon)
+                .min();
+
+            let prev_left_right = items_snapshot
+                .iter()
+                .filter(|other| {
+                    other.src_top_mon < item.src_bottom_mon + 4
+                        && other.src_bottom_mon > item.src_top_mon - 4
+                        && other.src_left_mon + other.src_w <= item.src_left_mon + 4
+                })
+                .map(|other| other.src_left_mon + other.src_w)
+                .max();
+
+            let mut cover_left = (item.src_left_mon - cover_pad_x).max(4);
+            if let Some(ref patch) = item.bg_patch {
+                if patch.left < cover_left {
+                    let min_allowed = item
+                        .text_style
+                        .and_then(|s| s.surface_rect)
+                        .map(|sr| sr.left + 2)
+                        .unwrap_or(4)
+                        .max(4);
+                    cover_left = cover_left.min(patch.left.max(min_allowed));
+                }
+            }
+            if let Some(lr) = prev_left_right {
+                cover_left = cover_left.max(lr + 2).min(item.src_left_mon.max(4));
+            }
+            let cover_right = (item.src_left_mon + src_w + cover_pad_x).min(mon_w - 4);
+
+            let mut cover_top = (item.src_top_mon - cover_pad_y).max(4);
+            if let Some(ab) = prev_above_bottom {
+                cover_top = cover_top.max(ab + 2).min(item.src_top_mon.max(4));
+            }
+            let mut cover_bottom = (item.src_bottom_mon + cover_pad_y).min(mon_h - 4);
+            if let Some(nt) = next_below_top {
+                cover_bottom = cover_bottom.min((nt - 2).max(cover_top));
+            }
+            if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+                let is_tight_pill =
+                    surf.height() <= (src_h as f32 * 2.5) as i32 && surf.bottom - surf.top >= 20;
+                if is_tight_pill && surf.bottom - 1 > cover_top + 14 {
+                    cover_top = cover_top.min(item.src_top_mon);
+                    cover_bottom = cover_bottom.min(surf.bottom - 1).max(cover_top + 1);
+                }
+            }
+
+            let base_w = (cover_right - cover_left).max(1);
+            let base_h = (cover_bottom - cover_top).max(0);
+            let avail_w = (mon_w - cover_left - 4).max(80);
+            let mut probe = item.clone();
+            probe.pos_x = cover_left;
+            let col_limit =
+                compute_inplace_wrap_width(&probe, avail_w, &items_snapshot, source_obstacles)
+                    .min(avail_w)
+                    .max(base_w.min(avail_w));
+            let centered_in_surface = item
+                .text_style
+                .map(|s| s.centered_in_surface)
+                .unwrap_or(false);
+            let surf = item.text_style.and_then(|s| s.surface_rect);
+            let max_room = if centered_in_surface {
+                surf.map(|surf| {
+                    ((surf.width() - 12).max(base_w))
+                        .min(((src_w as f64 * 2.25).round() as i32).max(src_w + 260))
+                        .min(mon_w - 8)
+                })
+                .unwrap_or(col_limit)
+            } else {
+                col_limit
+            };
+            let mut max_allowed_h = next_below_top
+                .map(|nt| (nt - cover_top - 2).max(24))
+                .or_else(|| Some((mon_h - cover_top - 4).max(40)));
+            if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+                if surf.height() <= (src_h as f32 * 2.5) as i32 && surf.bottom - surf.top >= 20 {
+                    let pill_h = (surf.bottom - 1 - cover_top).max(20);
+                    max_allowed_h = Some(max_allowed_h.map(|mh| mh.min(pill_h)).unwrap_or(pill_h));
+                }
+            }
+
+            let inner_base = (base_w - pad_x * 2).max(8);
+            let inner_grow = (max_room - pad_x * 2).max(inner_base);
+            let fit_at = |fs: &mut FontSystem, fpx: f32, inner_w: i32| -> (String, i32) {
+                let wrapped = balanced_wrap_text(fs, &item.trans, fpx, inner_w as f32, font_name);
+                let (_, _, th, _) =
+                    measure_text(fs, &wrapped, fpx, Some(inner_w as f32), font_name);
+                (wrapped, th as i32 + pad_y * 2)
+            };
+
+            let mut wrap_w = base_w;
+            let (mut wrapped_text, mut measured_h) = fit_at(font_system, font_px, inner_base);
+            let is_centered = item
+                .text_style
+                .map(|s| s.centered_in_surface)
+                .unwrap_or(false);
+            if is_centered {
+                let (_, natural_w, _, lines) =
+                    measure_text(font_system, &item.trans, font_px, None, font_name);
+                let natural_w = natural_w as i32;
+                if lines <= 1 && natural_w <= inner_grow {
+                    wrapped_text = item.trans.clone();
+                    measured_h = measure_text(
+                        font_system,
+                        &wrapped_text,
+                        font_px,
+                        Some(inner_grow as f32),
+                        font_name,
+                    )
+                    .2 as i32
+                        + pad_y * 2;
+                    wrap_w = (natural_w + pad_x * 2).max(base_w).min(max_room);
+                }
+            } else if src_h as f32 <= font_px * 2.4 && !item.trans.contains('\n') {
+                let orig_font_px = font_px;
+                let min_single_line_px = (orig_font_px * 0.72).max(13.0);
+                let mut try_px = orig_font_px;
+                loop {
+                    let (_, natural_w, natural_h, lines) =
+                        measure_text(font_system, &item.trans, try_px, None, font_name);
+                    let candidate_h = natural_h as i32 + pad_y * 2;
+                    let fits_max_h = max_allowed_h.map(|mh| candidate_h <= mh).unwrap_or(true);
+                    if lines <= 1 && natural_w as i32 <= inner_grow && fits_max_h {
+                        font_px = try_px;
+                        wrapped_text = item.trans.clone();
+                        measured_h = candidate_h;
+                        wrap_w = (natural_w as i32 + pad_x * 2).max(base_w).min(col_limit);
+                        break;
+                    }
+                    if try_px <= min_single_line_px + 0.25 {
+                        break;
+                    }
+                    try_px = (try_px * 0.92).max(min_single_line_px);
+                }
+            }
+            if base_h > 0 && wrap_w == base_w {
+                while measured_h > base_h && font_px > 14.0 {
+                    font_px = (font_px * 0.9).max(14.0);
+                    let (wt, mh) = fit_at(font_system, font_px, inner_base);
+                    wrapped_text = wt;
+                    measured_h = mh;
+                }
+                if measured_h > base_h && inner_grow > inner_base {
+                    let (wt, mh) = fit_at(font_system, font_px, inner_grow);
+                    if mh < measured_h {
+                        wrapped_text = wt;
+                        wrap_w = max_room;
+                    }
+                }
+            }
+            if let Some(max_h) = max_allowed_h {
+                let active_inner = (wrap_w - pad_x * 2).max(8);
+                while measured_h > max_h && font_px > 12.0 {
+                    font_px = (font_px * 0.9).max(12.0);
+                    let (wt, mh) = fit_at(font_system, font_px, active_inner);
+                    wrapped_text = wt;
+                    measured_h = mh;
+                }
+                if measured_h > max_h && inner_grow > active_inner {
+                    let (wt, mh) = fit_at(font_system, font_px, inner_grow);
+                    if mh < measured_h {
+                        wrapped_text = wt;
+                        wrap_w = max_room;
+                    }
+                }
+            }
+
+            let (_, actual_tw, actual_th, _) = measure_text(
+                font_system,
+                &wrapped_text,
+                font_px,
+                Some((wrap_w - pad_x * 2).max(8) as f32),
+                font_name,
+            );
+            let mut render_w = (actual_tw.ceil() as i32 + pad_x * 2)
+                .max(base_w)
+                .min(max_room);
+            let mut label_h = (actual_th.ceil() as i32 + pad_y * 2).max(base_h);
+            if let Some(max_h) = max_allowed_h {
+                label_h = label_h.min(max_h);
+            }
+            let centered_left = if centered_in_surface {
+                if let Some(surf) = surf {
+                    let centered_x = ((surf.left + surf.right - render_w) / 2).clamp(
+                        surf.left + 2,
+                        (surf.right - 2 - render_w).max(surf.left + 2),
+                    );
+                    let src_left = item.src_left_mon - 2;
+                    let src_right = item.src_left_mon + src_w + 2;
+                    if centered_x > src_left || centered_x + render_w < src_right {
+                        let left = centered_x.min(src_left);
+                        let right = (centered_x + render_w).max(src_right);
+                        render_w = (right - left).min(max_room);
+                        Some(left)
+                    } else {
+                        Some(centered_x)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(surf) = surf {
+                let is_tight_pill =
+                    surf.height() <= (src_h as f32 * 2.5) as i32 && surf.bottom - surf.top >= 20;
+                if is_tight_pill {
+                    cover_top = cover_top.min(item.src_top_mon);
+                    label_h = label_h.min((surf.bottom - 1 - cover_top).max(20));
+                }
+            }
+            item.est_height = label_h;
+            item.actual_w = render_w;
+            item.pos_x = centered_left
+                .unwrap_or(cover_left)
+                .clamp(4, (mon_w - render_w - 4).max(4));
+            item.pos_y = cover_top.clamp(4, (mon_h - label_h - 4).max(4));
+            resolved_fonts.push(font_px);
+            resolved_texts.push(wrapped_text);
+        } else {
+            let (_, nat_w, nat_h, _) =
+                measure_text(font_system, &item.trans, font_px, None, font_name);
+            let avail_w = (mon_w - item.pos_x - 10).max(80);
+            let rw = avail_w.min(item.max_width.max(nat_w as i32 + 6));
+            let measured_h = if (nat_w as i32 + 6) > avail_w {
+                let (_, _, wrap_h, _) = measure_text(
+                    font_system,
+                    &item.trans,
+                    font_px,
+                    Some((rw - 4).max(40) as f32),
+                    font_name,
+                );
+                wrap_h as i32 + 2
+            } else {
+                nat_h as i32 + 2
+            };
+            let label_h = item.est_height.max(measured_h);
+            item.est_height = label_h;
+            item.actual_w = rw;
+            item.pos_x = item.pos_x.clamp(4, (mon_w - rw - 4).max(4));
+            let above_y = item.src_top_mon - label_h - 5;
+            item.pos_y = if above_y >= 8 {
+                above_y.clamp(4, (mon_h - label_h - 8).max(4))
+            } else {
+                (item.src_bottom_mon + 5).clamp(4, (mon_h - label_h - 8).max(4))
+            };
+            resolved_fonts.push(font_px);
+            resolved_texts.push(item.trans.clone());
+        }
+    }
+
+    match style {
+        OverlayStyle::Above => {
+            resolve_subtitle_collisions(items, mon_h, source_obstacles, false);
+        }
+        OverlayStyle::Inplace => {
+            resolve_subtitle_collisions(items, mon_h, &[], true);
+        }
+    }
+
+    let mut prepared = Vec::with_capacity(items.len());
+    let mut masks = Vec::with_capacity(items.len());
+    for ((item, font_px), text) in items
+        .iter()
+        .zip(resolved_fonts.into_iter())
+        .zip(resolved_texts.into_iter())
+    {
+        prepared.push(PreparedDraw {
+            x: item.pos_x,
+            y: item.pos_y,
+            w: item.actual_w,
+            h: item.est_height,
+            font_size: font_px,
+            text,
+            style,
+            bg_patch: item.bg_patch.clone(),
+            bg_rgba: item.bg_rgba,
+            bg_gradient: item.bg_gradient,
+            text_style: item.text_style,
+        });
+        let mut mask = Rect::from_xywh(item.pos_x, item.pos_y, item.actual_w, item.est_height);
+        if let Some(patch) = &item.bg_patch {
+            mask = Rect {
+                left: mask.left.min(patch.left),
+                top: mask.top.min(patch.top),
+                right: mask.right.max(patch.left + patch.width as i32),
+                bottom: mask.bottom.max(patch.top + patch.height as i32),
+            };
+        }
+        masks.push(Rect {
+            left: mask.left - scan_offset.0,
+            top: mask.top - scan_offset.1,
+            right: mask.right - scan_offset.0,
+            bottom: mask.bottom - scan_offset.1,
+        });
+    }
+
+    (prepared, masks)
+}
+
 impl CompositorHandler for WaylandApp {
     fn scale_factor_changed(
         &mut self,
@@ -313,44 +1051,67 @@ impl CompositorHandler for WaylandApp {
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
         _new_factor: i32,
-    ) {}
+    ) {
+    }
     fn transform_changed(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
         _new_transform: wl_output::Transform,
-    ) {}
+    ) {
+    }
     fn frame(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
         _time: u32,
-    ) {}
+    ) {
+    }
     fn surface_enter(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
         _output: &wl_output::WlOutput,
-    ) {}
+    ) {
+    }
     fn surface_leave(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
         _output: &wl_output::WlOutput,
-    ) {}
+    ) {
+    }
 }
 
 impl OutputHandler for WaylandApp {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
-    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl LayerShellHandler for WaylandApp {
@@ -369,6 +1130,8 @@ impl LayerShellHandler for WaylandApp {
                 self.width = configure.new_size.0;
                 self.height = configure.new_size.1;
                 self.pool = None;
+                self.pixmap = None;
+                self.last_dirty_rect = None;
             }
         }
         self.configured = true;
@@ -446,6 +1209,8 @@ impl WaylandLayerOverlay {
             _layer_shell: layer_shell,
             layer,
             pool: None,
+            pixmap: None,
+            last_dirty_rect: None,
             configured: false,
             width: mon_w,
             height: mon_h,
@@ -469,8 +1234,12 @@ impl WaylandLayerOverlay {
             let _ = event_queue.dispatch_pending(&mut app);
             let _ = conn.flush();
 
-            match rx.recv_timeout(Duration::from_millis(20)) {
+            match rx.recv_timeout(Duration::from_millis(4)) {
                 Ok(OverlayCmd::Render { items, ack }) => {
+                    if app.current_items == items {
+                        let _ = ack.send(());
+                        continue;
+                    }
                     app.current_items = items;
                     app.draw_current();
                     let _ = conn.flush();
@@ -478,6 +1247,10 @@ impl WaylandLayerOverlay {
                     let _ = ack.send(());
                 }
                 Ok(OverlayCmd::SetVisible { visible, ack }) => {
+                    if app.visible == visible {
+                        let _ = ack.send(());
+                        continue;
+                    }
                     app.visible = visible;
                     app.draw_current();
                     let _ = conn.flush();
@@ -508,122 +1281,16 @@ impl OverlayRenderer for WaylandLayerOverlay {
         style: OverlayStyle,
         scan_offset: (i32, i32),
     ) -> Result<Vec<Rect>> {
-        let items_snapshot = items.to_vec();
-        for item in items.iter_mut() {
-            let font_px = self.appearance.scaled_font_px(item.font_size);
-            let font_name = self.appearance.font_family.as_deref();
-            let (_, nat_w, nat_h) =
-                measure_text(&mut self.font_system, &item.trans, font_px, None, font_name);
-            let avail_w = (self.mon_w - item.pos_x - 10).max(80);
-            let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
-
-            let (render_w, measured_h) = if style == OverlayStyle::Inplace {
-                let col_limit =
-                    compute_inplace_wrap_width(item, avail_w, &items_snapshot, source_obstacles);
-                let target_min_w = if item.src_w > 0 {
-                    col_limit.min(item.src_w + 6)
-                } else {
-                    0
-                };
-                if (nat_w as i32 + 14) > col_limit {
-                    let (_, _, wrap_h) = measure_text(
-                        &mut self.font_system,
-                        &item.trans,
-                        font_px,
-                        Some((col_limit - 12).max(40) as f32),
-                        font_name,
-                    );
-                    (col_limit, wrap_h as i32 + 6)
-                } else {
-                    (
-                        avail_w.min(target_min_w.max(nat_w as i32 + 14)),
-                        nat_h as i32 + 6,
-                    )
-                }
-            } else {
-                let rw = avail_w.min(item.max_width.max(nat_w as i32 + 6));
-                if (nat_w as i32 + 6) > avail_w {
-                    let (_, _, wrap_h) = measure_text(
-                        &mut self.font_system,
-                        &item.trans,
-                        font_px,
-                        Some((rw - 4).max(40) as f32),
-                        font_name,
-                    );
-                    (rw, wrap_h as i32 + 2)
-                } else {
-                    (rw, nat_h as i32 + 2)
-                }
-            };
-
-            let label_h = if style == OverlayStyle::Inplace {
-                let item_x0 = item.src_left_mon;
-                let item_x1 = item_x0 + item.src_w.max(render_w);
-                let next_below_top = items_snapshot
-                    .iter()
-                    .filter(|other| {
-                        other.src_top_mon > item.src_top_mon + 8 && {
-                            let ox0 = other.src_left_mon;
-                            let ox1 = ox0 + other.src_w.max(other.max_width);
-                            item_x0 < ox1 && ox0 < item_x1
-                        }
-                    })
-                    .map(|other| other.src_top_mon)
-                    .min();
-
-                let mut effective_src_h = src_h.min(measured_h + 24);
-                if let Some(next_top) = next_below_top {
-                    effective_src_h = effective_src_h.min((next_top - item.src_top_mon - 3).max(0));
-                }
-                measured_h.max(effective_src_h)
-            } else {
-                item.est_height.max(measured_h)
-            };
-            item.est_height = label_h;
-            item.actual_w = render_w;
-            item.pos_x = item.pos_x.clamp(4, (self.mon_w - render_w - 4).max(4));
-
-            if style == OverlayStyle::Above {
-                let above_y = item.src_top_mon - label_h - 5;
-                item.pos_y = if above_y >= 8 {
-                    above_y.clamp(4, (self.mon_h - label_h - 8).max(4))
-                } else {
-                    (item.src_bottom_mon + 5).clamp(4, (self.mon_h - label_h - 8).max(4))
-                };
-            } else {
-                item.pos_y = item.src_top_mon.clamp(4, (self.mon_h - label_h - 8).max(4));
-            }
-        }
-
-        match style {
-            OverlayStyle::Above => {
-                resolve_subtitle_collisions(items, self.mon_h, source_obstacles, false);
-            }
-            OverlayStyle::Inplace => {
-                resolve_subtitle_collisions(items, self.mon_h, &[], true);
-            }
-        }
-
-        let mut prepared = Vec::with_capacity(items.len());
-        let mut masks = Vec::with_capacity(items.len());
-        for item in items.iter() {
-            prepared.push(PreparedDraw {
-                x: item.pos_x,
-                y: item.pos_y,
-                w: item.actual_w,
-                h: item.est_height,
-                font_size: self.appearance.scaled_font_px(item.font_size),
-                text: item.trans.clone(),
-                style,
-                bg_rgba: item.bg_rgba,
-            });
-            masks.push(Rect::from_xywh(
-                item.pos_x - scan_offset.0,
-                item.pos_y - scan_offset.1,
-                item.actual_w,
-                item.est_height,
-            ));
-        }
+        let (prepared, masks) = prepare_draw_items(
+            items,
+            source_obstacles,
+            style,
+            scan_offset,
+            self.mon_w,
+            self.mon_h,
+            &mut self.font_system,
+            &self.appearance,
+        );
 
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let _ = self.tx.send(OverlayCmd::Render {
@@ -665,16 +1332,876 @@ mod tests {
     use waytrans_core::ContrastMode;
 
     #[test]
+    fn multi_vn_background_patch_renders_seamlessly_across_game_styles() {
+        use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
+        use waytrans_core::Frame;
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+        let out_dir = std::env::var("WAYTRANS_RENDER_OUT_DIR").ok();
+        let mut metric_rows = Vec::new();
+        let names = [
+            "01_translucent_glass.png",
+            "02_pastel_vn.png",
+            "03_parchment_jrpg.png",
+            "04_nvl_busy_cg.png",
+            "05_scifi_tech.png",
+        ];
+        for (scene, name) in names.iter().enumerate() {
+            let (w, h) = (1000u32, 340u32);
+            let mut rgb = vec![0u8; (w * h * 3) as usize];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let t = y as u8;
+                    let mut c = match scene {
+                        0 => [
+                            235u8.saturating_sub(t / 2),
+                            100u8.saturating_add(t / 3),
+                            105u8.saturating_add(t / 4),
+                        ],
+                        1 => [
+                            250,
+                            218u8.saturating_add(t / 8),
+                            231u8.saturating_add(t / 10),
+                        ],
+                        2 => [196 + (x % 8) as u8, 165 + (x % 5) as u8, 121],
+                        3 => [
+                            ((220usize.saturating_sub(y / 2)).min(230)) as u8,
+                            112u8.saturating_add(t / 4),
+                            150u8.saturating_add(t / 5),
+                        ],
+                        _ => [6, 35, 48],
+                    };
+                    if scene == 0 && y > 90 && (x / 80) % 3 != 1 {
+                        c = [38, 45, 74];
+                    }
+                    if scene == 3 && (478..522).contains(&x) {
+                        c = [176, 24, 38];
+                    }
+                    if scene == 4 && y % 4 < 2 {
+                        c = [6, 31, 44];
+                    }
+                    let i = (y * w as usize + x) * 3;
+                    rgb[i..i + 3].copy_from_slice(&c);
+                }
+            }
+            let rect = Rect::from_xywh(42, 72, 916, 216);
+            let mut frame = Frame::new(w, h, rgb);
+            for y in rect.top as usize..rect.bottom as usize {
+                for x in rect.left as usize..rect.right as usize {
+                    let i = (y * w as usize + x) * 3;
+                    let fill = match scene {
+                        0 => [8, 16, 48],
+                        1 => [255, 229 + (y % 18) as u8 / 6, 239],
+                        2 => {
+                            let fiber = ((x as f32 * 0.035).sin() * 3.0) as i16;
+                            [226u8.saturating_add_signed(fiber as i8), 207, 166]
+                        }
+                        4 => [5, 38, 54],
+                        _ => [0, 0, 0],
+                    };
+                    if scene != 3 {
+                        let alpha = if scene == 0 { 158u32 } else { 255 };
+                        for c in 0..3 {
+                            frame.rgb[i + c] = ((fill[c] as u32 * alpha
+                                + frame.rgb[i + c] as u32 * (255 - alpha)
+                                + 127)
+                                / 255) as u8;
+                        }
+                    }
+                }
+            }
+            let tab_color = match scene {
+                0 => [8, 16, 48],
+                1 => [213, 125, 159],
+                2 => [153, 91, 47],
+                3 => [176, 24, 38],
+                _ => [15, 138, 163],
+            };
+            for y in rect.top as usize - 28..rect.top as usize {
+                for x in 68..260usize {
+                    let i = (y * w as usize + x) * 3;
+                    frame.rgb[i..i + 3].copy_from_slice(&tab_color);
+                }
+            }
+            for (line, text) in [
+                "The evening light fades across the quiet town.",
+                "Somewhere beyond the rooftops, a familiar voice calls.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = 118 + line as i32 * 76;
+                if scene == 0 {
+                    for py in (y - 24).max(0)..(y + 43).min(h as i32) {
+                        for px in rect.left..rect.right {
+                            let i = (py as usize * w as usize + px as usize) * 3;
+                            for c in 0..3 {
+                                frame.rgb[i + c] = ((frame.rgb[i + c] as u16 * 38) / 100) as u8;
+                            }
+                        }
+                    }
+                }
+                let mut buf = Buffer::new(&mut font_system, Metrics::new(30.0, 39.0));
+                buf.set_size(&mut font_system, Some(900.0), None);
+                buf.set_text(
+                    &mut font_system,
+                    text,
+                    Attrs::new().weight(Weight::SEMIBOLD),
+                    Shaping::Advanced,
+                );
+                buf.shape_until_scroll(&mut font_system, false);
+                let mut glyphs = Pixmap::new(w, h).unwrap();
+                let ink_color = match scene {
+                    1 => TextColor::rgb(74, 29, 66),
+                    2 => TextColor::rgb(79, 48, 27),
+                    4 if line == 1 => TextColor::rgb(255, 222, 82),
+                    4 => TextColor::rgb(92, 235, 248),
+                    _ => TextColor::rgb(250, 250, 246),
+                };
+                for (dx, dy) in [(-2, 0), (2, 0), (0, -2), (0, 2)] {
+                    render_text_glyphs(
+                        &mut glyphs,
+                        &mut font_system,
+                        &mut swash_cache,
+                        &buf,
+                        68 + dx,
+                        y + dy,
+                        TextColor::rgb(18, 15, 25),
+                    );
+                }
+                render_text_glyphs(
+                    &mut glyphs,
+                    &mut font_system,
+                    &mut swash_cache,
+                    &buf,
+                    68,
+                    y,
+                    ink_color,
+                );
+                for (i, px) in glyphs.pixels().iter().enumerate() {
+                    if px.alpha() > 0 {
+                        let a = px.alpha() as u32;
+                        for c in 0..3 {
+                            let channel = [px.red(), px.green(), px.blue()][c] as u32;
+                            frame.rgb[i * 3 + c] = (channel
+                                + (frame.rgb[i * 3 + c] as u32 * (255 - a) + 127) / 255)
+                                .min(255) as u8;
+                        }
+                    }
+                }
+            }
+            let patch = sample_background_patch(&frame, rect).expect("synthetic scene patch");
+            let covered = (rect.top..rect.bottom)
+                .flat_map(|y| (rect.left..rect.right).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    if x < patch.left
+                        || y < patch.top
+                        || x >= patch.left + patch.width as i32
+                        || y >= patch.top + patch.height as i32
+                    {
+                        false
+                    } else {
+                        let i = (y - patch.top) as usize * patch.width as usize
+                            + (x - patch.left) as usize;
+                        patch.mask[i] > 0
+                    }
+                })
+                .count();
+            let coverage = covered as f32 / (rect.width() as usize * rect.height() as usize) as f32;
+            assert!(
+                coverage < 0.88,
+                "{name} source block mask coverage {coverage:.3}"
+            );
+            let mut feather_diffs = Vec::new();
+            let mut ghost_max = 0u8;
+            for y in 0..patch.height as usize {
+                for x in 0..patch.width as usize {
+                    let i = y * patch.width as usize + x;
+                    let fx = patch.left as usize + x;
+                    let fy = patch.top as usize + y;
+                    let src = [
+                        frame.rgb[(fy * w as usize + fx) * 3],
+                        frame.rgb[(fy * w as usize + fx) * 3 + 1],
+                        frame.rgb[(fy * w as usize + fx) * 3 + 2],
+                    ];
+                    if patch.mask[i] > 0 && patch.mask[i] < 255 {
+                        for c in 0..3 {
+                            feather_diffs.push(src[c].abs_diff(patch.rgb[i * 3 + c]));
+                        }
+                    }
+                    if patch.mask[i] == 255 {
+                        for c in 0..3 {
+                            let core = ((patch.rgb[i * 3 + c] as u32 * 254 + src[c] as u32 + 127)
+                                / 255) as u8;
+                            ghost_max = ghost_max.max(core.abs_diff(patch.rgb[i * 3 + c]));
+                        }
+                    }
+                }
+            }
+            feather_diffs.sort_unstable();
+            let p95 = feather_diffs
+                .get((feather_diffs.len().saturating_sub(1) * 95) / 100)
+                .copied()
+                .unwrap_or(0);
+            assert!(p95 <= 2, "{name} feather p95 ΔRGB {p95}");
+            assert!(ghost_max <= 2, "{name} opaque-core ghost ΔRGB {ghost_max}");
+            let mut composite = frame_to_pixmap(&frame);
+            for py in 0..patch.height as usize {
+                for px in 0..patch.width as usize {
+                    let i = py * patch.width as usize + px;
+                    let a = (patch.mask[i] as u32 * 254 + 127) / 255;
+                    if a == 0 {
+                        continue;
+                    }
+                    let x = (patch.left + px as i32) as usize;
+                    let y = (patch.top + py as i32) as usize;
+                    let dst = &mut composite.pixels_mut()[y * w as usize + x];
+                    *dst = PremultipliedColorU8::from_rgba(
+                        ((patch.rgb[i * 3] as u32 * a + dst.red() as u32 * (255 - a) + 127) / 255)
+                            as u8,
+                        ((patch.rgb[i * 3 + 1] as u32 * a + dst.green() as u32 * (255 - a) + 127)
+                            / 255) as u8,
+                        ((patch.rgb[i * 3 + 2] as u32 * a + dst.blue() as u32 * (255 - a) + 127)
+                            / 255) as u8,
+                        255,
+                    )
+                    .unwrap();
+                }
+            }
+            if scene == 3 {
+                for y in 180..190 {
+                    for x in 486..514 {
+                        let p = composite.pixels()[y * w as usize + x];
+                        assert!(
+                            p.red() > 110 && p.green() < 60,
+                            "torii pillar was erased at {x},{y}: {:?}",
+                            [p.red(), p.green(), p.blue()]
+                        );
+                    }
+                }
+            }
+            let text_style = sample_text_block_style(&frame, rect);
+            let item = PreparedDraw {
+                bg_patch: Some(std::sync::Arc::new(patch.clone())),
+                x: rect.left,
+                y: rect.top,
+                w: rect.width(),
+                h: rect.height(),
+                font_size: 28.0,
+                text: "The evening light fades across the quiet town.\nSomewhere beyond the rooftops, a familiar voice calls.".into(),
+                style: OverlayStyle::Inplace,
+                bg_rgba: text_style.map(|s| [s.bg_rgba[0], s.bg_rgba[1], s.bg_rgba[2], waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA]),
+                bg_gradient: text_style.and_then(|s| s.bg_gradient),
+                text_style,
+            };
+            let mut overlay = Pixmap::new(w, h).unwrap();
+            render_item_to_pixmap(
+                &mut overlay,
+                &mut font_system,
+                &mut swash_cache,
+                &item,
+                &appearance,
+            );
+            let before = frame_to_pixmap(&frame);
+            let mut final_img = before.clone();
+            for (dst, src) in final_img.pixels_mut().iter_mut().zip(overlay.pixels()) {
+                let sa = src.alpha() as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let inv = 255 - sa;
+                *dst = PremultipliedColorU8::from_rgba(
+                    (src.red() as u32 + (dst.red() as u32 * inv + 127) / 255).min(255) as u8,
+                    (src.green() as u32 + (dst.green() as u32 * inv + 127) / 255).min(255) as u8,
+                    (src.blue() as u32 + (dst.blue() as u32 * inv + 127) / 255).min(255) as u8,
+                    255,
+                )
+                .unwrap();
+            }
+            metric_rows.push(format!(
+                "{name} | {}x{} | coverage={coverage:.3} | seam-p95={p95} | ghost-max={ghost_max}",
+                patch.width, patch.height
+            ));
+            if let Some(dir) = &out_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let mut stacked = Pixmap::new(w, h * 2).unwrap();
+                stacked.pixels_mut()[..(w * h) as usize].copy_from_slice(before.pixels());
+                stacked.pixels_mut()[(w * h) as usize..].copy_from_slice(final_img.pixels());
+                let _ = stacked.save_png(std::path::PathBuf::from(dir).join(name));
+            }
+        }
+        let fixture_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests")
+            .join("fixtures");
+        let fixtures = [
+            ("dialogue_banner.png", "06_p4g_dialogue_banner.png", vec![(73,125,356,177,"Yosuke Hanamura"),(93,200,845,341,"Tomorrow's Sunday, so let's all meet up at Junes first thing in the morning!")]),
+            ("dialogue_variety_show.png", "07_p4g_variety_show.png", vec![(44,62,260,110,"Yosuke Hanamura"),(56,124,875,248,"And it's like some kind of variety show...\nWhat is this, were the earlier ones like this too?")]),
+            ("choices_first_selected_sub.png", "08_p4g_choices_first.png", vec![(90,145,520,210,"Check in my room"),(90,225,450,290,"Don't go back yet"),(100,440,1020,520,"> Shall we watch the Midnight Channel?")]),
+            ("choices_second_selected.png", "09_p4g_choices_second.png", vec![(110,520,540,595,"Check in my room"),(110,610,470,680,"Don't go back yet"),(120,830,1040,910,"> Shall we watch the Midnight Channel?")]),
+        ];
+        for (fixture, output, blocks) in fixtures {
+            let path = fixture_dir.join(fixture);
+            let Ok(before) = Pixmap::load_png(&path) else {
+                continue;
+            };
+            let (w, h) = (before.width(), before.height());
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for px in before.pixels() {
+                rgb.extend_from_slice(&[px.red(), px.green(), px.blue()]);
+            }
+            let frame = waytrans_core::Frame::new(w, h, rgb);
+            let mut overlay = Pixmap::new(w, h).unwrap();
+            for (left, top, right, bottom, text) in blocks {
+                let rect = Rect::from_xywh(left, top, right - left, bottom - top);
+                let patch = sample_background_patch(&frame, rect).expect("P4G source patch");
+                let mut feather_diffs = Vec::new();
+                let mut ghost_max = 0u8;
+                for py in 0..patch.height as usize {
+                    for px in 0..patch.width as usize {
+                        let i = py * patch.width as usize + px;
+                        let x = (patch.left + px as i32) as usize;
+                        let y = (patch.top + py as i32) as usize;
+                        let si = (y * w as usize + x) * 3;
+                        if patch.mask[i] > 0 && patch.mask[i] < 255 {
+                            for c in 0..3 {
+                                feather_diffs
+                                    .push(frame.rgb[si + c].abs_diff(patch.rgb[i * 3 + c]));
+                            }
+                        }
+                        if patch.mask[i] == 255 {
+                            for c in 0..3 {
+                                let composite = ((patch.rgb[i * 3 + c] as u32 * 254
+                                    + frame.rgb[si + c] as u32
+                                    + 127)
+                                    / 255) as u8;
+                                ghost_max = ghost_max.max(composite.abs_diff(patch.rgb[i * 3 + c]));
+                            }
+                        }
+                    }
+                }
+                feather_diffs.sort_unstable();
+                let p95 = feather_diffs
+                    .get((feather_diffs.len().saturating_sub(1) * 95) / 100)
+                    .copied()
+                    .unwrap_or(0);
+                assert!(p95 <= 2, "{output} feather p95 ΔRGB {p95}");
+                assert!(
+                    ghost_max <= 2,
+                    "{output} opaque-core ghost ΔRGB {ghost_max}"
+                );
+                let text_style = sample_text_block_style(&frame, rect);
+                let covered = (rect.top..rect.bottom)
+                    .flat_map(|y| (rect.left..rect.right).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        if x < patch.left
+                            || y < patch.top
+                            || x >= patch.left + patch.width as i32
+                            || y >= patch.top + patch.height as i32
+                        {
+                            return false;
+                        }
+                        patch.mask[(y - patch.top) as usize * patch.width as usize
+                            + (x - patch.left) as usize]
+                            > 0
+                    })
+                    .count();
+                let coverage =
+                    covered as f32 / (rect.width() as usize * rect.height() as usize) as f32;
+                let max_cov = if rect.height() >= 90 { 0.88 } else { 0.96 };
+                assert!(
+                    coverage < max_cov,
+                    "{output} source block mask coverage={coverage:.3}"
+                );
+                metric_rows.push(format!("{output} | {}x{} | coverage={coverage:.3} | seam-p95={p95} | ghost-max={ghost_max}", patch.width, patch.height));
+                let est_font = if text.contains('\n') || text.len() > 42 {
+                    ((rect.height() as f32 * 0.25).clamp(20.0, 32.0)).round()
+                } else {
+                    ((rect.height() as f32 * 0.52).clamp(20.0, 34.0)).round()
+                };
+                let item = PreparedDraw {
+                    bg_patch: Some(std::sync::Arc::new(patch)),
+                    x: rect.left,
+                    y: rect.top,
+                    w: rect.width(),
+                    h: rect.height(),
+                    font_size: est_font,
+                    text: text.into(),
+                    style: OverlayStyle::Inplace,
+                    bg_rgba: text_style.map(|s| [s.bg_rgba[0], s.bg_rgba[1], s.bg_rgba[2], waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA]),
+                    bg_gradient: text_style.and_then(|s| s.bg_gradient),
+                    text_style,
+                };
+                render_item_to_pixmap(
+                    &mut overlay,
+                    &mut font_system,
+                    &mut swash_cache,
+                    &item,
+                    &appearance,
+                );
+            }
+            let mut stacked = Pixmap::new(w, h * 2).unwrap();
+            for y in 0..h as usize {
+                stacked.pixels_mut()[y * w as usize..(y + 1) * w as usize]
+                    .copy_from_slice(&before.pixels()[y * w as usize..(y + 1) * w as usize]);
+                for x in 0..w as usize {
+                    let src = overlay.pixels()[y * w as usize + x];
+                    let dst = before.pixels()[y * w as usize + x];
+                    let inv = 255 - src.alpha() as u32;
+                    stacked.pixels_mut()[(y + h as usize) * w as usize + x] =
+                        PremultipliedColorU8::from_rgba(
+                            (src.red() as u32 + (dst.red() as u32 * inv + 127) / 255).min(255)
+                                as u8,
+                            (src.green() as u32 + (dst.green() as u32 * inv + 127) / 255).min(255)
+                                as u8,
+                            (src.blue() as u32 + (dst.blue() as u32 * inv + 127) / 255).min(255)
+                                as u8,
+                            255,
+                        )
+                        .unwrap();
+                }
+            }
+            if let Some(dir) = &out_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = stacked.save_png(std::path::PathBuf::from(dir).join(output));
+            }
+        }
+        eprintln!(
+            "scene | patch | coverage | render\n{}",
+            metric_rows.join("\n")
+        );
+    }
+
+    fn frame_to_pixmap(frame: &waytrans_core::Frame) -> Pixmap {
+        let mut pixmap = Pixmap::new(frame.width, frame.height).unwrap();
+        for (dst, rgb) in pixmap
+            .pixels_mut()
+            .iter_mut()
+            .zip(frame.rgb.chunks_exact(3))
+        {
+            *dst = PremultipliedColorU8::from_rgba(rgb[0], rgb[1], rgb[2], 255).unwrap();
+        }
+        pixmap
+    }
+
+    #[test]
+    fn tight_pill_clamps_overshooting_ocr_bottom() {
+        let mut item = OverlayItem {
+            pos_x: 80,
+            pos_y: 70,
+            font_size: 22,
+            max_width: 100,
+            est_height: 68,
+            actual_w: 100,
+            trans: "Choice label".into(),
+            src_left_mon: 80,
+            src_w: 100,
+            src_top_mon: 70,
+            src_bottom_mon: 128,
+            bg_patch: None,
+            bg_rgba: Some([30, 80, 180, 255]),
+            bg_gradient: None,
+            text_style: Some(waytrans_core::TextBlockStyle {
+                bg_rgba: [30, 80, 180, 255],
+                bg_gradient: None,
+                fg_rgb: Some([255, 255, 255]),
+                outline_rgba: None,
+                surface_rect: Some(Rect {
+                    left: 60,
+                    top: 55,
+                    right: 200,
+                    bottom: 120,
+                }),
+                centered_in_surface: false,
+                busy_background: false,
+            }),
+        };
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+        let (prepared, _) = prepare_draw_items(
+            std::slice::from_mut(&mut item),
+            &[],
+            OverlayStyle::Inplace,
+            (0, 0),
+            300,
+            200,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        assert!(prepared[0].y >= 56);
+        assert!(prepared[0].y + prepared[0].h <= 119);
+    }
+
+    #[test]
+    fn dialogue_banner_inplace_layout_stays_tight_covers_source_and_balances_wrap() {
+        use std::path::PathBuf;
+        use waytrans_core::diff::{
+            sample_background_patch, sample_local_background_gradient,
+            sample_local_background_rgba, sample_text_block_style,
+        };
+        use waytrans_core::layout::compute_smart_placement;
+        use waytrans_core::types::DialogueBlock;
+        use waytrans_core::Frame;
+
+        let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests")
+            .join("fixtures");
+        let banner_path = fixtures_dir.join("dialogue_banner.png");
+        if !banner_path.exists() {
+            eprintln!("Skipping missing local fixture: {}", banner_path.display());
+            return;
+        }
+        let pm = Pixmap::load_png(&banner_path).expect("open dialogue_banner fixture");
+        let (w, h) = (pm.width(), pm.height());
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in pm.pixels() {
+            rgb.push(px.red());
+            rgb.push(px.green());
+            rgb.push(px.blue());
+        }
+        let frame = Frame::new(w, h, rgb);
+        let dialogue_translation =
+            "Tomorrow's Sunday, so let's all meet up at Junes first thing in the morning!";
+        let specs = [
+            ("花村陽介", 73, 125, 356, 177, 52, "Yosuke Hanamura"),
+            (
+                "明日は日曜だし、朝イチで、ジュネスに集合な!",
+                93,
+                200,
+                845,
+                341,
+                71,
+                dialogue_translation,
+            ),
+        ];
+        let mut items = Vec::new();
+        for (label, left, top, right, bottom, line_height, trans) in specs {
+            let block = DialogueBlock {
+                lines: Vec::new(),
+                left,
+                top,
+                right,
+                bottom,
+                combined_text: label.to_string(),
+                avg_line_height: line_height,
+            };
+            let (pos_x, pos_y, font_size, max_w, est_h) = compute_smart_placement(
+                &block,
+                trans,
+                w as i32,
+                h as i32,
+                (0, 0),
+                OverlayStyle::Inplace,
+            );
+            let rect = Rect::from_xywh(left, top, right - left, bottom - top);
+            items.push(OverlayItem {
+                pos_x,
+                pos_y,
+                font_size,
+                max_width: max_w,
+                est_height: est_h,
+                actual_w: max_w,
+                trans: trans.to_string(),
+                src_left_mon: left,
+                src_w: right - left,
+                src_top_mon: top,
+                src_bottom_mon: bottom,
+                bg_patch: sample_background_patch(&frame, rect).map(std::sync::Arc::new),
+                bg_rgba: sample_local_background_rgba(&frame, rect).map(|mut c| {
+                    c[3] = waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
+                    c
+                }),
+                bg_gradient: sample_local_background_gradient(&frame, rect),
+                text_style: sample_text_block_style(&frame, rect),
+            });
+        }
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+        let (prepared, masks) = prepare_draw_items(
+            &mut items,
+            &[],
+            OverlayStyle::Inplace,
+            (0, 0),
+            w as i32,
+            h as i32,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(masks.len(), 2);
+        for (p, item) in prepared.iter().zip(items.iter()) {
+            let src_left = item.src_left_mon;
+            let src_top = item.src_top_mon;
+            let src_right = src_left + item.src_w;
+            let src_bottom = item.src_bottom_mon;
+            assert!(
+                p.x <= src_left
+                    && p.y <= src_top
+                    && p.x + p.w >= src_right
+                    && p.y + p.h >= src_bottom,
+                "patch {:?} must cover source rect {:?}",
+                (p.x, p.y, p.w, p.h),
+                (src_left, src_top, src_right, src_bottom)
+            );
+            assert!(
+                src_left - p.x >= waytrans_core::layout::inplace_bleed_x(src_bottom - src_top)
+                    && src_top - p.y
+                        >= waytrans_core::layout::inplace_bleed_y(src_bottom - src_top)
+                    && p.x + p.w - src_right
+                        >= waytrans_core::layout::inplace_bleed_x(src_bottom - src_top)
+                    && p.y + p.h - src_bottom
+                        >= waytrans_core::layout::inplace_bleed_y(src_bottom - src_top),
+                "patch {:?} must keep the configured bleed around source rect",
+                (p.x, p.y, p.w, p.h)
+            );
+            let width_ratio = p.w as f32 / item.src_w.max(1) as f32;
+            assert!(
+                width_ratio <= 1.15,
+                "inplace patch width ratio {width_ratio:.3} exceeds 1.15 for {:?}",
+                p.text
+            );
+        }
+        let dialogue = &prepared[1];
+        let lines: Vec<&str> = dialogue.text.lines().collect();
+        assert!(
+            lines.len() >= 2,
+            "long dialogue translation must wrap across multiple lines: {:?}",
+            dialogue.text
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .flat_map(|line| line.split_whitespace())
+                .collect::<Vec<_>>(),
+            dialogue_translation.split_whitespace().collect::<Vec<_>>()
+        );
+        let font_name = appearance.font_family.as_deref();
+        let widths: Vec<f32> = lines
+            .iter()
+            .map(|line| measure_text(&mut font_system, line, dialogue.font_size, None, font_name).1)
+            .collect();
+        let min_width = widths.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_width = widths.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_width <= min_width * 1.25 + 1.0,
+            "wrapped lines should be balanced, got widths {widths:?} for {lines:?}"
+        );
+        let inner_limit = (dialogue.w as f32 - 12.0).max(1.0);
+        for (line, line_width) in lines.iter().zip(widths.iter()) {
+            assert!(
+                *line_width <= inner_limit + 0.5,
+                "line {line:?} width {line_width} exceeds inner width {inner_limit}"
+            );
+        }
+        let mut canvas = Pixmap::new(w, h).unwrap();
+        let mut swash_cache = SwashCache::new();
+        render_item_to_pixmap(
+            &mut canvas,
+            &mut font_system,
+            &mut swash_cache,
+            dialogue,
+            &appearance,
+        );
+        let expected_alpha = waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
+        let patch = dialogue
+            .bg_patch
+            .as_ref()
+            .expect("sampled background patch");
+        let blank = patch
+            .mask
+            .iter()
+            .position(|m| *m == 0)
+            .expect("empty patch region");
+        let blank_px = patch.left + (blank % patch.width as usize) as i32;
+        let blank_py = patch.top + (blank / patch.width as usize) as i32;
+        assert_eq!(
+            canvas.pixels()[blank_py as usize * w as usize + blank_px as usize].alpha(),
+            0
+        );
+        let ink = patch
+            .mask
+            .iter()
+            .position(|m| *m == 255)
+            .expect("covered source ink");
+        let ink_px = patch.left + (ink % patch.width as usize) as i32;
+        let ink_py = patch.top + (ink / patch.width as usize) as i32;
+        assert_eq!(
+            canvas.pixels()[ink_py as usize * w as usize + ink_px as usize].alpha(),
+            expected_alpha
+        );
+
+        let mut composed = pm.clone();
+        render_item_to_pixmap(
+            &mut canvas,
+            &mut font_system,
+            &mut swash_cache,
+            &prepared[0],
+            &appearance,
+        );
+        for (dst, src) in composed.pixels_mut().iter_mut().zip(canvas.pixels().iter()) {
+            let sa = src.alpha() as u32;
+            if sa == 0 {
+                continue;
+            }
+            let inv = 255 - sa;
+            let r = (src.red() as u32 + (dst.red() as u32 * inv + 127) / 255).min(255) as u8;
+            let g = (src.green() as u32 + (dst.green() as u32 * inv + 127) / 255).min(255) as u8;
+            let b = (src.blue() as u32 + (dst.blue() as u32 * inv + 127) / 255).min(255) as u8;
+            if let Some(c) = PremultipliedColorU8::from_rgba(r, g, b, 255) {
+                *dst = c;
+            }
+        }
+        if let Ok(out_dir) = std::env::var("WAYTRANS_RENDER_OUT_DIR") {
+            let _ = std::fs::create_dir_all(&out_dir);
+            let _ = composed.save_png(PathBuf::from(out_dir).join("dialogue_banner.png"));
+        }
+
+        let composed_rgb = |p: &Pixmap| -> Frame {
+            let mut buf = Vec::with_capacity((p.width() * p.height() * 3) as usize);
+            for px in p.pixels() {
+                buf.push(px.red());
+                buf.push(px.green());
+                buf.push(px.blue());
+            }
+            Frame::new(p.width(), p.height(), buf)
+        };
+        let dlg_rect = Rect::from_xywh(93, 200, 845 - 93, 341 - 200);
+        let covered = waytrans_core::diff::underlay_cell_coverage(dlg_rect, Some(patch));
+        let prev_underlay =
+            waytrans_core::diff::underlay_signature(&composed_rgb(&composed), dlg_rect).unwrap();
+
+        let mut next_base = pm.clone();
+        let bg_fill = sample_local_background_rgba(&frame, dlg_rect).unwrap();
+        let bw = next_base.width() as usize;
+        for py in 200usize..341usize {
+            for px in 93usize..845usize {
+                if let Some(c) =
+                    PremultipliedColorU8::from_rgba(bg_fill[0], bg_fill[1], bg_fill[2], 255)
+                {
+                    next_base.pixels_mut()[py * bw + px] = c;
+                }
+            }
+        }
+        for py in 210usize..260usize {
+            for px in 105usize..420usize {
+                if let Some(c) = PremultipliedColorU8::from_rgba(250, 250, 245, 255) {
+                    next_base.pixels_mut()[py * bw + px] = c;
+                }
+            }
+        }
+        for (dst, src) in next_base
+            .pixels_mut()
+            .iter_mut()
+            .zip(canvas.pixels().iter())
+        {
+            let sa = src.alpha() as u32;
+            if sa == 0 {
+                continue;
+            }
+            let inv = 255 - sa;
+            let r = (src.red() as u32 + (dst.red() as u32 * inv + 127) / 255).min(255) as u8;
+            let g = (src.green() as u32 + (dst.green() as u32 * inv + 127) / 255).min(255) as u8;
+            let b = (src.blue() as u32 + (dst.blue() as u32 * inv + 127) / 255).min(255) as u8;
+            if let Some(c) = PremultipliedColorU8::from_rgba(r, g, b, 255) {
+                *dst = c;
+            }
+        }
+        let curr_underlay =
+            waytrans_core::diff::underlay_signature(&composed_rgb(&next_base), dlg_rect).unwrap();
+        assert!(
+            waytrans_core::diff::underlay_signature_changed_masked(&prev_underlay, &curr_underlay, &covered),
+            "real alpha={expected_alpha} rendered overlay must still pass detectable underlay signal when underlying dialogue changes"
+        );
+    }
+
+    #[test]
     fn selects_contrasting_text_for_sampled_backgrounds() {
-        assert_eq!(inplace_palette(None), ([14, 15, 22, 245], [245, 247, 255]));
+        assert_eq!(inplace_palette(None), ([14, 15, 22, 255], [245, 247, 255]));
         assert_eq!(
             inplace_palette(Some([240, 235, 220, 240])),
-            ([240, 235, 220, 240], [18, 20, 28])
+            ([240, 235, 220, 255], [18, 20, 28])
         );
         assert_eq!(
             inplace_palette(Some([20, 24, 34, 240])),
-            ([20, 24, 34, 240], [245, 247, 255])
+            ([20, 24, 34, 255], [245, 247, 255])
         );
+    }
+
+    #[test]
+    fn inplace_replacement_completely_covers_multiline_source_without_exposing_strokes() {
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+        let mut items = vec![
+            OverlayItem {
+                pos_x: 72,
+                pos_y: 158,
+                font_size: 20,
+                max_width: 300,
+                est_height: 44,
+                actual_w: 300,
+                trans: "Yosuke Hanamura".to_string(),
+                src_left_mon: 72,
+                src_w: 280,
+                src_top_mon: 158,
+                src_bottom_mon: 202,
+                bg_patch: None,
+                bg_rgba: Some([255, 140, 0, 255]),
+                bg_gradient: None,
+                text_style: None,
+            },
+            // Two-line Japanese dialogue block (height = 110px) with shorter 1-line English translation
+            OverlayItem {
+                pos_x: 88,
+                pos_y: 244,
+                font_size: 22,
+                max_width: 940,
+                est_height: 110,
+                actual_w: 940,
+                trans: "That's Amagi! That was totally her—she even gave her name!".to_string(),
+                src_left_mon: 88,
+                src_w: 940,
+                src_top_mon: 244,
+                src_bottom_mon: 354,
+                bg_patch: None,
+                bg_rgba: Some([110, 96, 65, 255]),
+                bg_gradient: None,
+                text_style: None,
+            },
+        ];
+
+        let (prepared, _masks) = prepare_draw_items(
+            &mut items,
+            &[],
+            OverlayStyle::Inplace,
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+
+        assert_eq!(prepared.len(), 2);
+        // Speaker replacement fully covers original speaker box with outward bleed padding
+        assert!(prepared[0].x <= 72 - 2);
+        assert!(prepared[0].y <= 158 - 2);
+        assert!(prepared[0].x + prepared[0].w >= 72 + 280 + 2);
+        assert!(prepared[0].y + prepared[0].h >= 202 + 2);
+        // Dialogue replacement fully covers BOTH Japanese lines (244..354) with outward bleed padding
+        assert!(prepared[1].x <= 88 - 4);
+        assert!(prepared[1].y <= 244 - 4);
+        assert!(prepared[1].x + prepared[1].w >= 88 + 940 + 4);
+        assert!(prepared[1].y + prepared[1].h >= 354 + 4);
+        // Speaker and dialogue patches must never overlap each other
+        assert!(prepared[0].y + prepared[0].h <= prepared[1].y);
     }
 
     #[test]
@@ -696,7 +2223,10 @@ mod tests {
                 font_size: appearance.scaled_font_px(20),
                 text: "We should head back before sunset.".to_string(),
                 style: OverlayStyle::Inplace,
+                bg_patch: None,
                 bg_rgba: Some([118, 120, 124, 240]),
+                bg_gradient: None,
+                text_style: None,
             },
             PreparedDraw {
                 x: 120,
@@ -706,20 +2236,35 @@ mod tests {
                 font_size: appearance.scaled_font_px(18),
                 text: "Let's check the courtyard first.".to_string(),
                 style: OverlayStyle::Above,
+                bg_patch: None,
                 bg_rgba: None,
+                bg_gradient: None,
+                text_style: None,
             },
         ];
 
         // Warm up font cache on first call, then measure steady-state rasterization.
         let mut warmup = Pixmap::new(1920, 1080).unwrap();
         for item in &items {
-            render_item_to_pixmap(&mut warmup, &mut font_system, &mut swash_cache, item, &appearance);
+            render_item_to_pixmap(
+                &mut warmup,
+                &mut font_system,
+                &mut swash_cache,
+                item,
+                &appearance,
+            );
         }
 
         let mut pixmap = Pixmap::new(1920, 1080).unwrap();
         let start = Instant::now();
         for item in &items {
-            render_item_to_pixmap(&mut pixmap, &mut font_system, &mut swash_cache, item, &appearance);
+            render_item_to_pixmap(
+                &mut pixmap,
+                &mut font_system,
+                &mut swash_cache,
+                item,
+                &appearance,
+            );
         }
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         assert!(
@@ -731,4 +2276,466 @@ mod tests {
             "overlay rasterization took {elapsed_ms:.2} ms (budget < 15 ms)"
         );
     }
+
+    #[test]
+    fn high_contrast_mode_snaps_midtone_bg_instead_of_drawing_gradient_while_keeping_underlay_alpha(
+    ) {
+        let appearance = OverlayAppearance {
+            contrast: ContrastMode::High,
+            ..Default::default()
+        };
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let expected_alpha = waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
+        let item = PreparedDraw {
+            x: 20,
+            y: 20,
+            w: 220,
+            h: 60,
+            font_size: 18.0,
+            text: "Test".to_string(),
+            style: OverlayStyle::Inplace,
+            bg_patch: None,
+            bg_rgba: Some([120, 120, 120, expected_alpha]),
+            bg_gradient: Some(BackgroundGradient {
+                top_left: [110, 110, 110],
+                top_right: [130, 130, 130],
+                bottom_left: [110, 110, 110],
+                bottom_right: [130, 130, 130],
+            }),
+            text_style: None,
+        };
+        let mut pixmap = Pixmap::new(300, 120).unwrap();
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            &item,
+            &appearance,
+        );
+        let px = pixmap.pixels()[(26 * 300 + 28) as usize];
+        assert_eq!(px.alpha(), expected_alpha);
+        assert!(
+            px.red() < 30 || px.red() > 220,
+            "high contrast snap must override midtone gradient, got rgb=({},{},{})",
+            px.red(),
+            px.green(),
+            px.blue()
+        );
+    }
+
+    #[test]
+    fn multi_vn_choices_and_extra_jp_masking_across_game_styles() {
+        use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
+        use waytrans_core::layout::compute_smart_placement;
+        use waytrans_core::types::DialogueBlock;
+        use waytrans_core::Frame;
+
+        struct VnChoiceScenario {
+            name: &'static str,
+            w: u32,
+            h: u32,
+            ocr_rect: Rect,
+            clipped_left_x: Option<usize>,
+            extra_right_x: Option<usize>,
+            translation: &'static str,
+            expect_single_line: bool,
+            make_bg: fn(usize, usize) -> [u8; 3],
+            ink_rgb: [u8; 3],
+            outline_rgb: Option<[u8; 3]>,
+        }
+
+        let scenarios = [
+            VnChoiceScenario {
+                name: "persona4_selected_white_pill_choice",
+                w: 960,
+                h: 220,
+                ocr_rect: Rect::from_xywh(120, 74, 155, 34),
+                clipped_left_x: Some(113),
+                extra_right_x: Some(292),
+                translation: "Let's check it out in the room.",
+                expect_single_line: true,
+                make_bg: |x, y| {
+                    if (70..780).contains(&x) && (58..126).contains(&y) {
+                        [242, 238, 226]
+                    } else {
+                        [24, 22, 18]
+                    }
+                },
+                ink_rgb: [28, 24, 20],
+                outline_rgb: None,
+            },
+            VnChoiceScenario {
+                name: "persona4_unselected_dark_choice",
+                w: 960,
+                h: 220,
+                ocr_rect: Rect::from_xywh(120, 74, 140, 34),
+                clipped_left_x: Some(114),
+                extra_right_x: Some(278),
+                translation: "Not going back yet.",
+                expect_single_line: true,
+                make_bg: |x, y| {
+                    if (70..780).contains(&x) && (58..126).contains(&y) {
+                        [28, 30, 34]
+                    } else {
+                        [14, 16, 20]
+                    }
+                },
+                ink_rgb: [240, 238, 234],
+                outline_rgb: None,
+            },
+            VnChoiceScenario {
+                name: "translucent_glass_vn_choice",
+                w: 960,
+                h: 220,
+                ocr_rect: Rect::from_xywh(140, 74, 160, 32),
+                clipped_left_x: None,
+                extra_right_x: Some(316),
+                translation: "Follow her to the rooftop.",
+                expect_single_line: true,
+                make_bg: |x, y| {
+                    let r = 24 + (x * 22 / 960) as u8;
+                    let g = 34 + (y * 18 / 220) as u8;
+                    let b = 56 + (x * 28 / 960) as u8;
+                    [r, g, b]
+                },
+                ink_rgb: [246, 248, 252],
+                outline_rgb: None,
+            },
+            VnChoiceScenario {
+                name: "pastel_gradient_moege_choice",
+                w: 960,
+                h: 220,
+                ocr_rect: Rect::from_xywh(140, 74, 150, 32),
+                clipped_left_x: Some(134),
+                extra_right_x: Some(306),
+                translation: "Walk home together after class.",
+                expect_single_line: true,
+                make_bg: |x, y| {
+                    if (80..760).contains(&x) && (54..128).contains(&y) {
+                        let t = (x - 80) as f32 / 680.0;
+                        [
+                            (252.0 - 10.0 * t) as u8,
+                            (232.0 + 8.0 * t) as u8,
+                            (240.0 - 12.0 * t) as u8,
+                        ]
+                    } else {
+                        [180, 140, 160]
+                    }
+                },
+                ink_rgb: [64, 38, 52],
+                outline_rgb: None,
+            },
+            VnChoiceScenario {
+                name: "parchment_jrpg_dialogue_choice",
+                w: 960,
+                h: 220,
+                ocr_rect: Rect::from_xywh(130, 74, 155, 34),
+                clipped_left_x: None,
+                extra_right_x: Some(301),
+                translation: "Ask the guild receptionist.",
+                expect_single_line: true,
+                make_bg: |x, y| {
+                    let grain = (((x * 7 + y * 13) % 7) as i16 - 3) as i16;
+                    [
+                        (232 + grain).clamp(0, 255) as u8,
+                        (218 + grain).clamp(0, 255) as u8,
+                        (188 + grain).clamp(0, 255) as u8,
+                    ]
+                },
+                ink_rgb: [44, 30, 18],
+                outline_rgb: None,
+            },
+            VnChoiceScenario {
+                name: "scifi_cyber_ui_choice",
+                w: 960,
+                h: 220,
+                ocr_rect: Rect::from_xywh(130, 74, 155, 32),
+                clipped_left_x: Some(124),
+                extra_right_x: Some(301),
+                translation: "Override the terminal lock.",
+                expect_single_line: true,
+                make_bg: |_x, y| {
+                    let scan = if y % 4 == 0 { 6 } else { 0 };
+                    [18 + scan, 28 + scan, 42 + scan]
+                },
+                ink_rgb: [224, 246, 255],
+                outline_rgb: None,
+            },
+            VnChoiceScenario {
+                name: "nvl_busy_cg_outlined_text",
+                w: 960,
+                h: 220,
+                ocr_rect: Rect::from_xywh(140, 74, 220, 34),
+                clipped_left_x: None,
+                extra_right_x: None,
+                translation: "The cicadas stopped crying.",
+                expect_single_line: true,
+                make_bg: |x, y| {
+                    let sky_r = (40 + (x * 80 / 960)) as u8;
+                    let sky_g = (60 + (y * 90 / 220)) as u8;
+                    let sky_b = (110 + ((x + y) * 50 / 1180)) as u8;
+                    if (440..470).contains(&x) {
+                        [165, 42, 34] // shrine pillar
+                    } else {
+                        [sky_r, sky_g, sky_b]
+                    }
+                },
+                ink_rgb: [252, 252, 252],
+                outline_rgb: Some([12, 12, 16]),
+            },
+        ];
+
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+
+        for sc in &scenarios {
+            let mut rgb = Vec::with_capacity((sc.w * sc.h * 3) as usize);
+            for y in 0..sc.h as usize {
+                for x in 0..sc.w as usize {
+                    rgb.extend_from_slice(&(sc.make_bg)(x, y));
+                }
+            }
+            let mut frame = Frame::new(sc.w, sc.h, rgb);
+            let draw_stroke = |f: &mut Frame, sx: usize| {
+                let y0 = (sc.ocr_rect.top + 4) as usize;
+                let y1 = (sc.ocr_rect.bottom - 4) as usize;
+                if let Some(out_rgb) = sc.outline_rgb {
+                    for y in y0.saturating_sub(1)..=(y1 + 1) {
+                        for x in sx.saturating_sub(1)..=(sx + 4) {
+                            let i = (y * sc.w as usize + x) * 3;
+                            f.rgb[i..i + 3].copy_from_slice(&out_rgb);
+                        }
+                    }
+                }
+                for y in y0..y1 {
+                    for x in sx..(sx + 3) {
+                        let i = (y * sc.w as usize + x) * 3;
+                        f.rgb[i..i + 3].copy_from_slice(&sc.ink_rgb);
+                    }
+                }
+            };
+
+            if let Some(lx) = sc.clipped_left_x {
+                draw_stroke(&mut frame, lx);
+            }
+            for sx in ((sc.ocr_rect.left + 8) as usize..(sc.ocr_rect.right - 6) as usize).step_by(14)
+            {
+                draw_stroke(&mut frame, sx);
+            }
+            if let Some(rx) = sc.extra_right_x {
+                for sx in ((sc.ocr_rect.right + 6) as usize..=rx).step_by(10) {
+                    draw_stroke(&mut frame, sx);
+                }
+            }
+
+            let patch = sample_background_patch(&frame, sc.ocr_rect)
+                .unwrap_or_else(|| panic!("{}: expected bg_patch", sc.name));
+            let text_style = sample_text_block_style(&frame, sc.ocr_rect);
+
+            // Verify clipped leading stroke & extra trailing JP are masked cleanly
+            let mid_y = ((sc.ocr_rect.top + sc.ocr_rect.bottom) / 2) as usize;
+            if let Some(lx) = sc.clipped_left_x {
+                let px = (lx + 1) as i32 - patch.left;
+                let py = mid_y as i32 - patch.top;
+                assert!(
+                    px >= 0 && px < patch.width as i32 && py >= 0 && py < patch.height as i32,
+                    "{}: clipped leading stroke outside patch bounds",
+                    sc.name
+                );
+                let mask = patch.mask[py as usize * patch.width as usize + px as usize];
+                assert!(
+                    mask >= 200,
+                    "{}: clipped leading stroke at x={} must be masked (got mask={})",
+                    sc.name,
+                    lx,
+                    mask
+                );
+            }
+            if let Some(rx) = sc.extra_right_x {
+                let px = (rx + 1) as i32 - patch.left;
+                let py = mid_y as i32 - patch.top;
+                assert!(
+                    px >= 0 && px < patch.width as i32 && py >= 0 && py < patch.height as i32,
+                    "{}: extra trailing JP at x={} outside patch bounds",
+                    sc.name,
+                    rx
+                );
+                let mask = patch.mask[py as usize * patch.width as usize + px as usize];
+                assert!(
+                    mask >= 200,
+                    "{}: extra trailing JP at x={} must be masked (got mask={})",
+                    sc.name,
+                    rx,
+                    mask
+                );
+            }
+
+            // Verify placement & rendering expands short choices to a clean single line
+            let block = DialogueBlock {
+                left: sc.ocr_rect.left,
+                top: sc.ocr_rect.top,
+                right: sc.ocr_rect.right,
+                bottom: sc.ocr_rect.bottom,
+                combined_text: "部屋で見てみる".to_string(),
+                lines: Vec::new(),
+                avg_line_height: sc.ocr_rect.height(),
+            };
+            let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
+                &block,
+                sc.translation,
+                sc.w as i32,
+                sc.h as i32,
+                (0, 0),
+                OverlayStyle::Inplace,
+            );
+            let mut item = OverlayItem {
+                bg_patch: Some(std::sync::Arc::new(patch)),
+                pos_x,
+                pos_y,
+                font_size,
+                max_width,
+                est_height,
+                actual_w: max_width,
+                trans: sc.translation.to_string(),
+                src_left_mon: sc.ocr_rect.left,
+                src_w: sc.ocr_rect.width(),
+                src_top_mon: sc.ocr_rect.top,
+                src_bottom_mon: sc.ocr_rect.bottom,
+                bg_rgba: text_style.map(|s| s.bg_rgba),
+                bg_gradient: text_style.and_then(|s| s.bg_gradient),
+                text_style,
+            };
+            let (prepared, _) = prepare_draw_items(
+                std::slice::from_mut(&mut item),
+                &[],
+                OverlayStyle::Inplace,
+                (0, 0),
+                sc.w as i32,
+                sc.h as i32,
+                &mut font_system,
+                &appearance,
+            );
+            assert_eq!(prepared.len(), 1, "{}: expected 1 prepared item", sc.name);
+            if sc.expect_single_line {
+                assert!(
+                    prepared[0].h <= (sc.ocr_rect.height() as f32 * 1.9).ceil() as i32,
+                    "{}: choice should stay single-line instead of tall narrow 2-line wrap (h={}, src_h={})",
+                    sc.name,
+                    prepared[0].h,
+                    sc.ocr_rect.height()
+                );
+            }
+            let mut pixmap = Pixmap::new(sc.w, sc.h).unwrap();
+            render_item_to_pixmap(
+                &mut pixmap,
+                &mut font_system,
+                &mut swash_cache,
+                &prepared[0],
+                &appearance,
+            );
+        }
+    }
+
+    #[test]
+    fn tight_choice_pill_keeps_short_translation_on_single_line_without_bleed() {
+        use waytrans_core::layout::compute_smart_placement;
+        use waytrans_core::types::DialogueBlock;
+
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+
+        let ocr_rect = Rect::from_xywh(80, 160, 210, 32);
+        let surface_rect = Rect::from_xywh(72, 156, 260, 40);
+        let text_style = Some(TextBlockStyle {
+            bg_rgba: [232, 232, 232, 255],
+            bg_gradient: None,
+            fg_rgb: Some([28, 28, 32]),
+            outline_rgba: None,
+            surface_rect: Some(surface_rect),
+            centered_in_surface: false,
+            busy_background: false,
+        });
+
+        let block = DialogueBlock {
+            left: ocr_rect.left,
+            top: ocr_rect.top,
+            right: ocr_rect.right,
+            bottom: ocr_rect.bottom,
+            combined_text: "まだ戻らない".to_string(),
+            lines: Vec::new(),
+            avg_line_height: ocr_rect.height(),
+        };
+        let translation = "He hasn't come back yet";
+        let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
+            &block,
+            translation,
+            640,
+            320,
+            (0, 0),
+            OverlayStyle::Inplace,
+        );
+        let mut item = OverlayItem {
+            bg_patch: None,
+            pos_x,
+            pos_y,
+            font_size,
+            max_width,
+            est_height,
+            actual_w: max_width,
+            trans: translation.to_string(),
+            src_left_mon: ocr_rect.left,
+            src_w: ocr_rect.width(),
+            src_top_mon: ocr_rect.top,
+            src_bottom_mon: ocr_rect.bottom,
+            bg_rgba: Some([232, 232, 232, 255]),
+            bg_gradient: None,
+            text_style,
+        };
+
+        let (prepared, _) = prepare_draw_items(
+            std::slice::from_mut(&mut item),
+            &[],
+            OverlayStyle::Inplace,
+            (0, 0),
+            640,
+            320,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        assert!(
+            prepared[0].h <= (ocr_rect.height() as f32 * 1.6).ceil() as i32,
+            "short choice translation must stay on a single line without wrapping; got h={} for src_h={}",
+            prepared[0].h,
+            ocr_rect.height()
+        );
+
+        let mut pixmap = Pixmap::new(640, 320).unwrap();
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            &prepared[0],
+            &appearance,
+        );
+        let data = pixmap.data();
+        // Verify zero gray backdrop bleed above or below surface_rect.
+        for x in 72usize..332usize {
+            let above_a = data[(152 * 640 + x) * 4 + 3];
+            let below_a = data[(200 * 640 + x) * 4 + 3];
+            assert_eq!(
+                above_a, 0,
+                "fallback inplace backdrop must not bleed above surface_rect at x={x}"
+            );
+            assert_eq!(
+                below_a, 0,
+                "fallback inplace backdrop must not bleed below surface_rect at x={x}"
+            );
+        }
+    }
 }
+
+

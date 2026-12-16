@@ -55,6 +55,56 @@ fn box_blur_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
     out
 }
 
+fn dilate_mask_radius3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut horiz = vec![0u8; w * h];
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let mut count = 0usize;
+        let mut add = 0usize;
+        let mut rem = 0usize;
+        for x in 0..w {
+            let hi = (x + 4).min(w);
+            while add < hi {
+                count += (row[add] != 0) as usize;
+                add += 1;
+            }
+            let lo = x.saturating_sub(3);
+            while rem < lo {
+                count -= (row[rem] != 0) as usize;
+                rem += 1;
+            }
+            if count > 0 {
+                horiz[y * w + x] = 1;
+            }
+        }
+    }
+    let mut out = vec![0u8; w * h];
+    for x in 0..w {
+        let mut count = 0usize;
+        let mut add = 0usize;
+        let mut rem = 0usize;
+        for y in 0..h {
+            let hi = (y + 4).min(h);
+            while add < hi {
+                count += (horiz[add * w + x] != 0) as usize;
+                add += 1;
+            }
+            let lo = y.saturating_sub(3);
+            while rem < lo {
+                count -= (horiz[rem * w + x] != 0) as usize;
+                rem += 1;
+            }
+            if count > 0 {
+                out[y * w + x] = 1;
+            }
+        }
+    }
+    out
+}
+
 fn min_filter_3x3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![255u8; w * h];
     for y in 0..h {
@@ -174,7 +224,9 @@ fn find_horizontal_runs(
         }
         if best_end >= best_start as isize {
             let be = best_end as usize;
-            let bright_cols = (best_start..=be).filter(|&gx| row[gx] > pixel_threshold).count();
+            let bright_cols = (best_start..=be)
+                .filter(|&gx| row[gx] > pixel_threshold)
+                .count();
             if bright_cols >= min_cols {
                 runs.push((gy, best_start, be));
             }
@@ -209,31 +261,80 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
     let n = w_s * h_s;
     let mut gray = vec![0u8; n];
     let mut max_rgb = vec![0u8; n];
+    let mut min_rgb = vec![0u8; n];
     let mut orange_mask = vec![0u8; n];
     let mut has_orange = false;
 
-    for dy in 0..h_s {
-        let sy = if w_s == w && h_s == h {
-            dy
-        } else {
-            (((dy as f64 + 0.5) * h as f64) / h_s as f64).floor().min((h - 1) as f64) as usize
-        };
-        for dx in 0..w_s {
-            let sx = if w_s == w && h_s == h {
-                dx
-            } else {
-                (((dx as f64 + 0.5) * w as f64) / w_s as f64).floor().min((w - 1) as f64) as usize
-            };
-            let sidx = (sy * w + sx) * 3;
+    if w_s == w && h_s == h {
+        for i in 0..n {
+            let sidx = i * 3;
             let r = frame.rgb[sidx];
             let g = frame.rgb[sidx + 1];
             let b = frame.rgb[sidx + 2];
-            let di = dy * w_s + dx;
-            gray[di] = ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32 + 500) / 1000) as u8;
-            max_rgb[di] = r.max(g).max(b);
+            gray[i] =
+                ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32 + 500) / 1000) as u8;
+            max_rgb[i] = r.max(g).max(b);
+            min_rgb[i] = r.min(g).min(b);
             if r > 200 && g > 105 && g < 185 && b < 60 {
-                orange_mask[di] = 255;
+                orange_mask[i] = 255;
                 has_orange = true;
+            }
+        }
+    } else {
+        // Bilinear RGB downsampling preserves thin kanji strokes far better than nearest-neighbor.
+        let scale_x = w as f64 / w_s as f64;
+        let scale_y = h as f64 / h_s as f64;
+        for dy in 0..h_s {
+            let fy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (h - 1) as f64);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(h - 1);
+            let wy = fy - y0 as f64;
+            let inv_wy = 1.0 - wy;
+            for dx in 0..w_s {
+                let fx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (w - 1) as f64);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let wx = fx - x0 as f64;
+                let inv_wx = 1.0 - wx;
+
+                let w00 = inv_wx * inv_wy;
+                let w10 = wx * inv_wy;
+                let w01 = inv_wx * wy;
+                let w11 = wx * wy;
+
+                let i00 = (y0 * w + x0) * 3;
+                let i10 = (y0 * w + x1) * 3;
+                let i01 = (y1 * w + x0) * 3;
+                let i11 = (y1 * w + x1) * 3;
+
+                let r = (frame.rgb[i00] as f64 * w00
+                    + frame.rgb[i10] as f64 * w10
+                    + frame.rgb[i01] as f64 * w01
+                    + frame.rgb[i11] as f64 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = (frame.rgb[i00 + 1] as f64 * w00
+                    + frame.rgb[i10 + 1] as f64 * w10
+                    + frame.rgb[i01 + 1] as f64 * w01
+                    + frame.rgb[i11 + 1] as f64 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (frame.rgb[i00 + 2] as f64 * w00
+                    + frame.rgb[i10 + 2] as f64 * w10
+                    + frame.rgb[i01 + 2] as f64 * w01
+                    + frame.rgb[i11 + 2] as f64 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+
+                let di = dy * w_s + dx;
+                gray[di] = ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32 + 500)
+                    / 1000) as u8;
+                max_rgb[di] = r.max(g).max(b);
+                min_rgb[di] = r.min(g).min(b);
+                if r > 200 && g > 105 && g < 185 && b < 60 {
+                    orange_mask[di] = 255;
+                    has_orange = true;
+                }
             }
         }
     }
@@ -249,7 +350,7 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
         gw,
         gh,
         225,
-        ((gw as f64 * 0.22) as usize).max(14),
+        ((gw as f64 * 0.14) as usize).max(10),
         4,
     );
 
@@ -274,35 +375,136 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
     for &rect in mask_rects {
         erase_rect(&mut gray, w_s, h_s, rect, coord_scale, 90);
         erase_rect(&mut max_rgb, w_s, h_s, rect, coord_scale, 90);
+        erase_rect(&mut min_rgb, w_s, h_s, rect, coord_scale, 90);
         erase_rect(&mut raw_gray, w_s, h_s, rect, coord_scale, 255);
     }
 
     let local_bg = box_blur_u8(&gray, w_s, h_s, 24);
     let local_max_bg = box_blur_u8(&max_rgb, w_s, h_s, 24);
+    let local_min_bg = box_blur_u8(&min_rgb, w_s, h_s, 24);
+
+    let mut light_mask = vec![0u8; n];
+    for i in 0..n {
+        let max_diff = max_rgb[i] as i16 - local_max_bg[i] as i16;
+        let gray_diff = gray[i] as i16 - local_bg[i] as i16;
+        let min_diff = min_rgb[i] as i16 - local_min_bg[i] as i16;
+        let local_chroma = local_max_bg[i] as i16 - local_min_bg[i] as i16;
+        let saturated_bg_white = local_max_bg[i] >= 170
+            && local_chroma >= 50
+            && min_rgb[i] >= 185
+            && min_diff > 42
+            && gray_diff > 34;
+        let light_outside = (max_diff > 24 && max_rgb[i] > 110 && local_bg[i] < 180)
+            || saturated_bg_white;
+        if light_outside {
+            light_mask[i] = 1;
+        }
+    }
+    let near_light = dilate_mask_radius3(&light_mask, w_s, h_s);
 
     let mut bw = vec![255u8; n];
     for i in 0..n {
-        let light_outside = (max_rgb[i] as i16 - local_max_bg[i] as i16) > 24 && max_rgb[i] > 110;
         let dark_inside =
             (local_bg[i] as i16 - gray[i] as i16) > 28 && local_bg[i] > 160 && gray[i] < 145;
-        if light_outside || dark_inside {
+        let near_chromatic_light =
+            near_light[i] != 0 && local_max_bg[i] as i16 - local_bg[i] as i16 > 24;
+        if light_mask[i] != 0 || (dark_inside && !near_chromatic_light) {
             bw[i] = 0;
         }
     }
 
     if !pill_rows.is_empty() {
-        let min_gy = pill_rows.iter().map(|r| r.0).min().unwrap_or(0);
-        let max_gy = pill_rows.iter().map(|r| r.0).max().unwrap_or(0);
-        let min_gx = pill_rows.iter().map(|r| r.1).min().unwrap_or(0);
-        let mut max_gxs: Vec<usize> = pill_rows.iter().map(|r| r.2).collect();
-        max_gxs.sort_unstable();
-        let max_gx = max_gxs[max_gxs.len() / 2];
+        let mut bands: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+        for row in pill_rows {
+            if bands
+                .last()
+                .and_then(|band| band.last())
+                .map(|prev| row.0 > prev.0 + 2)
+                .unwrap_or(true)
+            {
+                bands.push(Vec::new());
+            }
+            if let Some(band) = bands.last_mut() {
+                band.push(row);
+            }
+        }
+        for band in bands {
+            let min_gy = band.iter().map(|r| r.0).min().unwrap_or(0);
+            let max_gy = band.iter().map(|r| r.0).max().unwrap_or(0);
+            let min_gx = band.iter().map(|r| r.1).min().unwrap_or(0);
+            let mut max_gxs: Vec<usize> = band.iter().map(|r| r.2).collect();
+            max_gxs.sort_unstable();
+            let max_gx = max_gxs[max_gxs.len() / 2];
+            let mut px1 = (min_gx * 16 + 4).min(w_s);
+            let inset_y = if (max_gy - min_gy + 1) * 4 <= 64 {
+                2
+            } else {
+                6
+            };
+            let mut py1 = (min_gy * 4 + inset_y).min(h_s);
+            let mut px2 = ((max_gx + 1) * 16).saturating_sub(4).min(w_s);
+            let mut py2 = ((max_gy + 1) * 4).saturating_sub(inset_y).min(h_s);
+            let band_h = py2.saturating_sub(py1);
+            if band_h < 20 || band_h > 96 || px2 <= px1 {
+                continue;
+            }
 
-        let px1 = (min_gx * 16 + 4).min(w_s);
-        let py1 = (min_gy * 4 + 6).min(h_s);
-        let px2 = ((max_gx + 1) * 16).saturating_sub(4).min(w_s);
-        let py2 = ((max_gy + 1) * 4).saturating_sub(6).min(h_s);
-        if px2 > px1 && py2 > py1 {
+            // Expand horizontally across dark glyph columns that lowered the 3x3 min-filtered
+            // pill grid below 225, stopping at the true outer edges of the bright white pill.
+            let min_white_rows = (band_h / 5).max(3);
+            let col_has_pill_white = |x: usize, y1: usize, y2: usize| -> bool {
+                let mut white = 0usize;
+                for y in y1..y2 {
+                    if raw_gray[y * w_s + x] >= 205 {
+                        white += 1;
+                        if white >= min_white_rows {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            while px1 > 0 && col_has_pill_white(px1 - 1, py1, py2) {
+                px1 -= 1;
+            }
+            while px2 < w_s && col_has_pill_white(px2, py1, py2) {
+                px2 += 1;
+            }
+            // Trim 2px rounded-border AA fringe after reaching the true pill edges.
+            if px2 > px1 + 8 {
+                px1 += 2;
+                px2 -= 2;
+            }
+
+            // Expand vertically by up to 6px if tall glyphs eroded top/bottom pill rows.
+            let span_w = px2.saturating_sub(px1);
+            if span_w > 0 {
+                let min_white_cols = (span_w * 45) / 100;
+                let row_is_pill_white = |y: usize| -> bool {
+                    let mut white = 0usize;
+                    for x in px1..px2 {
+                        if raw_gray[y * w_s + x] >= 205 {
+                            white += 1;
+                        }
+                    }
+                    white >= min_white_cols
+                };
+                for _ in 0..6 {
+                    if py1 > 0 && row_is_pill_white(py1 - 1) {
+                        py1 -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                for _ in 0..6 {
+                    if py2 < h_s && row_is_pill_white(py2) {
+                        py2 += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
             let cy1 = py1.saturating_sub(8);
             let cy2 = (py2 + 6).min(h_s);
             let cx1 = px1.saturating_sub(16);
@@ -324,22 +526,67 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
         let min_gx = orange_rows.iter().map(|r| r.1).min().unwrap_or(0);
         let max_gx = orange_rows.iter().map(|r| r.2).max().unwrap_or(0);
 
-        let cy1 = (min_gy * 4).saturating_sub(45);
-        let cy2 = ((max_gy + 1) * 4 + 6).min(h_s);
+        let band_y1 = (min_gy * 4).saturating_sub(8);
+        let band_y2 = ((max_gy + 1) * 4 + 8).min(h_s);
         let cx1 = (min_gx * 16).saturating_sub(16);
         let cx2 = ((max_gx + 1) * 16 + 16).min(w_s);
-        for y in cy1..cy2 {
-            bw[y * w_s + cx1..y * w_s + cx2].fill(255);
+
+        // Compute per-column orange banner top/bottom bounds so tilted banners never
+        // clip white dialogue lines sitting below the higher side of the banner.
+        let mut raw_top = vec![usize::MAX; w_s];
+        let mut raw_bot = vec![0usize; w_s];
+        for x in cx1..cx2 {
+            let mut t = usize::MAX;
+            let mut b = 0usize;
+            for y in band_y1..band_y2 {
+                if orange_mask[y * w_s + x] > 0 {
+                    if t == usize::MAX {
+                        t = y;
+                    }
+                    b = y;
+                }
+            }
+            raw_top[x] = t;
+            raw_bot[x] = b;
         }
 
         let ox1 = (min_gx * 16 + 12).min(w_s);
-        let oy1 = (min_gy * 4 + 8).min(h_s);
-        let ox2 = (ox1 + ((w_s as f64 * 0.28) as usize).max(350)).min(w_s);
-        let oy2 = ((max_gy + 1) * 4).saturating_sub(4).min(h_s);
-        if ox2 > ox1 && oy2 > oy1 {
-            for y in oy1..oy2 {
-                for x in ox1..ox2 {
-                    bw[y * w_s + x] = if raw_gray[y * w_s + x] < 120 { 0 } else { 255 };
+        let ox2 = (ox1 + ((w_s as f64 * 0.30) as usize).max(350)).min(w_s);
+
+        for x in cx1..cx2 {
+            // Smooth bounds horizontally across dark glyph gaps inside the orange banner.
+            let win_l = x.saturating_sub(14).max(cx1);
+            let win_r = (x + 15).min(cx2);
+            let mut top_vals = Vec::with_capacity(30);
+            let mut bot_vals = Vec::with_capacity(30);
+            for nx in win_l..win_r {
+                if raw_top[nx] != usize::MAX && raw_bot[nx] >= raw_top[nx] {
+                    top_vals.push(raw_top[nx]);
+                    bot_vals.push(raw_bot[nx]);
+                }
+            }
+            if top_vals.is_empty() {
+                continue;
+            }
+            top_vals.sort_unstable();
+            bot_vals.sort_unstable();
+            let ot = top_vals[top_vals.len() / 2];
+            let ob = bot_vals[bot_vals.len() / 2];
+
+            // Clear yellow/orange decorative trim above and inside this column's banner only.
+            let col_cy1 = ot.saturating_sub(42);
+            let col_cy2 = (ob + 2).min(h_s);
+            for y in col_cy1..col_cy2 {
+                bw[y * w_s + x] = 255;
+            }
+
+            if x >= ox1 && x < ox2 {
+                let text_y1 = (ot + 4).min(h_s);
+                let text_y2 = ob.saturating_sub(2).min(h_s);
+                if text_y2 > text_y1 {
+                    for y in text_y1..text_y2 {
+                        bw[y * w_s + x] = if raw_gray[y * w_s + x] < 120 { 0 } else { 255 };
+                    }
                 }
             }
         }
@@ -394,5 +641,138 @@ mod tests {
         assert_eq!(px(150, 132), 0);
         assert_eq!(px(180, 283), 0);
         assert_eq!(px(200, 415), 255);
+    }
+
+    #[test]
+    fn preserves_white_glyphs_in_a_saturated_pill_between_light_pills() {
+        let mut f = Frame::new(800, 300, vec![20; 800 * 300 * 3]);
+        fill_rect(&mut f, 80, 35, 720, 75, [245, 245, 245]);
+        fill_rect(&mut f, 80, 85, 720, 125, [230, 35, 150]);
+        fill_rect(&mut f, 220, 98, 580, 103, [255, 255, 255]);
+        fill_rect(&mut f, 80, 145, 720, 185, [245, 245, 245]);
+        fill_rect(&mut f, 80, 128, 720, 142, [130, 70, 110]);
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        assert_eq!(px(400, 100), 0);
+        assert_eq!(px(400, 135), 255);
+    }
+
+    #[test]
+    fn dark_button_against_bright_sky_has_no_black_interior_halo() {
+        let mut f = Frame::new(800, 300, vec![0; 800 * 300 * 3]);
+        fill_rect(&mut f, 0, 0, 800, 300, [100, 180, 230]);
+        fill_rect(&mut f, 220, 90, 580, 190, [12, 24, 62]);
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        assert_eq!(px(223, 140), 255);
+        assert_eq!(px(240, 140), 255);
+    }
+
+    #[test]
+    fn tilted_orange_banner_does_not_erase_dialogue_line_below_left_side() {
+        let mut f = Frame::new(1140, 420, vec![0u8; 1140 * 420 * 3]);
+        // Dark room top + olive dialogue box bottom
+        fill_rect(&mut f, 0, 0, 1140, 210, [20, 18, 12]);
+        fill_rect(&mut f, 0, 210, 1140, 420, [112, 97, 68]);
+
+        // Tilted orange speaker banner: y=130..208 on left, tilting down to y=185..263 on right
+        for x in 40..1130 {
+            let slope = ((x - 40) as f64 / 1090.0 * 55.0) as usize;
+            for y in (130 + slope)..(208 + slope) {
+                let idx = (y * 1140 + x) * 3;
+                f.rgb[idx] = 250;
+                f.rgb[idx + 1] = 148;
+                f.rgb[idx + 2] = 5;
+            }
+        }
+        // Dark speaker glyph stroke inside left orange banner
+        fill_rect(&mut f, 90, 155, 190, 185, [30, 25, 20]);
+        // White Line 1 dialogue stroke right below left side of orange banner (y=232..262)
+        // Note: on the right side, the tilted orange banner extends down to y=263!
+        fill_rect(&mut f, 95, 232, 340, 262, [255, 255, 255]);
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        // Both speaker stroke and Line 1 dialogue stroke must survive!
+        assert_eq!(
+            px(140, 170),
+            0,
+            "speaker text on orange banner should be preserved"
+        );
+        assert_eq!(
+            px(180, 246),
+            0,
+            "Line 1 white dialogue text below tilted banner must not be erased"
+        );
+    }
+
+    #[test]
+    fn preserves_short_dark_text_on_left_of_white_choice_pill() {
+        let mut f = Frame::new(1280, 720, vec![0u8; 1280 * 720 * 3]);
+        fill_rect(&mut f, 0, 0, 1280, 720, [28, 25, 22]);
+        // Bright white rounded-style choice pill (height 44px -> 33px scaled)
+        fill_rect(&mut f, 240, 220, 780, 264, [248, 248, 245]);
+        // 4 dense dark-brown glyphs ("落ち着け") on the left side of the pill
+        for i in 0..4 {
+            let gx = 262 + i * 32;
+            fill_rect(&mut f, gx, 226, gx + 24, 232, [55, 38, 24]);
+            fill_rect(&mut f, gx + 9, 226, gx + 15, 258, [55, 38, 24]);
+            fill_rect(&mut f, gx, 252, gx + 24, 258, [55, 38, 24]);
+        }
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        for i in 0..4 {
+            let gx = 262 + i * 32;
+            assert_eq!(
+                px(gx + 12, 242),
+                0,
+                "glyph {i} center stroke on left side of white pill must survive preprocessing"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_1080p_white_choice_pill_even_when_left_text_leaves_short_blank_tail() {
+        let mut f = Frame::new(1920, 1080, vec![0u8; 1920 * 1080 * 3]);
+        fill_rect(&mut f, 0, 0, 1920, 1080, [24, 22, 20]);
+        // 460px-wide white choice pill at 1080p with 150px of dark text on the left
+        fill_rect(&mut f, 300, 320, 760, 372, [248, 248, 246]);
+        for i in 0..4 {
+            let gx = 324 + i * 36;
+            fill_rect(&mut f, gx, 328, gx + 28, 334, [55, 38, 24]);
+            fill_rect(&mut f, gx + 11, 328, gx + 17, 364, [55, 38, 24]);
+            fill_rect(&mut f, gx, 358, gx + 28, 364, [55, 38, 24]);
+        }
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        // Outer pill border halo must be cleared to white (255), while all 4 glyphs stay black (0)
+        assert_eq!(px(300, 320), 255, "pill top-left border halo must be cleared");
+        for i in 0..4 {
+            let gx = 324 + i * 36;
+            assert_eq!(px(gx + 14, 346), 0, "1080p white pill glyph {i} must survive");
+        }
     }
 }

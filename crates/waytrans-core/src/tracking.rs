@@ -1,7 +1,13 @@
+use std::sync::Arc;
+
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::types::{significant_overlap, DialogueBlock, Rect};
+use crate::appearance::relative_luminance;
+use crate::diff::border_ring_polarity_delta;
+use crate::types::{
+    significant_overlap, BackgroundGradient, BackgroundPatch, DialogueBlock, Rect, TextBlockStyle,
+};
 
 static SOFT_PUNCT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[…・.。、\s]+|[…・.。、\s]+$").expect("valid regex"));
@@ -117,8 +123,86 @@ pub fn same_place(a: &DialogueBlock, b: &DialogueBlock, tol: i32) -> bool {
     (a.left - b.left).abs() <= tol && (a.top - b.top).abs() <= tol
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SurfacePolarity {
+    Dark,
+    Light,
+}
+
+impl SurfacePolarity {
+    pub fn from_bg_rgba(bg_rgba: Option<[u8; 4]>) -> Self {
+        match bg_rgba {
+            Some([r, g, b, _]) if relative_luminance([r, g, b]) >= 0.35 => Self::Light,
+            _ => Self::Dark,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SurfaceSample {
+    pub polarity: SurfacePolarity,
+    pub border_sig: Vec<u8>,
+    pub bg_patch: Option<Arc<BackgroundPatch>>,
+    pub bg_rgba: Option<[u8; 4]>,
+    pub bg_gradient: Option<BackgroundGradient>,
+    pub text_style: Option<TextBlockStyle>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SurfacePalette {
+    pub dark: Option<SurfaceSample>,
+    pub light: Option<SurfaceSample>,
+}
+
+impl SurfacePalette {
+    pub fn insert(&mut self, sample: SurfaceSample) {
+        match sample.polarity {
+            SurfacePolarity::Dark => self.dark = Some(sample),
+            SurfacePolarity::Light => self.light = Some(sample),
+        }
+    }
+
+    pub fn match_live(&self, live_border_sig: &[u8]) -> Option<&SurfaceSample> {
+        for candidate in [self.dark.as_ref(), self.light.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if candidate.border_sig.len() != live_border_sig.len() || live_border_sig.is_empty() {
+                continue;
+            }
+            if border_ring_polarity_delta(&candidate.border_sig, live_border_sig) != 0 {
+                continue;
+            }
+            let mut active = 0usize;
+            let mut diff_sum = 0u32;
+            let mut changed_cells = 0usize;
+            for (&a, &b) in candidate.border_sig.iter().zip(live_border_sig.iter()) {
+                if a == 128 || b == 128 {
+                    continue;
+                }
+                active += 1;
+                let d = a.abs_diff(b);
+                diff_sum += d as u32;
+                if d > 24 {
+                    changed_cells += 1;
+                }
+            }
+            if active >= 24 && changed_cells < 28 && diff_sum <= 2400 {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    pub fn clear(&mut self) {
+        self.dark = None;
+        self.light = None;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StickySubtitle {
+    pub bg_patch: Option<Arc<BackgroundPatch>>,
     pub source_text: String,
     pub trans: String,
     pub src_rect: Rect,
@@ -130,6 +214,11 @@ pub struct StickySubtitle {
     pub src_patch_sig: Option<Vec<u8>>,
     pub border_sig: Option<Vec<u8>>,
     pub bg_rgba: Option<[u8; 4]>,
+    pub bg_gradient: Option<BackgroundGradient>,
+    pub text_style: Option<TextBlockStyle>,
+    pub surface_palette: SurfacePalette,
+    pub underlay_sig: Option<Vec<u8>>,
+    pub right_tail_sig: Option<Vec<u8>>,
     pub miss_count: usize,
 }
 
@@ -139,6 +228,7 @@ pub struct ReconcileResult {
     pub new_blocks: Vec<DialogueBlock>,
     pub removed_any: bool,
     pub needs_followup_scan: bool,
+    pub refreshed_indices: Vec<usize>,
 }
 
 pub struct StableReadTracker {
@@ -156,7 +246,11 @@ impl StableReadTracker {
         }
     }
 
-    pub fn update<F>(&mut self, blocks: &[DialogueBlock], fast_track_fn: F) -> (Vec<DialogueBlock>, bool)
+    pub fn update<F>(
+        &mut self,
+        blocks: &[DialogueBlock],
+        fast_track_fn: F,
+    ) -> (Vec<DialogueBlock>, bool)
     where
         F: Fn(&DialogueBlock) -> bool,
     {
@@ -223,42 +317,68 @@ impl SubtitleReconciler {
     {
         let mut surviving: Vec<StickySubtitle> = Vec::new();
         let mut patch_locked_indices: Vec<usize> = Vec::new();
+        let mut refreshed_indices: Vec<usize> = Vec::new();
         let mut removed_any = false;
 
         for sub_orig in sticky_subtitles {
             let mut sub = sub_orig.clone();
 
+            let extended_in_raw = raw_blocks.iter().any(|rb| {
+                same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)
+            });
+            if extended_in_raw {
+                removed_any = true;
+                continue;
+            }
+
             if let Some(ref f_inplace) = inplace_unchanged_fn {
-                if f_inplace(&sub) {
+                let conflicting_raw = raw_blocks.iter().any(|rb| {
+                    significant_overlap(sub.src_rect, rb.rect(), 0.35)
+                        && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+                });
+                if f_inplace(&sub) && !conflicting_raw {
                     sub.miss_count = 0;
                     surviving.push(sub);
                     continue;
                 }
-            } else {
-                let extended_in_raw = raw_blocks.iter().any(|rb| {
-                    same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)
-                });
-                if extended_in_raw {
-                    removed_any = true;
-                    continue;
-                }
             }
 
-            let matched_raw = raw_blocks.iter().any(|rb| {
+            let matched_rb = raw_blocks.iter().find(|rb| {
                 significant_overlap(sub.src_rect, rb.rect(), 0.35)
                     && is_same_source_text(&sub.source_text, &rb.combined_text, 0.75)
                     && !is_grown_sentence(&sub.source_text, &rb.combined_text)
             });
-            if matched_raw {
+            if let Some(rb) = matched_rb {
                 sub.miss_count = 0;
-                if let (Some(ref f_src), Some(ref f_refresh)) = (&source_unchanged_fn, &refresh_patch_fn) {
-                    if !f_src(&sub) {
+                let mut refreshed = false;
+                let new_rect = rb.rect();
+                let rect_shifted = (new_rect.left - sub.src_rect.left).abs() > 3
+                    || (new_rect.top - sub.src_rect.top).abs() > 3
+                    || (new_rect.right - sub.src_rect.right).abs() > 3
+                    || (new_rect.bottom - sub.src_rect.bottom).abs() > 3;
+                let rect_grew = new_rect.left < sub.src_rect.left - 1
+                    || new_rect.right > sub.src_rect.right + 1
+                    || new_rect.top < sub.src_rect.top - 1
+                    || new_rect.bottom > sub.src_rect.bottom + 1;
+                if rect_shifted || rect_grew {
+                    sub.src_rect = new_rect;
+                    refreshed = true;
+                }
+                if let (Some(ref f_src), Some(ref f_refresh)) =
+                    (&source_unchanged_fn, &refresh_patch_fn)
+                {
+                    if refreshed || !f_src(&sub) {
                         if let Some(sig) = f_refresh(&sub) {
                             sub.src_patch_sig = Some(sig);
+                            refreshed = true;
                         }
                     }
                 }
+                let idx = surviving.len();
                 surviving.push(sub);
+                if refreshed {
+                    refreshed_indices.push(idx);
+                }
                 continue;
             }
 
@@ -322,6 +442,7 @@ impl SubtitleReconciler {
             new_blocks,
             removed_any,
             needs_followup_scan,
+            refreshed_indices,
         }
     }
 }
@@ -346,9 +467,15 @@ mod tests {
     fn grown_completed_sentence_replaces_truncated_subtitle() {
         let rec = SubtitleReconciler::new(2);
         let truncated = StickySubtitle {
+            bg_patch: None,
             source_text: "しかもなんか、バラエティ".into(),
             trans: "What's more, it's a variety teddy".into(),
-            src_rect: Rect { left: 80, top: 760, right: 520, bottom: 825 },
+            src_rect: Rect {
+                left: 80,
+                top: 760,
+                right: 520,
+                bottom: 825,
+            },
             pos_x: 80,
             pos_y: 760,
             font_size: 22,
@@ -357,6 +484,11 @@ mod tests {
             src_patch_sig: Some(vec![1; 256]),
             border_sig: None,
             bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            surface_palette: SurfacePalette::default(),
+            underlay_sig: None,
+            right_tail_sig: None,
             miss_count: 0,
         };
         let completed = blk("しかもなんか、バラエティ番組みたいな…", 80, 760, 920, 825);
@@ -388,9 +520,15 @@ mod tests {
     fn unmasked_peek_evicts_partial_typewriter_pill_immediately() {
         let rec = SubtitleReconciler::new(2);
         let partial_left = StickySubtitle {
+            bg_patch: None,
             source_text: "しかもなんか、バ".into(),
             trans: "What's more, Pa".into(),
-            src_rect: Rect { left: 60, top: 140, right: 300, bottom: 176 },
+            src_rect: Rect {
+                left: 60,
+                top: 140,
+                right: 300,
+                bottom: 176,
+            },
             pos_x: 60,
             pos_y: 140,
             font_size: 20,
@@ -399,12 +537,23 @@ mod tests {
             src_patch_sig: Some(vec![1; 256]),
             border_sig: None,
             bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            surface_palette: SurfacePalette::default(),
+            underlay_sig: None,
+            right_tail_sig: None,
             miss_count: 0,
         };
         let partial_right = StickySubtitle {
+            bg_patch: None,
             source_text: "みたいな".into(),
             trans: "I want to build it".into(),
-            src_rect: Rect { left: 640, top: 140, right: 800, bottom: 176 },
+            src_rect: Rect {
+                left: 640,
+                top: 140,
+                right: 800,
+                bottom: 176,
+            },
             pos_x: 640,
             pos_y: 140,
             font_size: 20,
@@ -413,6 +562,11 @@ mod tests {
             src_patch_sig: Some(vec![2; 256]),
             border_sig: None,
             bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            surface_palette: SurfacePalette::default(),
+            underlay_sig: None,
+            right_tail_sig: None,
             miss_count: 0,
         };
         let full_raw = blk("しかもなんか、バラエティ番組みたいな…", 60, 140, 820, 176);

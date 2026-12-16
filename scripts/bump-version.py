@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bump waytrans workspace SemVer in Cargo.toml, CHANGELOG.md, and docs/PRD.md."""
+"""Bump waytrans workspace SemVer in Cargo.toml and CHANGELOG.md."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CARGO_TOML = ROOT / "Cargo.toml"
 CHANGELOG_FILE = ROOT / "CHANGELOG.md"
-PRD_FILE = ROOT / "docs" / "PRD.md"
 
 SEMVER_RE = re.compile(
     r"^(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z]+)\.(\d+))?$"
@@ -21,7 +20,6 @@ WORKSPACE_VERSION_RE = re.compile(
     r'(\[workspace\.package\][^\[]*?^version\s*=\s*")([^"]+)(")',
     re.MULTILINE | re.DOTALL,
 )
-PRD_VERSION_RE = re.compile(r"(Rust v2 workspace `)([^`]+)(`)")
 
 
 class SemVer:
@@ -130,19 +128,52 @@ def update_changelog_text(text: str, new_version: str, release_date: str) -> str
     return text.replace(marker, replacement, 1)
 
 
-def update_prd_text(text: str, new_version: str) -> str:
-    return PRD_VERSION_RE.sub(rf"\g<1>{new_version}\g<3>", text, count=1)
+def extract_release_notes(changelog_text: str, version: str) -> str:
+    match = re.search(
+        rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+        changelog_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    return match.group(1).strip() if match else ""
+
+
+def has_unreleased_entries(changelog_text: str) -> bool:
+    match = re.search(
+        r"^## \[Unreleased\][^\n]*\n(.*?)(?=^## \[|\Z)",
+        changelog_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    return bool(match and match.group(1).strip())
+
+
+def check_tag_sync(tag: str, cargo_text: str, changelog_text: str) -> str:
+    if not tag.startswith("v"):
+        raise ValueError(f"tag '{tag}' must start with 'v'")
+    version = tag[1:]
+    parse_semver(version)
+    if version != read_workspace_version(cargo_text):
+        raise ValueError(
+            f"tag version {version} does not match Cargo.toml version {read_workspace_version(cargo_text)}"
+        )
+    if not extract_release_notes(changelog_text, version):
+        raise ValueError(f"CHANGELOG.md is missing a non-empty section for {version}")
+    return version
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="bump-version.py",
-        description="Bump workspace version in Cargo.toml, promote [Unreleased] in CHANGELOG.md, and sync docs/PRD.md.",
+        description="Bump workspace version in Cargo.toml and promote [Unreleased] in CHANGELOG.md.",
     )
     parser.add_argument(
         "target",
+        nargs="?",
         help="Bump type (prerelease, release, patch, minor, major) or explicit SemVer (X.Y.Z or X.Y.Z-alpha.N)",
     )
+    utility = parser.add_mutually_exclusive_group()
+    utility.add_argument("--check-tag", metavar="TAG")
+    utility.add_argument("--extract-notes", metavar="VERSION")
+    parser.add_argument("--allow-empty-changelog", action="store_true")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -155,6 +186,33 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.check_tag or args.extract_notes:
+        if args.target:
+            parser.error("utility modes cannot be combined with a bump target")
+        try:
+            changelog_text = CHANGELOG_FILE.read_text(encoding="utf-8")
+            if args.check_tag:
+                version = check_tag_sync(
+                    args.check_tag,
+                    CARGO_TOML.read_text(encoding="utf-8"),
+                    changelog_text,
+                )
+                print(version)
+            else:
+                notes = extract_release_notes(changelog_text, args.extract_notes)
+                if not notes:
+                    raise ValueError(
+                        f"CHANGELOG.md is missing a non-empty section for {args.extract_notes}"
+                    )
+                print(notes)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    if not args.target:
+        parser.error("target is required unless using --check-tag or --extract-notes")
+
     try:
         cargo_text = CARGO_TOML.read_text(encoding="utf-8")
         current_str = read_workspace_version(cargo_text)
@@ -164,12 +222,11 @@ def main() -> None:
         today = datetime.date.today().isoformat()
         new_cargo = update_cargo_toml_text(cargo_text, next_str)
         changelog_text = CHANGELOG_FILE.read_text(encoding="utf-8")
+        if not args.allow_empty_changelog and not has_unreleased_entries(changelog_text):
+            raise ValueError(
+                "CHANGELOG.md [Unreleased] section is empty; add entries or pass --allow-empty-changelog"
+            )
         new_changelog = update_changelog_text(changelog_text, next_str, today)
-        new_prd = (
-            update_prd_text(PRD_FILE.read_text(encoding="utf-8"), next_str)
-            if PRD_FILE.is_file()
-            else None
-        )
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -180,8 +237,6 @@ def main() -> None:
 
     CARGO_TOML.write_text(new_cargo, encoding="utf-8")
     CHANGELOG_FILE.write_text(new_changelog, encoding="utf-8")
-    if new_prd is not None:
-        PRD_FILE.write_text(new_prd, encoding="utf-8")
     print(f"bumped {current_str} -> {next_str}")
 
     if args.tag:

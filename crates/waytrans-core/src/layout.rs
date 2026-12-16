@@ -3,25 +3,22 @@ use std::collections::HashSet;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::types::{DialogueBlock, OcrLine, OverlayItem, OverlayStyle, Rect};
+use crate::types::{significant_overlap, DialogueBlock, OcrLine, OverlayItem, OverlayStyle, Rect};
 
 static DATE_CLOCK_HUD_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^(?:\d{1,2}\s*[/:]\s*\d{1,2}|\d{3,4}[日月火水木金土]?)(?:\s*[日月火水木金土昼朝夕夜]{0,2})?$")
         .expect("valid regex")
 });
 static DIGIT_COUNTER_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\d+\s*[人匹枚回個本台件分秒時間日年月階歳円万億%％位番話章]")
-        .expect("valid regex")
+    Regex::new(r"\d+\s*[人匹枚回個本台件分秒時間日年月階歳円万億%％位番話章]").expect("valid regex")
 });
-static INVALID_YOON_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"([ァ-ヶー][ゃゅょ]|[ぁ-んー][ャュョ])").expect("valid regex")
-});
+static INVALID_YOON_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"([ァ-ヶー][ゃゅょ]|[ぁ-んー][ャュョ])").expect("valid regex"));
 static LEADING_CURSOR_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[>▶▷•・\s]+").expect("valid regex"));
 static STRIP_CORE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[…・.。、!?！？「」『』()（）\s]+").expect("valid regex"));
-static PURE_KATA_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[ァ-ヶー]+$").expect("valid regex"));
+static PURE_KATA_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[ァ-ヶー]+$").expect("valid regex"));
 static HIRA_PLUS_KATA_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[ぁ-ん][ァ-ヶー]{3,}$").expect("valid regex"));
 static KANA_DIGIT_GLITCH_RE: Lazy<Regex> =
@@ -41,8 +38,24 @@ const VALID_TWO_CHAR_HIRAGANA: &[&str] = &[
 ];
 
 const FRAGMENT_ONLY_SET: &[&str] = &[
-    "って", "った", "ない", "ます", "した", "です", "から", "けど", "のに", "ので", "らない",
-    "てみる", "ました", "ません", "でした", "ている", "てきた", "だろう",
+    "って",
+    "った",
+    "ない",
+    "ます",
+    "した",
+    "です",
+    "から",
+    "けど",
+    "のに",
+    "ので",
+    "らない",
+    "てみる",
+    "ました",
+    "ません",
+    "でした",
+    "ている",
+    "てきた",
+    "だろう",
 ];
 
 #[inline]
@@ -84,11 +97,15 @@ pub fn is_valid_japanese_dialogue(text: &str, require_complete: bool) -> bool {
     if DATE_CLOCK_HUD_RE.is_match(body) {
         return false;
     }
-    if body.chars().any(|c| matches!(c, '[' | ']' | '{' | '}' | '|' | '<' | '>' | '【' | '】')) {
+    if body
+        .chars()
+        .any(|c| matches!(c, '[' | ']' | '{' | '}' | '|' | '<' | '>'))
+    {
         return false;
     }
     if body.matches('(').count() != body.matches(')').count()
         || body.matches('（').count() != body.matches('）').count()
+        || body.matches('【').count() != body.matches('】').count()
     {
         return false;
     }
@@ -128,7 +145,8 @@ pub fn is_valid_japanese_dialogue(text: &str, require_complete: bool) -> bool {
 
     let cjk_core: String = cjk_chars.iter().collect();
     let kanji_count = cjk_chars.iter().filter(|&&c| is_kanji_char(c)).count();
-    let has_sentence_punct = body.chars().any(|c| matches!(c, '？' | '?' | '！' | '!'));
+    let has_sentence_punct = body.chars().any(|c| matches!(c, '？' | '?' | '！' | '!'))
+        || (body.contains('【') && body.contains('】'));
 
     if kanji_count == 0 {
         let unique: HashSet<char> = cjk_chars.iter().copied().collect();
@@ -136,7 +154,10 @@ pub fn is_valid_japanese_dialogue(text: &str, require_complete: bool) -> bool {
             return false;
         }
 
-        let stroke_chars = cjk_chars.iter().filter(|&&c| LINE_NOISE_SET.contains(c)).count();
+        let stroke_chars = cjk_chars
+            .iter()
+            .filter(|&&c| LINE_NOISE_SET.contains(c))
+            .count();
         if stroke_chars == cjk_chars.len() {
             return false;
         }
@@ -235,10 +256,7 @@ pub fn is_valid_text_line(text: &str, source_lang: &str) -> bool {
     if cleaned.is_empty() {
         return false;
     }
-    let alnum: Vec<char> = cleaned
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let alnum: Vec<char> = cleaned.chars().filter(|c| c.is_alphanumeric()).collect();
     if alnum.len() < 2 {
         return false;
     }
@@ -247,10 +265,7 @@ pub fn is_valid_text_line(text: &str, source_lang: &str) -> bool {
         return false;
     }
     if alnum.len() >= 3 {
-        let unique: HashSet<char> = alnum
-            .iter()
-            .flat_map(|c| c.to_lowercase())
-            .collect();
+        let unique: HashSet<char> = alnum.iter().flat_map(|c| c.to_lowercase()).collect();
         if unique.len() == 1 {
             return false;
         }
@@ -263,7 +278,8 @@ fn cluster_bounds(cluster: &[OcrLine]) -> (i32, i32, i32, i32, i32, String) {
     let min_top = cluster.iter().map(|l| l.top).min().unwrap_or(0);
     let max_right = cluster.iter().map(|l| l.right()).max().unwrap_or(0);
     let max_bottom = cluster.iter().map(|l| l.bottom()).max().unwrap_or(0);
-    let avg_h = (cluster.iter().map(|l| l.height).sum::<i32>() / cluster.len().max(1) as i32).max(1);
+    let avg_h =
+        (cluster.iter().map(|l| l.height).sum::<i32>() / cluster.len().max(1) as i32).max(1);
     let mut ordered = cluster.to_vec();
     ordered.sort_by_key(|l| l.left);
     let combined: String = ordered.into_iter().map(|l| l.text).collect();
@@ -272,7 +288,7 @@ fn cluster_bounds(cluster: &[OcrLine]) -> (i32, i32, i32, i32, i32, String) {
 
 fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
     let (u_left, u_top, u_right, u_bottom, u_h, u_text) = cluster_bounds(upper);
-    let (l_left, l_top, l_right, l_bottom, l_h, _l_text) = cluster_bounds(lower);
+    let (l_left, l_top, l_right, l_bottom, l_h, l_text) = cluster_bounds(lower);
 
     let avg_h = (u_h as f64 + l_h as f64) / 2.0;
     let gap = l_top - u_bottom;
@@ -281,13 +297,13 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
     if (l_cy - u_cy).abs() <= avg_h * 0.55 {
         return false;
     }
-    let min_gap = -((avg_h * 0.20) as i32).max(4);
-    if gap < min_gap || (gap as f64) > avg_h * 0.55 {
+    let min_gap = -((avg_h * 0.42) as i32).max(6);
+    if gap < min_gap || (gap as f64) > avg_h * 0.72 {
         return false;
     }
 
     let height_ratio = u_h as f64 / l_h.max(1) as f64;
-    if !(0.75..=1.33).contains(&height_ratio) {
+    if !(0.66..=1.52).contains(&height_ratio) {
         return false;
     }
 
@@ -299,18 +315,35 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
     }
 
     let u_chars = u_text.chars().count();
+    let l_chars = l_text.chars().count();
     let u_last = match u_text.chars().last() {
         Some(c) => c,
         None => return false,
     };
+    let l_last = l_text.chars().last().unwrap_or(' ');
+    let u_ends_sentence = matches!(u_last, '。' | '！' | '？' | '!' | '?' | '…');
+    let l_ends_sentence = matches!(l_last, '。' | '！' | '？' | '!' | '?' | '…');
 
     let u_width = u_right - u_left;
-    if u_chars < 6 && (u_width as f64) < avg_h * 5.0 {
+    let l_width = l_right - l_left;
+
+    // Never merge a speaker nameplate (short, unpunctuated) into dialogue below it.
+    if !u_ends_sentence && u_chars < 6 && (u_width as f64) < avg_h * 5.0 {
         return false;
     }
-    if matches!(u_last, '。' | '！' | '？' | '!' | '?') {
-        return false;
+
+    // Two consecutive sentences inside the same dialogue box (e.g. "天城だよな！" followed by
+    // "顔本人だったし、つーか名乗ってたぜ！") should merge into a single unified dialogue block
+    // when the lower line is clearly dialogue, while avoiding merging short stacked UI badges.
+    if u_ends_sentence {
+        if u_chars < 3 {
+            return false;
+        }
+        let lower_is_dialogue = l_chars >= 6 || l_ends_sentence || (l_width as f64) >= avg_h * 5.0;
+        return lower_is_dialogue;
     }
+
+    // Short unpunctuated lines without a continuation comma are usually stacked menu choices.
     if u_chars <= 10 && !matches!(u_last, '、' | ',') {
         return false;
     }
@@ -438,6 +471,17 @@ pub fn cluster_text_lines(raw_lines: &[OcrLine]) -> Vec<DialogueBlock> {
     }
 
     blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, block)| {
+            !blocks.iter().enumerate().any(|(j, other)| {
+                i != &j
+                    && other.rect().area() >= block.rect().area() * 2
+                    && significant_overlap(block.rect(), other.rect(), 0.70)
+            })
+        })
+        .map(|(_, block)| block.clone())
+        .collect()
 }
 
 /// Compute initial subtitle placement `(pos_x, pos_y, font_size, max_w, est_height)`.
@@ -450,24 +494,29 @@ pub fn compute_smart_placement(
     style: OverlayStyle,
 ) -> (i32, i32, i32, i32, i32) {
     let font_size = match style {
-        OverlayStyle::Inplace => ((block.avg_line_height as f64 * 0.44).round() as i32).clamp(11, 26),
+        OverlayStyle::Inplace => {
+            ((block.avg_line_height as f64 * 0.48).round() as i32).clamp(12, 30)
+        }
         OverlayStyle::Above => ((block.avg_line_height as f64 * 0.65) as i32).clamp(13, 18),
     };
     let estimated_char_w = font_size as f64 * 0.68;
     let text_len = translated_text.chars().count().max(1) as f64;
-    let natural_w = (text_len * estimated_char_w) as i32 + 18;
+    let natural_w = (text_len * estimated_char_w) as i32 + 24;
 
     let abs_left = scan_offset.0 + block.left;
     let abs_top = scan_offset.1 + block.top;
     let abs_bottom = scan_offset.1 + block.bottom;
 
     if style == OverlayStyle::Inplace {
-        let col_cap = (block.width() + 90).max((block.width() as f64 * 1.55) as i32);
-        let max_w = (viewport_width - 20).min(60.max(col_cap.min(block.width().max(natural_w))));
+        let cover_pad_x = inplace_bleed_x(block.height());
+        let cover_pad_y = inplace_bleed_y(block.height());
+        let covered_w = block.width() + cover_pad_x * 2;
+        let covered_h = block.height() + cover_pad_y * 2;
+        let max_w = (viewport_width - 16).min(covered_w).max(60);
         let lines_est = ((natural_w - 1) / max_w.max(1)) + 1;
-        let est_h = ((lines_est as f64 * font_size as f64 * 1.28) as i32 + 8).max(block.height());
-        let pos_x = abs_left.clamp(8, (viewport_width - max_w - 8).max(8));
-        let pos_y = abs_top.clamp(8, (viewport_height - est_h - 8).max(8));
+        let est_h = ((lines_est as f64 * font_size as f64 * 1.22) as i32 + 12).max(covered_h);
+        let pos_x = (abs_left - cover_pad_x).clamp(4, (viewport_width - max_w - 4).max(4));
+        let pos_y = (abs_top - cover_pad_y).clamp(4, (viewport_height - est_h - 4).max(4));
         return (pos_x, pos_y, font_size, max_w, est_h);
     }
 
@@ -486,6 +535,14 @@ pub fn compute_smart_placement(
     (pos_x, pos_y, font_size, max_w, est_h)
 }
 
+pub fn inplace_bleed_x(src_h: i32) -> i32 {
+    ((src_h.max(1) as f64 * 0.05).round() as i32).clamp(2, 4)
+}
+
+pub fn inplace_bleed_y(src_h: i32) -> i32 {
+    ((src_h.max(1) as f64 * 0.05).round() as i32).clamp(2, 4)
+}
+
 /// Horizontal wrap ceiling for an `inplace` pill on multi-column pages.
 pub fn compute_inplace_wrap_width(
     item: &OverlayItem,
@@ -500,8 +557,29 @@ pub fn compute_inplace_wrap_width(
     let src_bottom = item.src_bottom_mon;
 
     let mut limit = avail_w.max(80);
+    let mut tight_cap = limit;
     if src_w > 0 {
-        limit = limit.min(80.max(src_w + 90).max((src_w as f64 * 1.55) as i32));
+        let src_h = (src_bottom - src_top).max(1);
+        tight_cap = ((src_w as f64 * 1.15).round() as i32).max(src_w + inplace_bleed_x(src_h) * 2);
+    }
+    let surface_room = item
+        .text_style
+        .and_then(|s| s.surface_rect)
+        .and_then(|surf| {
+            if surf.right > pos_x + 24 {
+                let cap = ((src_w as f64 * 2.25).round() as i32).max(src_w + 260);
+                Some((surf.right - pos_x - 8).max(tight_cap).min(cap))
+            } else {
+                None
+            }
+        });
+    if let Some(room) = surface_room {
+        limit = limit.min(room);
+    } else if src_w > 0 {
+        let fallback_room = ((src_w as f64 * 1.85).round() as i32)
+            .max(src_w + 180)
+            .max(tight_cap);
+        limit = limit.min(fallback_room.max(40));
     }
 
     let right_edge_min = if src_w > 0 {
@@ -526,7 +604,12 @@ pub fn compute_inplace_wrap_width(
             other.max_width
         };
         let oh = (other.src_bottom_mon - other.src_top_mon).max(1);
-        candidates.push(Rect::from_xywh(other.src_left_mon, other.src_top_mon, ow, oh));
+        candidates.push(Rect::from_xywh(
+            other.src_left_mon,
+            other.src_top_mon,
+            ow,
+            oh,
+        ));
     }
 
     for obs in candidates {
@@ -542,17 +625,20 @@ pub fn compute_inplace_wrap_width(
 }
 
 #[inline]
-fn rects_overlap_xywh(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+fn rects_overlap_xywh(
+    ax: i32,
+    ay: i32,
+    aw: i32,
+    ah: i32,
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+) -> bool {
     ax < (bx + bw) && bx < (ax + aw) && ay < (by + bh) && by < (ay + ah)
 }
 
-fn walk_clear_y<F>(
-    start_y: i32,
-    h1: i32,
-    direction: i32,
-    max_y: i32,
-    hit_fn: F,
-) -> Option<i32>
+fn walk_clear_y<F>(start_y: i32, h1: i32, direction: i32, max_y: i32, hit_fn: F) -> Option<i32>
 where
     F: Fn(i32) -> Option<(i32, i32, i32, i32)>,
 {
@@ -619,13 +705,14 @@ pub fn resolve_subtitle_collisions(
         let max_y = (viewport_height - h1 - 4).max(4);
         let mut y1 = orig_y.clamp(4, max_y);
 
-        let first_placed_hit = |cy: i32, placed_vec: &[(usize, i32, i32, i32, i32)]| -> Option<(i32, i32, i32, i32)> {
-            placed_vec
-                .iter()
-                .copied()
-                .find(|&(_, bx, by, bw, bh)| rects_overlap_xywh(x1, cy, w1, h1, bx, by, bw, bh))
-                .map(|(_, bx, by, bw, bh)| (bx, by, bw, bh))
-        };
+        let first_placed_hit =
+            |cy: i32, placed_vec: &[(usize, i32, i32, i32, i32)]| -> Option<(i32, i32, i32, i32)> {
+                placed_vec
+                    .iter()
+                    .copied()
+                    .find(|&(_, bx, by, bw, bh)| rects_overlap_xywh(x1, cy, w1, h1, bx, by, bw, bh))
+                    .map(|(_, bx, by, bw, bh)| (bx, by, bw, bh))
+            };
         let first_source_hit = |cy: i32| -> Option<(i32, i32, i32, i32)> {
             padded_sources
                 .iter()
@@ -733,7 +820,10 @@ mod tests {
             "デーデー",
             "あああ",
         ] {
-            assert!(!is_valid_japanese_dialogue(bad, true), "should reject {bad}");
+            assert!(
+                !is_valid_japanese_dialogue(bad, true),
+                "should reject {bad}"
+            );
         }
         for ok in [
             "部屋で見てみる",
@@ -754,11 +844,46 @@ mod tests {
     #[test]
     fn clusters_paragraphs_but_never_menu_choices_or_speaker() {
         let lines = vec![
-            OcrLine { text: "花村陽介".into(), left: 100, top: 720, width: 130, height: 34, conf: 90.0 },
-            OcrLine { text: "明日は日曜だし、".into(), left: 100, top: 770, width: 360, height: 36, conf: 90.0 },
-            OcrLine { text: "朝イチでジュネスに集合な".into(), left: 104, top: 814, width: 440, height: 36, conf: 90.0 },
-            OcrLine { text: "部屋で見てみる".into(), left: 108, top: 138, width: 398, height: 78, conf: 90.0 },
-            OcrLine { text: "まだ戻らない".into(), left: 96, top: 230, width: 336, height: 51, conf: 90.0 },
+            OcrLine {
+                text: "花村陽介".into(),
+                left: 100,
+                top: 720,
+                width: 130,
+                height: 34,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "明日は日曜だし、".into(),
+                left: 100,
+                top: 770,
+                width: 360,
+                height: 36,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "朝イチでジュネスに集合な".into(),
+                left: 104,
+                top: 814,
+                width: 440,
+                height: 36,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "部屋で見てみる".into(),
+                left: 108,
+                top: 138,
+                width: 398,
+                height: 78,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "まだ戻らない".into(),
+                left: 96,
+                top: 230,
+                width: 336,
+                height: 51,
+                conf: 90.0,
+            },
         ];
         let blocks = cluster_text_lines(&lines);
         let texts: Vec<&str> = blocks.iter().map(|b| b.combined_text.as_str()).collect();
@@ -774,14 +899,88 @@ mod tests {
     }
 
     #[test]
+    fn suppresses_enclosed_phantom_sub_block() {
+        let lines = vec![
+            OcrLine {
+                text: "大きな台詞の行です".into(),
+                left: 100,
+                top: 100,
+                width: 300,
+                height: 100,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "小箱".into(),
+                left: 150,
+                top: 140,
+                width: 20,
+                height: 8,
+                conf: 20.0,
+            },
+            OcrLine {
+                text: "選択肢一".into(),
+                left: 100,
+                top: 260,
+                width: 180,
+                height: 36,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "選択肢二".into(),
+                left: 100,
+                top: 315,
+                width: 180,
+                height: 36,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "話者".into(),
+                left: 100,
+                top: 420,
+                width: 90,
+                height: 28,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "台詞です".into(),
+                left: 100,
+                top: 465,
+                width: 220,
+                height: 32,
+                conf: 90.0,
+            },
+        ];
+        let blocks = cluster_text_lines(&lines);
+        assert!(blocks.iter().all(|b| b.combined_text != "小箱"));
+        assert!(blocks.iter().any(|b| b.combined_text == "選択肢一"));
+        assert!(blocks.iter().any(|b| b.combined_text == "選択肢二"));
+        assert!(blocks.iter().any(|b| b.combined_text == "話者"));
+        assert!(blocks.iter().any(|b| b.combined_text == "台詞です"));
+    }
+
+    #[test]
     fn rejects_chopped_ending_tails_and_merges_wide_dialogue_gaps() {
         assert!(!is_valid_japanese_dialogue("たぜ!", true));
         assert!(!is_valid_japanese_dialogue("てたよ!", true));
         assert!(is_valid_japanese_dialogue("えっ!", true));
 
         let lines = vec![
-            OcrLine { text: "本人だったし、つか".into(), left: 120, top: 760, width: 380, height: 48, conf: 88.0 },
-            OcrLine { text: "たぜ!".into(), left: 620, top: 762, width: 110, height: 46, conf: 85.0 },
+            OcrLine {
+                text: "本人だったし、つか".into(),
+                left: 120,
+                top: 760,
+                width: 380,
+                height: 48,
+                conf: 88.0,
+            },
+            OcrLine {
+                text: "たぜ!".into(),
+                left: 620,
+                top: 762,
+                width: 110,
+                height: 46,
+                conf: 85.0,
+            },
         ];
         let blocks = cluster_text_lines(&lines);
         assert_eq!(blocks.len(), 1);
@@ -802,7 +1001,10 @@ mod tests {
             src_w: actual_w,
             src_top_mon: y,
             src_bottom_mon: y + h,
+            bg_patch: None,
             bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
         };
 
         // 1. Same-row narrowed pill (actual_w=110, stale max_width=260) next to neighbor at x=240.
@@ -865,6 +1067,88 @@ mod tests {
         ];
         let blocks = cluster_text_lines(&lines);
         assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].combined_text, "しかもなんか、バラエティ番組みたいな…");
+        assert_eq!(
+            blocks[0].combined_text,
+            "しかもなんか、バラエティ番組みたいな…"
+        );
+    }
+
+    #[test]
+    fn merges_two_sentence_dialogue_box_while_keeping_speaker_separate() {
+        let lines = vec![
+            OcrLine {
+                text: "花村陽介".into(),
+                left: 72,
+                top: 158,
+                width: 280,
+                height: 44,
+                conf: 91.0,
+            },
+            OcrLine {
+                text: "天城だよな！".into(),
+                left: 88,
+                top: 244,
+                width: 320,
+                height: 46,
+                conf: 92.0,
+            },
+            OcrLine {
+                text: "顔本人だったし、つーか名乗ってたぜ！".into(),
+                left: 88,
+                top: 308,
+                width: 940,
+                height: 46,
+                conf: 90.0,
+            },
+        ];
+        let blocks = cluster_text_lines(&lines);
+        let texts: Vec<&str> = blocks.iter().map(|b| b.combined_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "花村陽介",
+                "天城だよな！\n顔本人だったし、つーか名乗ってたぜ！",
+            ]
+        );
+        // Combined dialogue block covers from top of Line 1 to bottom of Line 2
+        assert_eq!(blocks[1].top, 244);
+        assert_eq!(blocks[1].bottom, 354);
+    }
+
+    #[test]
+    fn merges_multiline_dialogue_with_overlapping_ocr_box_padding_and_height_jitter() {
+        let lines = vec![
+            OcrLine {
+                text: "花村陽介".into(),
+                left: 42,
+                top: 60,
+                width: 216,
+                height: 40,
+                conf: 90.0,
+            },
+            OcrLine {
+                text: "しかもなんか、バラエティ番組みたいな・".into(),
+                left: 61,
+                top: 123,
+                width: 785,
+                height: 56,
+                conf: 88.0,
+            },
+            OcrLine {
+                text: "何だコレ、今までのもこうだったのか?".into(),
+                left: 58,
+                top: 159,
+                width: 752,
+                height: 76,
+                conf: 88.0,
+            },
+        ];
+        let blocks = cluster_text_lines(&lines);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].combined_text, "花村陽介");
+        assert_eq!(
+            blocks[1].combined_text,
+            "しかもなんか、バラエティ番組みたいな・\n何だコレ、今までのもこうだったのか?"
+        );
     }
 }

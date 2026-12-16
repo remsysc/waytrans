@@ -10,16 +10,20 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use tracing::info;
+use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
+use waytrans_core::layout::compute_smart_placement;
 use waytrans_core::live::{LiveSession, LiveSessionConfig};
 use waytrans_core::translator::{
     detect_local_ollama_model, find_profile_for_window, unload_local_ollama_model,
     TranslatorService,
 };
 use waytrans_core::{
-    load_appearance_config, AppearanceOverrides, ContrastMode, Engine, OverlayAppearance,
-    OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture,
+    load_appearance_config, AppearanceOverrides, ContrastMode, DialogueBlock, Engine, Frame,
+    OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture,
 };
-use waytrans_ocr::{read_blocks_from_frame, setup_japanese_models, DynamicOcr, OcrBackendKind};
+use waytrans_ocr::{
+    read_blocks_from_frame, setup_japanese_models, setup_onnx_models, DynamicOcr, OcrBackendKind,
+};
 
 #[cfg(target_os = "linux")]
 use waytrans_wayland::{
@@ -140,7 +144,12 @@ fn resolve_engine_and_model(
     }
 }
 
-const VERSION_STR: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("WAYTRANS_BUILD_ID"), ")");
+const VERSION_STR: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("WAYTRANS_BUILD_ID"),
+    ")"
+);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -183,7 +192,7 @@ struct Args {
     live: bool,
 
     /// Polling interval in seconds for live translation (min 0.05)
-    #[arg(long, default_value_t = 0.15)]
+    #[arg(long, default_value_t = 0.05)]
     interval: f64,
 
     /// Enable full-screen HUD mode without region selection
@@ -294,7 +303,7 @@ struct Args {
     #[arg(long)]
     stop_live: bool,
 
-    /// Download high-accuracy Japanese OCR models into ~/.local/share/tessdata
+    /// Download OCR models for the selected --ocr-engine (Tesseract tessdata or ONNX det/rec/dict)
     #[arg(long)]
     setup_models: bool,
 
@@ -398,7 +407,6 @@ fn stop_live() -> bool {
     true
 }
 
-
 #[cfg(target_os = "linux")]
 fn run_live_loop(args: &Args) -> i32 {
     let Some(_lock) = acquire_live_lock() else {
@@ -425,13 +433,28 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     }
 
-    let ocr = DynamicOcr::new(args.ocr_engine.into(), true, true, args.onnx_model_dir.clone());
+    let ocr = DynamicOcr::new(
+        args.ocr_engine.into(),
+        true,
+        true,
+        args.onnx_model_dir.clone(),
+    );
     if let Err(e) = ocr.check_available() {
         eprintln!("OCR engine '{}' unavailable: {e}", ocr.backend_name());
         notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
         let _ = fs::remove_file(&pid_path);
         return 1;
     }
+
+    let appearance = match resolve_overlay_appearance(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Appearance config error: {e}");
+            notify_fallback("Config Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(&pid_path);
+            return 1;
+        }
+    };
 
     let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
     let (scan_x, scan_y, scan_w, scan_h) = if use_fullscreen {
@@ -502,23 +525,6 @@ fn run_live_loop(args: &Args) -> i32 {
         capture.captures_own_overlay()
     );
 
-    notify_fallback(
-        "Game HUD Mode Active",
-        &format!(
-            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
-        ),
-        &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
-    );
-
-    let appearance = match resolve_overlay_appearance(args) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("Appearance config error: {e}");
-            notify_fallback("Config Error", &e.to_string(), "waytrans");
-            let _ = fs::remove_file(&pid_path);
-            return 1;
-        }
-    };
     let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
         Ok(o) => o,
         Err(e) => {
@@ -527,6 +533,14 @@ fn run_live_loop(args: &Args) -> i32 {
             return 1;
         }
     };
+
+    notify_fallback(
+        "Game HUD Mode Active",
+        &format!(
+            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
+        ),
+        &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
+    );
 
     let resolved_profile = args.profile.clone().or_else(|| {
         get_active_window_identity()
@@ -642,8 +656,14 @@ fn run_oneshot(args: &Args) -> i32 {
         }
     };
 
-    let ocr = DynamicOcr::new(args.ocr_engine.into(), false, false, args.onnx_model_dir.clone());
-    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0) {
+    let ocr = DynamicOcr::new(
+        args.ocr_engine.into(),
+        false,
+        false,
+        args.onnx_model_dir.clone(),
+    );
+    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0)
+    {
         Ok(b) => b,
         Err(e) => {
             eprintln!("OCR error: {e}");
@@ -674,16 +694,31 @@ fn run_oneshot(args: &Args) -> i32 {
         None,
     )
     .with_profile(resolved_profile);
-    let translated = match translator.translate_single(&source_text, &args.source, &args.target) {
-        Ok(t) if !t.trim().is_empty() => t,
-        Ok(_) => {
-            notify_fallback(&source_text, "Translation returned empty result.", "waytrans");
-            return 0;
-        }
-        Err(e) => {
-            eprintln!("Translation error: {e}");
-            notify_fallback("Translation Error", &e.to_string(), "waytrans");
-            return 1;
+    let translations =
+        translator.translate_contextual_blocks(&blocks, rh as i32, &[], &args.source, &args.target);
+    let translated_lines: Vec<&str> = translations
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let translated = if !translated_lines.is_empty() {
+        translated_lines.join("\n")
+    } else {
+        match translator.translate_single(&source_text, &args.source, &args.target) {
+            Ok(t) if !t.trim().is_empty() => t,
+            Ok(_) => {
+                notify_fallback(
+                    &source_text,
+                    "Translation returned empty result.",
+                    "waytrans",
+                );
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("Translation error: {e}");
+                notify_fallback("Translation Error", &e.to_string(), "waytrans");
+                return 1;
+            }
         }
     };
 
@@ -700,21 +735,17 @@ fn run_oneshot(args: &Args) -> i32 {
     if !args.no_overlay {
         let appearance = resolve_overlay_appearance(args).unwrap_or_default();
         if let Ok(mut overlay) = WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
-            let mut items = vec![OverlayItem {
-                pos_x: (rx - mon_x).max(8),
-                pos_y: (ry - mon_y).max(8),
-                font_size: 16,
-                max_width: rw.min(850) as i32,
-                est_height: 40,
-                actual_w: rw.min(850) as i32,
-                trans: translated,
-                src_left_mon: rx - mon_x,
-                src_w: rw as i32,
-                src_top_mon: ry - mon_y,
-                src_bottom_mon: (ry - mon_y) + rh as i32,
-                bg_rgba: None,
-            }];
-            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (rx - mon_x, ry - mon_y));
+            let scan_offset = (rx - mon_x, ry - mon_y);
+            let mut items = build_oneshot_overlay_items(
+                &frame,
+                &blocks,
+                &translations,
+                &translated,
+                mon_w as i32,
+                mon_h as i32,
+                scan_offset,
+            );
+            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, scan_offset);
             let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
             thread::sleep(Duration::from_secs(wait_secs));
             overlay.shutdown();
@@ -739,7 +770,12 @@ fn run_live_loop(args: &Args) -> i32 {
         return 0;
     };
 
-    let ocr = DynamicOcr::new(args.ocr_engine.into(), true, true, args.onnx_model_dir.clone());
+    let ocr = DynamicOcr::new(
+        args.ocr_engine.into(),
+        true,
+        true,
+        args.onnx_model_dir.clone(),
+    );
     if let Err(e) = ocr.check_available() {
         notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
         return 1;
@@ -758,15 +794,14 @@ fn run_live_loop(args: &Args) -> i32 {
     let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
 
-    let capture = match WindowsCapture::new(
-        scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            notify_fallback("Capture Error", &e.to_string(), "waytrans");
-            return 1;
-        }
-    };
+    let capture =
+        match WindowsCapture::new(scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h) {
+            Ok(c) => c,
+            Err(e) => {
+                notify_fallback("Capture Error", &e.to_string(), "waytrans");
+                return 1;
+            }
+        };
 
     let appearance = match resolve_overlay_appearance(args) {
         Ok(a) => a,
@@ -818,7 +853,11 @@ fn run_live_loop(args: &Args) -> i32 {
     };
 
     let base_interval = Duration::from_secs_f64(args.interval.max(0.05));
-    let effective_psm = if matches!(args.zone, CliZone::Bottom) { 6 } else { 11 };
+    let effective_psm = if matches!(args.zone, CliZone::Bottom) {
+        6
+    } else {
+        11
+    };
     let config = LiveSessionConfig::new(
         args.source.clone(),
         args.target.clone(),
@@ -860,13 +899,14 @@ fn run_live_loop(args: &Args) -> i32 {
 #[cfg(target_os = "windows")]
 fn run_oneshot(args: &Args) -> i32 {
     let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
-    let mut capture = match WindowsCapture::new(mon_x, mon_y, mon_w, mon_h, mon_x, mon_y, mon_w, mon_h) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Capture error: {e}");
-            return 1;
-        }
-    };
+    let mut capture =
+        match WindowsCapture::new(mon_x, mon_y, mon_w, mon_h, mon_x, mon_y, mon_w, mon_h) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Capture error: {e}");
+                return 1;
+            }
+        };
     let frame = match capture.capture() {
         Ok(f) => f,
         Err(e) => {
@@ -874,8 +914,14 @@ fn run_oneshot(args: &Args) -> i32 {
             return 1;
         }
     };
-    let ocr = DynamicOcr::new(args.ocr_engine.into(), false, false, args.onnx_model_dir.clone());
-    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0) {
+    let ocr = DynamicOcr::new(
+        args.ocr_engine.into(),
+        false,
+        false,
+        args.onnx_model_dir.clone(),
+    );
+    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0)
+    {
         Ok(b) => b,
         Err(e) => {
             eprintln!("OCR error: {e}");
@@ -890,45 +936,60 @@ fn run_oneshot(args: &Args) -> i32 {
         .map(|b| b.combined_text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    let resolved_profile = args.profile.clone().or_else(|| {
+        get_active_window_identity()
+            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
+    });
     let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
-    let translator = TranslatorService::new(engine, resolved_api_url, resolved_model, None);
-    match translator.translate_single(&source_text, &args.source, &args.target) {
-        Ok(translated) if !translated.trim().is_empty() => {
-            if !args.no_clipboard {
-                copy_to_clipboard(&translated);
+    let translator = TranslatorService::new(engine, resolved_api_url, resolved_model, None)
+        .with_profile(resolved_profile);
+    let translations = translator.translate_contextual_blocks(
+        &blocks,
+        frame.height as i32,
+        &[],
+        &args.source,
+        &args.target,
+    );
+    let translated_lines: Vec<&str> = translations
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let translated = if !translated_lines.is_empty() {
+        translated_lines.join("\n")
+    } else {
+        match translator.translate_single(&source_text, &args.source, &args.target) {
+            Ok(t) if !t.trim().is_empty() => t,
+            Ok(_) => return 0,
+            Err(e) => {
+                eprintln!("Translation error: {e}");
+                return 1;
             }
-            if !args.no_overlay {
-                let appearance = resolve_overlay_appearance(args).unwrap_or_default();
-                if let Ok(mut overlay) = WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, appearance) {
-                    let mut items = vec![OverlayItem {
-                        pos_x: 32,
-                        pos_y: 32,
-                        font_size: 16,
-                        max_width: mon_w.min(850) as i32,
-                        est_height: 40,
-                        actual_w: mon_w.min(850) as i32,
-                        trans: translated,
-                        src_left_mon: 32,
-                        src_w: mon_w.min(850) as i32,
-                        src_top_mon: 32,
-                        src_bottom_mon: 72,
-                        bg_rgba: None,
-                    }];
-                    let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (0, 0));
-                    let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
-                    thread::sleep(Duration::from_secs(wait_secs));
-                    overlay.shutdown();
-                }
-            }
-            0
         }
-        Ok(_) => 0,
-        Err(e) => {
-            eprintln!("Translation error: {e}");
-            1
+    };
+    if !args.no_clipboard {
+        copy_to_clipboard(&translated);
+    }
+    if !args.no_overlay {
+        let appearance = resolve_overlay_appearance(args).unwrap_or_default();
+        if let Ok(mut overlay) = WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, appearance) {
+            let mut items = build_oneshot_overlay_items(
+                &frame,
+                &blocks,
+                &translations,
+                &translated,
+                mon_w as i32,
+                mon_h as i32,
+                (0, 0),
+            );
+            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (0, 0));
+            let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
+            thread::sleep(Duration::from_secs(wait_secs));
+            overlay.shutdown();
         }
     }
+    0
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -946,6 +1007,92 @@ fn run_oneshot(_args: &Args) -> i32 {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn stop_live() -> bool {
     false
+}
+
+fn build_oneshot_overlay_items(
+    frame: &Frame,
+    blocks: &[DialogueBlock],
+    translations: &[String],
+    fallback_translation: &str,
+    mon_w: i32,
+    mon_h: i32,
+    scan_offset: (i32, i32),
+) -> Vec<OverlayItem> {
+    let mut items = Vec::new();
+    for (block, trans) in blocks.iter().zip(translations.iter()) {
+        let trimmed = trans.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
+            block,
+            trimmed,
+            mon_w,
+            mon_h,
+            scan_offset,
+            OverlayStyle::Inplace,
+        );
+        let sampled_style = sample_text_block_style(frame, block.rect());
+        let text_style = sampled_style.map(|mut st| {
+            if let Some(ref mut surf) = st.surface_rect {
+                surf.left += scan_offset.0;
+                surf.right += scan_offset.0;
+                surf.top += scan_offset.1;
+                surf.bottom += scan_offset.1;
+            }
+            st
+        });
+        items.push(OverlayItem {
+            pos_x,
+            pos_y,
+            font_size,
+            max_width,
+            est_height,
+            actual_w: 0,
+            trans: trimmed.to_string(),
+            src_left_mon: scan_offset.0 + block.left,
+            src_w: block.width(),
+            src_top_mon: scan_offset.1 + block.top,
+            src_bottom_mon: scan_offset.1 + block.bottom,
+            bg_patch: sample_background_patch(frame, block.rect())
+                .map(|p| std::sync::Arc::new(p.translated(scan_offset.0, scan_offset.1))),
+            bg_rgba: sampled_style.map(|s| s.bg_rgba),
+            bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
+            text_style,
+        });
+    }
+    if items.is_empty() && !fallback_translation.trim().is_empty() {
+        let full_rect =
+            waytrans_core::Rect::from_xywh(0, 0, frame.width as i32, frame.height as i32);
+        let sampled_style = sample_text_block_style(frame, full_rect);
+        let text_style = sampled_style.map(|mut st| {
+            if let Some(ref mut surf) = st.surface_rect {
+                surf.left += scan_offset.0;
+                surf.right += scan_offset.0;
+                surf.top += scan_offset.1;
+                surf.bottom += scan_offset.1;
+            }
+            st
+        });
+        items.push(OverlayItem {
+            pos_x: scan_offset.0.max(8),
+            pos_y: scan_offset.1.max(8),
+            font_size: 16,
+            max_width: (frame.width as i32).min(850),
+            est_height: (frame.height as i32).max(40),
+            actual_w: (frame.width as i32).min(850),
+            trans: fallback_translation.trim().to_string(),
+            src_left_mon: scan_offset.0,
+            src_w: frame.width as i32,
+            src_top_mon: scan_offset.1,
+            src_bottom_mon: scan_offset.1 + frame.height as i32,
+            bg_patch: None,
+            bg_rgba: sampled_style.map(|s| s.bg_rgba),
+            bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
+            text_style,
+        });
+    }
+    items
 }
 
 fn resolve_overlay_appearance(args: &Args) -> waytrans_core::Result<OverlayAppearance> {
@@ -970,11 +1117,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let filter = if args.verbose {
-        "debug"
-    } else {
-        "warn"
-    };
+    let filter = if args.verbose { "debug" } else { "warn" };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -992,7 +1135,11 @@ fn main() {
     }
 
     if args.setup_models {
-        if let Err(e) = setup_japanese_models() {
+        let result = match args.ocr_engine {
+            CliOcrEngine::Tesseract => setup_japanese_models(),
+            CliOcrEngine::Onnx => setup_onnx_models(args.onnx_model_dir.as_deref()).map(|_| ()),
+        };
+        if let Err(e) = result {
             eprintln!("Error setting up models: {e}");
             std::process::exit(1);
         }
@@ -1023,5 +1170,21 @@ mod tests {
         let grim_args =
             Args::try_parse_from(["waytrans", "--live", "--capture-backend", "grim"]).unwrap();
         assert_eq!(grim_args.capture_backend, CliCaptureBackend::Grim);
+    }
+
+    #[test]
+    fn parses_setup_models_with_onnx_engine_and_model_dir() {
+        let args = Args::try_parse_from([
+            "waytrans",
+            "--setup-models",
+            "--ocr-engine",
+            "onnx",
+            "--onnx-model-dir",
+            "/tmp/onnx-models",
+        ])
+        .unwrap();
+        assert!(args.setup_models);
+        assert_eq!(args.ocr_engine, CliOcrEngine::Onnx);
+        assert_eq!(args.onnx_model_dir, Some(PathBuf::from("/tmp/onnx-models")));
     }
 }

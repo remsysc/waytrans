@@ -1,17 +1,30 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
+use ort::environment::Environment;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::session::Session;
+use ort::value::Tensor;
 use waytrans_core::{Frame, OcrEngine, OcrLine, Rect, Result, WaytransError};
 
 const DET_MAX_SIDE: u32 = 960;
+const DET_PROB_THRESHOLD: f32 = 0.3;
 const REC_TARGET_HEIGHT: u32 = 48;
 const REC_MAX_WIDTH: u32 = 640;
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+const DEFAULT_DET_URL: &str =
+    "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx";
+const DEFAULT_REC_URL: &str =
+    "https://huggingface.co/breezedeus/cnocr-ppocr-japan_PP-OCRv3/resolve/main/japan_PP-OCRv3_rec_infer.onnx";
+const DEFAULT_DICT_URL: &str =
+    "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/japan_dict.txt";
 
 /// Paths to the ONNX scene-text detector (`det.onnx`), recognizer (`rec.onnx`), and character dictionary (`dict.txt`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +73,7 @@ impl OnnxModelPaths {
         }
         if !missing.is_empty() {
             return Err(WaytransError::Ocr(format!(
-                "ONNX OCR models not found: {}. Place det.onnx, rec.onnx, and dict.txt in {} or set WAYTRANS_ONNX_MODEL_DIR.",
+                "ONNX OCR models not found: {}. Run `waytrans --setup-models --ocr-engine onnx`, place det.onnx/rec.onnx/dict.txt in {}, or set WAYTRANS_ONNX_MODEL_DIR.",
                 missing.join(", "),
                 self.det_model
                     .parent()
@@ -70,6 +83,72 @@ impl OnnxModelPaths {
         }
         Ok(())
     }
+}
+
+fn download_file_atomic(url: &str, dest: &Path, min_bytes: u64) -> Result<()> {
+    if dest.is_file() {
+        if let Ok(meta) = fs::metadata(dest) {
+            if meta.len() >= min_bytes {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            WaytransError::Ocr(format!("Failed creating directory {}: {e}", parent.display()))
+        })?;
+    }
+    let resp = ureq::get(url).call().map_err(|e| {
+        WaytransError::Ocr(format!("Failed downloading {url}: {e}"))
+    })?;
+    let mut bytes = Vec::new();
+    resp.into_reader().read_to_end(&mut bytes).map_err(|e| {
+        WaytransError::Ocr(format!("Failed reading download stream from {url}: {e}"))
+    })?;
+    if (bytes.len() as u64) < min_bytes {
+        return Err(WaytransError::Ocr(format!(
+            "Downloaded file from {url} is too small ({} bytes, expected >= {min_bytes})",
+            bytes.len()
+        )));
+    }
+    let tmp = dest.with_extension("tmp");
+    fs::write(&tmp, &bytes).map_err(|e| {
+        WaytransError::Ocr(format!("Failed writing {}: {e}", tmp.display()))
+    })?;
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        WaytransError::Ocr(format!("Failed moving {} to {}: {e}", tmp.display(), dest.display()))
+    })?;
+    Ok(())
+}
+
+/// Download Japanese PP-OCR ONNX models (`det.onnx`, `rec.onnx`, `dict.txt`) into the model directory.
+/// Existing files meeting the minimum size threshold are kept untouched (idempotent).
+pub fn setup_onnx_models(model_dir: Option<&Path>) -> Result<OnnxModelPaths> {
+    let dir = model_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(OnnxModelPaths::default_dir);
+    let paths = OnnxModelPaths::from_dir(&dir);
+
+    let det_url = std::env::var("WAYTRANS_ONNX_DET_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_DET_URL.to_string());
+    let rec_url = std::env::var("WAYTRANS_ONNX_REC_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_REC_URL.to_string());
+    let dict_url = std::env::var("WAYTRANS_ONNX_DICT_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_DICT_URL.to_string());
+
+    println!("Setting up ONNX scene-text OCR models in {}...", dir.display());
+    download_file_atomic(&det_url, &paths.det_model, 100_000)?;
+    download_file_atomic(&rec_url, &paths.rec_model, 100_000)?;
+    download_file_atomic(&dict_url, &paths.dict_file, 1_000)?;
+    println!("ONNX OCR models ready.");
+    Ok(paths)
 }
 
 /// Prepared NCHW tensor plus scaling factors back to original frame coordinates.
@@ -227,14 +306,17 @@ pub fn extract_boxes_from_prob_map(
 
             let inv_sx = if scale_x > 0.0 { 1.0 / scale_x } else { 1.0 };
             let inv_sy = if scale_y > 0.0 { 1.0 / scale_y } else { 1.0 };
-            let pad_x = 4;
-            let pad_y = 2;
+            let raw_top = (min_y as f32 * inv_sy).floor() as i32;
+            let raw_bottom = ((max_y + 1) as f32 * inv_sy).ceil() as i32;
+            let raw_h = (raw_bottom - raw_top).max(1);
+            let pad_x = ((raw_h as f32 * 0.36).round() as i32)
+                .clamp(4, ((raw_h as f32 * 0.55).round() as i32).max(24));
+            let pad_y = ((raw_h as f32 * 0.22).round() as i32).clamp(2, 12);
             let left = ((min_x as f32 * inv_sx).floor() as i32 - pad_x).clamp(0, frame_w as i32 - 1);
-            let top = ((min_y as f32 * inv_sy).floor() as i32 - pad_y).clamp(0, frame_h as i32 - 1);
+            let top = (raw_top - pad_y).clamp(0, frame_h as i32 - 1);
             let right =
                 (((max_x + 1) as f32 * inv_sx).ceil() as i32 + pad_x).clamp(left + 1, frame_w as i32);
-            let bottom =
-                (((max_y + 1) as f32 * inv_sy).ceil() as i32 + pad_y).clamp(top + 1, frame_h as i32);
+            let bottom = (raw_bottom + pad_y).clamp(top + 1, frame_h as i32);
 
             if right - left >= 8 && bottom - top >= 6 {
                 boxes.push(Rect {
@@ -311,7 +393,6 @@ pub fn ctc_decode(logits: &[f32], steps: usize, classes: usize, dict: &[String])
 
         if best_idx != 0 && prev_idx != Some(best_idx) {
             if let Some(ch) = dict.get(best_idx - 1) {
-                // Softmax probability for the argmax class.
                 let mut denom = 0.0f32;
                 for &v in row {
                     denom += (v - best_val).exp();
@@ -344,65 +425,190 @@ pub fn load_dictionary(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+fn parse_det_prob_map_shape(shape: &[i64]) -> Result<(u32, u32)> {
+    let (h, w) = match shape {
+        [1, 1, h, w] => (*h, *w),
+        [1, h, w] => (*h, *w),
+        [h, w] => (*h, *w),
+        _ => {
+            return Err(WaytransError::Ocr(format!(
+                "Unsupported ONNX detector output shape {shape:?}; expected [1,1,H,W], [1,H,W], or [H,W]"
+            )));
+        }
+    };
+    if h <= 0 || w <= 0 {
+        return Err(WaytransError::Ocr(format!(
+            "Invalid ONNX detector output dimensions {shape:?}"
+        )));
+    }
+    Ok((w as u32, h as u32))
+}
+
+fn parse_rec_logits_shape(shape: &[i64]) -> Result<(usize, usize)> {
+    let (steps, classes) = match shape {
+        [1, t, c] => (*t, *c),
+        [t, c] => (*t, *c),
+        _ => {
+            return Err(WaytransError::Ocr(format!(
+                "Unsupported ONNX recognizer output shape {shape:?}; expected [1,T,C] or [T,C]"
+            )));
+        }
+    };
+    if steps <= 0 || classes <= 0 {
+        return Err(WaytransError::Ocr(format!(
+            "Invalid ONNX recognizer output dimensions {shape:?}"
+        )));
+    }
+    Ok((steps as usize, classes as usize))
+}
+
 #[repr(C)]
 struct OrtApiBase {
     get_api: unsafe extern "C" fn(version: u32) -> *const c_void,
     get_version_string: unsafe extern "C" fn() -> *const c_char,
 }
 
-struct OrtRuntimeLib {
-    _lib: Library,
+struct OrtRuntimeInfo {
+    dylib_path: String,
     version: String,
+    env: Environment,
 }
 
-unsafe impl Send for OrtRuntimeLib {}
-unsafe impl Sync for OrtRuntimeLib {}
+static ORT_INIT: OnceLock<OrtRuntimeInfo> = OnceLock::new();
 
-static ORT_LIB: OnceLock<OrtRuntimeLib> = OnceLock::new();
-
-fn load_ort_runtime() -> Result<&'static OrtRuntimeLib> {
-    if let Some(rt) = ORT_LIB.get() {
-        return Ok(rt);
-    }
-
-    #[cfg(target_os = "windows")]
-    let candidates = ["onnxruntime.dll"];
-    #[cfg(not(target_os = "windows"))]
-    let candidates = ["libonnxruntime.so.1", "libonnxruntime.so"];
-
-    let mut last_err = String::new();
-    for name in candidates {
-        match unsafe { Library::new(name) } {
-            Ok(lib) => unsafe {
-                let get_base = lib
-                    .get::<unsafe extern "C" fn() -> *const OrtApiBase>(b"OrtGetApiBase\0")
-                    .map_err(|e| WaytransError::Ocr(format!("Invalid ONNX Runtime library: {e}")))?;
-                let base_ptr = get_base();
-                if base_ptr.is_null() {
-                    return Err(WaytransError::Ocr("OrtGetApiBase returned null".into()));
-                }
-                let ver_ptr = ((*base_ptr).get_version_string)();
-                let version = if ver_ptr.is_null() {
-                    "unknown".to_string()
-                } else {
-                    CStr::from_ptr(ver_ptr).to_string_lossy().into_owned()
-                };
-                return Ok(ORT_LIB.get_or_init(|| OrtRuntimeLib { _lib: lib, version }));
-            },
-            Err(e) => {
-                last_err = e.to_string();
+fn candidate_ort_libraries() -> Vec<String> {
+    let mut out = Vec::new();
+    for env_key in ["WAYTRANS_ORT_DYLIB_PATH", "ORT_DYLIB_PATH"] {
+        if let Ok(val) = std::env::var(env_key) {
+            if !val.trim().is_empty() {
+                out.push(val);
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        out.push("onnxruntime.dll".to_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        out.push("libonnxruntime.so.1".to_string());
+        out.push("libonnxruntime.so".to_string());
+        out.push("/usr/lib/libonnxruntime.so.1".to_string());
+        out.push("/usr/lib/libonnxruntime.so".to_string());
+        out.push("/usr/local/lib/libonnxruntime.so".to_string());
+    }
+    out
+}
+
+fn ensure_ort_runtime() -> Result<&'static OrtRuntimeInfo> {
+    if let Some(info) = ORT_INIT.get() {
+        return Ok(info);
+    }
+
+    let mut last_err = String::new();
+    for candidate in candidate_ort_libraries() {
+        let version = match unsafe { Library::new(&candidate) } {
+            Ok(lib) => unsafe {
+                let get_base = match lib
+                    .get::<unsafe extern "C" fn() -> *const OrtApiBase>(b"OrtGetApiBase\0")
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        last_err = format!("{candidate}: missing OrtGetApiBase ({e})");
+                        continue;
+                    }
+                };
+                let base_ptr = get_base();
+                if base_ptr.is_null() {
+                    last_err = format!("{candidate}: OrtGetApiBase returned null");
+                    continue;
+                }
+                let ver_ptr = ((*base_ptr).get_version_string)();
+                if ver_ptr.is_null() {
+                    "unknown".to_string()
+                } else {
+                    CStr::from_ptr(ver_ptr).to_string_lossy().into_owned()
+                }
+            },
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+
+        let env = ort::init_from(&candidate)
+            .map_err(|e| {
+                WaytransError::Ocr(format!(
+                    "Failed initializing ONNX Runtime from {candidate}: {e}"
+                ))
+            })?
+            .with_name("waytrans-ocr")
+            .build()
+            .map_err(|e| {
+                WaytransError::Ocr(format!(
+                    "Failed building ONNX Runtime environment from {candidate}: {e}"
+                ))
+            })?;
+
+        return Ok(ORT_INIT.get_or_init(|| OrtRuntimeInfo {
+            dylib_path: candidate,
+            version,
+            env,
+        }));
+    }
 
     Err(WaytransError::Ocr(format!(
-        "ONNX Runtime shared library not found ({last_err}). Install onnxruntime (libonnxruntime.so / onnxruntime.dll) to use `--ocr-engine onnx`."
+        "ONNX Runtime shared library not found ({last_err}). Install onnxruntime (libonnxruntime.so / onnxruntime.dll) or set ORT_DYLIB_PATH to use `--ocr-engine onnx`."
     )))
+}
+
+struct OnnxSessions {
+    det: Session,
+    det_input_name: String,
+    det_output_name: String,
+    rec: Session,
+    rec_input_name: String,
+    rec_output_name: String,
+    dict: Vec<String>,
+}
+
+fn load_onnx_session(
+    env: &Environment,
+    model_path: &Path,
+    intra_threads: usize,
+) -> Result<(Session, String, String)> {
+    let session = Session::builder(env)
+        .map_err(|e| WaytransError::Ocr(format!("Failed creating ORT session builder: {e}")))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| WaytransError::Ocr(format!("Failed setting ORT optimization level: {e}")))?
+        .with_intra_threads(intra_threads)
+        .map_err(|e| WaytransError::Ocr(format!("Failed setting ORT intra threads: {e}")))?
+        .commit_from_file(model_path)
+        .map_err(|e| {
+            WaytransError::Ocr(format!("Failed loading ONNX model {}: {e}", model_path.display()))
+        })?;
+
+    let input_name = session
+        .inputs()
+        .first()
+        .map(|i| i.name().to_string())
+        .ok_or_else(|| {
+            WaytransError::Ocr(format!("ONNX model {} has no inputs", model_path.display()))
+        })?;
+    let output_name = session
+        .outputs()
+        .first()
+        .map(|o| o.name().to_string())
+        .ok_or_else(|| {
+            WaytransError::Ocr(format!("ONNX model {} has no outputs", model_path.display()))
+        })?;
+    Ok((session, input_name, output_name))
 }
 
 /// ONNX Runtime scene-text OCR backend operating directly on raw RGB frames.
 pub struct OnnxOcr {
     paths: OnnxModelPaths,
+    sessions: Mutex<Option<OnnxSessions>>,
 }
 
 impl OnnxOcr {
@@ -410,6 +616,7 @@ impl OnnxOcr {
         let dir = model_dir.unwrap_or_else(OnnxModelPaths::default_dir);
         Self {
             paths: OnnxModelPaths::from_dir(&dir),
+            sessions: Mutex::new(None),
         }
     }
 
@@ -418,9 +625,39 @@ impl OnnxOcr {
     }
 
     pub fn check_available(&self) -> Result<String> {
-        let rt = load_ort_runtime()?;
+        let rt = ensure_ort_runtime()?;
         self.paths.validate()?;
-        Ok(rt.version.clone())
+        Ok(format!("{} ({})", rt.version, rt.dylib_path))
+    }
+
+    fn ensure_sessions(&self) -> Result<()> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| WaytransError::Ocr("ONNX session mutex poisoned".into()))?;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let rt = ensure_ort_runtime()?;
+        self.paths.validate()?;
+        let dict = load_dictionary(&self.paths.dict_file)?;
+        let intra_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(2);
+        let (det, det_input_name, det_output_name) =
+            load_onnx_session(&rt.env, &self.paths.det_model, intra_threads)?;
+        let (rec, rec_input_name, rec_output_name) =
+            load_onnx_session(&rt.env, &self.paths.rec_model, intra_threads)?;
+        *guard = Some(OnnxSessions {
+            det,
+            det_input_name,
+            det_output_name,
+            rec,
+            rec_input_name,
+            rec_output_name,
+            dict,
+        });
+        Ok(())
     }
 }
 
@@ -432,15 +669,106 @@ impl OcrEngine for OnnxOcr {
         _lang: &str,
         _psm: i32,
         _min_confidence: f32,
-        _min_line_confidence: f32,
+        min_line_confidence: f32,
     ) -> Result<Vec<OcrLine>> {
-        let rt_version = self.check_available()?;
-        let _dict = load_dictionary(&self.paths.dict_file)?;
-        let _det_tensor = preprocess_det_frame(frame, mask_rects);
-        Err(WaytransError::Ocr(format!(
-            "ONNX Runtime {rt_version} and models detected at {}, but operator model-graph I/O binding sign-off is required before live inference (see issue #15).",
-            self.paths.det_model.display()
-        )))
+        if frame.width == 0 || frame.height == 0 {
+            return Ok(Vec::new());
+        }
+        self.ensure_sessions()?;
+        let masked_frame = apply_rgb_masks(frame, mask_rects);
+        let det_tensor = preprocess_det_frame(&masked_frame, &[]);
+
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| WaytransError::Ocr("ONNX session mutex poisoned".into()))?;
+        let sessions = guard
+            .as_mut()
+            .ok_or_else(|| WaytransError::Ocr("ONNX sessions failed to initialize".into()))?;
+
+        let det_input = Tensor::from_array((
+            [1usize, 3, det_tensor.height as usize, det_tensor.width as usize],
+            det_tensor.data,
+        ))
+        .map_err(|e| WaytransError::Ocr(format!("Failed building det input tensor: {e}")))?;
+
+        let det_outputs = sessions
+            .det
+            .run(ort::inputs![sessions.det_input_name.as_str() => det_input])
+            .map_err(|e| WaytransError::Ocr(format!("ONNX detector inference failed: {e}")))?;
+
+        let det_val = det_outputs
+            .get(sessions.det_output_name.as_str())
+            .ok_or_else(|| {
+                WaytransError::Ocr(format!(
+                    "Missing detector output tensor '{}'",
+                    sessions.det_output_name
+                ))
+            })?;
+        let (det_shape, det_data) = det_val
+            .try_extract_tensor::<f32>()
+            .map_err(|e| WaytransError::Ocr(format!("Failed extracting detector output: {e}")))?;
+        let (map_w, map_h) = parse_det_prob_map_shape(det_shape)?;
+        let scale_x = map_w as f32 / frame.width.max(1) as f32;
+        let scale_y = map_h as f32 / frame.height.max(1) as f32;
+        let boxes = extract_boxes_from_prob_map(
+            det_data,
+            map_w,
+            map_h,
+            scale_x,
+            scale_y,
+            frame.width,
+            frame.height,
+            DET_PROB_THRESHOLD,
+        );
+        drop(det_outputs);
+
+        if boxes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut lines = Vec::with_capacity(boxes.len());
+        for rect in boxes {
+            let rec_tensor = preprocess_rec_crop(&masked_frame, rect);
+            let rec_input = Tensor::from_array((
+                [1usize, 3, rec_tensor.height as usize, rec_tensor.width as usize],
+                rec_tensor.data,
+            ))
+            .map_err(|e| WaytransError::Ocr(format!("Failed building rec input tensor: {e}")))?;
+
+            let rec_outputs = sessions
+                .rec
+                .run(ort::inputs![sessions.rec_input_name.as_str() => rec_input])
+                .map_err(|e| WaytransError::Ocr(format!("ONNX recognizer inference failed: {e}")))?;
+
+            let rec_val = rec_outputs
+                .get(sessions.rec_output_name.as_str())
+                .ok_or_else(|| {
+                    WaytransError::Ocr(format!(
+                        "Missing recognizer output tensor '{}'",
+                        sessions.rec_output_name
+                    ))
+                })?;
+            let (rec_shape, rec_data) = rec_val
+                .try_extract_tensor::<f32>()
+                .map_err(|e| {
+                    WaytransError::Ocr(format!("Failed extracting recognizer output: {e}"))
+                })?;
+            let (steps, classes) = parse_rec_logits_shape(rec_shape)?;
+            let (text, conf) = ctc_decode(rec_data, steps, classes, &sessions.dict);
+            if !text.is_empty() && conf >= min_line_confidence {
+                lines.push(OcrLine {
+                    text,
+                    left: rect.left,
+                    top: rect.top,
+                    width: rect.width(),
+                    height: rect.height(),
+                    conf,
+                });
+            }
+        }
+
+        Ok(lines)
     }
 }
 
@@ -502,5 +830,33 @@ mod tests {
         let err = ocr.model_paths().validate().unwrap_err().to_string();
         assert!(err.contains("det.onnx"));
         assert!(err.contains("WAYTRANS_ONNX_MODEL_DIR"));
+        assert!(err.contains("--setup-models --ocr-engine onnx"));
+    }
+
+    #[test]
+    fn parses_det_and_rec_output_tensor_shapes() {
+        assert_eq!(parse_det_prob_map_shape(&[1, 1, 320, 640]).unwrap(), (640, 320));
+        assert_eq!(parse_det_prob_map_shape(&[1, 320, 640]).unwrap(), (640, 320));
+        assert_eq!(parse_det_prob_map_shape(&[320, 640]).unwrap(), (640, 320));
+        assert!(parse_det_prob_map_shape(&[1, 3, 320, 640]).is_err());
+
+        assert_eq!(parse_rec_logits_shape(&[1, 40, 4400]).unwrap(), (40, 4400));
+        assert_eq!(parse_rec_logits_shape(&[40, 4400]).unwrap(), (40, 4400));
+        assert!(parse_rec_logits_shape(&[1, 1, 40, 4400]).is_err());
+    }
+
+    #[test]
+    fn setup_onnx_models_is_idempotent_when_files_exist() {
+        let dir = std::env::temp_dir().join(format!("waytrans-onnx-setup-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("det.onnx"), vec![0u8; 120_000]).unwrap();
+        fs::write(dir.join("rec.onnx"), vec![0u8; 120_000]).unwrap();
+        fs::write(dir.join("dict.txt"), "あ\n".repeat(1_000)).unwrap();
+
+        let paths = setup_onnx_models(Some(&dir)).unwrap();
+        assert_eq!(paths, OnnxModelPaths::from_dir(&dir));
+        assert!(paths.validate().is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

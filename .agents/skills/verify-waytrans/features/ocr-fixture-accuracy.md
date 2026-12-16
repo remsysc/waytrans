@@ -9,6 +9,7 @@ OCR fixture accuracy verifies that `waytrans-ocr` extracts expected Japanese dia
 - `fixture-masked-choices` ignores active overlay pills via `mask_rects` in `choices_first_selected_sub.png` while preserving underlying Japanese text.
 - `fixture-empty-room` extracts `0` blocks from `no_text_room.png`.
 - `fixture-variety-show` extracts speaker name and multi-line dialogue (`max_blocks: 3`) from `dialogue_variety_show.png`.
+- `fixture-self-capture-zero-blink` verifies zero-blink self-capturing in-place `LiveSession` behavior across `choices_second_selected.png` and `no_text_room.png` (`real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay`).
 
 ## How to get to it (user POV)
 
@@ -18,13 +19,13 @@ OCR fixture accuracy verifies that `waytrans-ocr` extracts expected Japanese dia
 
 Preconditions:
 
-- `control-waytrans.sh doctor` reports `tessdata: OK`.
+- `control-waytrans.sh doctor` reports `tessdata: OK`, `tool.grim: OK`, and `libtesseract: OK`.
 - `tests/fixtures/expected.json` and the five PNG fixtures exist under `tests/fixtures/`.
 
-- **Run fixture suite with timing.** Run `mkdir -p "$WAYTRANS_VERIFY_EVIDENCE_DIR/ocr-fixtures" && ./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures --bench > "$WAYTRANS_VERIFY_EVIDENCE_DIR/ocr-fixtures/validate.log" 2>&1`. Exit code is `0`, `real_game_frames_match_expected_json ... ok` appears in `validate.log`, and `Fixture test elapsed:` prints the timing in milliseconds.
+- **Run fixture suite with timing.** Run `mkdir -p "$WAYTRANS_VERIFY_EVIDENCE_DIR/ocr-fixtures" && ./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures --bench > "$WAYTRANS_VERIFY_EVIDENCE_DIR/ocr-fixtures/validate.log" 2>&1`. Exit code is `0`, `real_game_frames_match_expected_json ... ok` appears in `validate.log`, `real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay ... ok` and `Fixture test elapsed:` appear, and no `Skipping ` lines appear in `validate.log`.
 
 ## Gotchas
 
-- `fixtures_test` uses `TesseractOcr::new(true, true)` (`fast_mode = true`) through the raw-RGB `read_blocks_from_frame` seam, checking `WAYTRANS_TESSDATA_FAST_DIR` and `~/.local/share/tessdata_fast` before falling back to `~/.local/share/tessdata` or system `tessdata`.
-- Without `--strict-fixtures`, `validate.sh` skips `fixtures_test` when `jpn.traineddata` is missing. Always pass `--strict-fixtures` when claiming OCR fixture coverage.
-- Runtime `--ocr-engine onnx` selection (`DynamicOcr`) requires `libonnxruntime.so` and `det.onnx`, `rec.onnx`, and `dict.txt` (via `--onnx-model-dir` or default model path); `fixtures_test` covers the Tesseract backend only.
+- `fixtures_test` uses `TesseractOcr::new(true, true)` (`fast_mode = true`, `horizontal_only = true`; `"ja"` maps to `"jpn"` only) through the raw-RGB `read_blocks_from_frame` seam. It checks `WAYTRANS_TESSDATA_FAST_DIR`, `WAYTRANS_TESSDATA_DIR`, and `~/.local/share/tessdata_fast` (with an automatic HTTP download attempt if absent) before falling back to `~/.local/share/tessdata`, `TESSDATA_PREFIX`, and system `tessdata` paths.
+- `--strict-fixtures` checks only `jpn.traineddata` (> 100 KB). If `libtesseract.so.5`/`libtesseract.so` or fixture PNGs are missing, `fixtures_test` prints `Skipping ...` and still exits `0`; verify `validate.log` has no `Skipping ` lines.
+- Runtime `--ocr-engine onnx` checks `libonnxruntime.so.1`/`libonnxruntime.so` and `det.onnx`, `rec.onnx`, and `dict.txt` (via `--onnx-model-dir`, `WAYTRANS_ONNX_MODEL_DIR`, or the default model path) and runs live DBNet + PP-OCR inference via `ort` when available. `fixtures_test` covers Tesseract only, while `waytrans-ocr` unit tests cover ONNX preprocessing, CTC decoding, and missing-runtime/model error reporting.

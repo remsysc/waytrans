@@ -29,7 +29,7 @@ Run deterministic workspace checks before declaring any change done.
    - OS-specific capture, windowing, and tray code stay inside `waytrans-wayland`, `waytrans-windows`, or `waytrans-cli`, never inside `waytrans-core`.
    - Every change compiles against both `waytrans-wayland` and `waytrans-windows` (`cargo check -p waytrans-windows`).
 
-4. For UI, capture, or OCR PRs, run the matching live scenario and performance probe listed in [docs/UPGRADE_PLAN.md](../../../docs/UPGRADE_PLAN.md) against [tests/fixtures/expected.json](../../../tests/fixtures/expected.json).
+4. For UI, capture, or OCR PRs, run live visual verification against a real game or animated window and verify OCR fixtures against [tests/fixtures/expected.json](../../../tests/fixtures/expected.json).
 
 ## Troubleshooting
 

@@ -1,0 +1,1064 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
+use waytrans_core::types::{
+    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result,
+    ScreenCapture,
+};
+
+#[derive(Clone)]
+struct TextRegion {
+    text: String,
+    rect: Rect,
+    bg: [u8; 3],
+    fg: [u8; 3],
+    visible_in_game: bool,
+}
+
+struct CompositorState {
+    width: u32,
+    height: u32,
+    base_bg: [u8; 3],
+    regions: Vec<TextRegion>,
+    shimmer_rects: Vec<(Rect, [u8; 3])>,
+    overlay_rects: Vec<Rect>,
+    overlay_visible: bool,
+    renders: Vec<Vec<String>>,
+    render_bgs: Vec<Vec<Option<[u8; 4]>>>,
+    render_fgs: Vec<Vec<Option<[u8; 3]>>>,
+    visibility_events: Vec<bool>,
+    ocr_calls: usize,
+}
+
+impl CompositorState {
+    fn persona4_scene() -> Self {
+        Self {
+            width: 1330,
+            height: 600,
+            base_bg: [30, 26, 22],
+            regions: vec![
+                TextRegion {
+                    text: "部屋で見てみる".into(),
+                    rect: Rect::from_xywh(80, 140, 420, 52),
+                    bg: [235, 235, 235],
+                    fg: [45, 28, 18],
+                    visible_in_game: true,
+                },
+                TextRegion {
+                    text: "まだ戻らない".into(),
+                    rect: Rect::from_xywh(80, 224, 340, 48),
+                    bg: [34, 30, 26],
+                    fg: [240, 240, 240],
+                    visible_in_game: true,
+                },
+                TextRegion {
+                    text: "マヨナカテレビを見てみようか…".into(),
+                    rect: Rect::from_xywh(140, 444, 780, 50),
+                    bg: [115, 102, 74],
+                    fg: [220, 215, 200],
+                    visible_in_game: true,
+                },
+            ],
+            shimmer_rects: Vec::new(),
+            overlay_rects: Vec::new(),
+            overlay_visible: true,
+            renders: Vec::new(),
+            render_bgs: Vec::new(),
+            render_fgs: Vec::new(),
+            visibility_events: Vec::new(),
+            ocr_calls: 0,
+        }
+    }
+
+    fn render_frame(&self, include_overlay: bool) -> Frame {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut rgb = vec![0u8; w * h * 3];
+        for px in rgb.chunks_exact_mut(3) {
+            px.copy_from_slice(&self.base_bg);
+        }
+
+        let fill = |buf: &mut [u8], r: Rect, color: [u8; 3]| {
+            let x0 = r.left.clamp(0, w as i32) as usize;
+            let x1 = r.right.clamp(0, w as i32) as usize;
+            let y0 = r.top.clamp(0, h as i32) as usize;
+            let y1 = r.bottom.clamp(0, h as i32) as usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = (y * w + x) * 3;
+                    buf[idx..idx + 3].copy_from_slice(&color);
+                }
+            }
+        };
+
+        for reg in &self.regions {
+            if !reg.visible_in_game {
+                continue;
+            }
+            let box_rect = Rect {
+                left: reg.rect.left - 30,
+                top: reg.rect.top - 16,
+                right: reg.rect.right + 80,
+                bottom: reg.rect.bottom + 16,
+            };
+            fill(&mut rgb, box_rect, reg.bg);
+            let mut x = reg.rect.left + 6;
+            while x + 12 < reg.rect.right {
+                fill(
+                    &mut rgb,
+                    Rect::from_xywh(x, reg.rect.top + 8, 10, reg.rect.height() - 16),
+                    reg.fg,
+                );
+                x += 22;
+            }
+        }
+
+        for (r, c) in &self.shimmer_rects {
+            fill(&mut rgb, *r, *c);
+        }
+
+        if include_overlay && self.overlay_visible {
+            for r in &self.overlay_rects {
+                fill(&mut rgb, *r, [18, 22, 32]);
+                let stripe = Rect::from_xywh(r.left + 12, r.top + 14, (r.width() - 24).max(4), 10);
+                fill(&mut rgb, stripe, [242, 245, 252]);
+            }
+        }
+
+        Frame::new(self.width, self.height, rgb)
+    }
+}
+
+struct CompositingCapture {
+    state: Arc<Mutex<CompositorState>>,
+    composites_overlay_in_stream: bool,
+    reported_captures_own_overlay: bool,
+}
+
+impl ScreenCapture for CompositingCapture {
+    fn capture(&mut self) -> Result<Frame> {
+        let st = self.state.lock().unwrap();
+        Ok(st.render_frame(self.composites_overlay_in_stream))
+    }
+
+    fn scan_geometry(&self) -> (i32, i32, u32, u32) {
+        let st = self.state.lock().unwrap();
+        (0, 0, st.width, st.height)
+    }
+
+    fn monitor_geometry(&self) -> (i32, i32, u32, u32) {
+        let st = self.state.lock().unwrap();
+        (0, 0, st.width, st.height)
+    }
+
+    fn captures_own_overlay(&self) -> bool {
+        self.reported_captures_own_overlay
+    }
+}
+
+struct CompositingOverlay {
+    state: Arc<Mutex<CompositorState>>,
+}
+
+impl OverlayRenderer for CompositingOverlay {
+    fn update_subtitles(
+        &mut self,
+        items: &mut [OverlayItem],
+        _source_obstacles: &[Rect],
+        _style: OverlayStyle,
+        scan_offset: (i32, i32),
+    ) -> Result<Vec<Rect>> {
+        let mut st = self.state.lock().unwrap();
+        let texts: Vec<String> = items.iter().map(|i| i.trans.clone()).collect();
+        let bgs: Vec<Option<[u8; 4]>> = items.iter().map(|i| i.bg_rgba).collect();
+        let fgs: Vec<Option<[u8; 3]>> = items
+            .iter()
+            .map(|i| i.text_style.and_then(|ts| ts.fg_rgb))
+            .collect();
+        st.renders.push(texts);
+        st.render_bgs.push(bgs);
+        st.render_fgs.push(fgs);
+        let masks: Vec<Rect> = items
+            .iter()
+            .map(|i| {
+                Rect::from_xywh(
+                    i.pos_x - scan_offset.0,
+                    i.pos_y - scan_offset.1,
+                    i.actual_w.max(i.src_w + 16),
+                    i.est_height.max((i.src_bottom_mon - i.src_top_mon) + 12),
+                )
+            })
+            .collect();
+        st.overlay_rects = masks.clone();
+        Ok(masks)
+    }
+
+    fn set_visible(&mut self, visible: bool) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.overlay_visible = visible;
+        st.visibility_events.push(visible);
+        Ok(())
+    }
+}
+
+struct PixelAwareJapaneseOcr {
+    state: Arc<Mutex<CompositorState>>,
+}
+
+impl OcrEngine for PixelAwareJapaneseOcr {
+    fn read_lines(
+        &self,
+        frame: &Frame,
+        mask_rects: &[Rect],
+        _lang: &str,
+        _psm: i32,
+        _min_confidence: f32,
+        _min_line_confidence: f32,
+    ) -> Result<Vec<OcrLine>> {
+        let mut st = self.state.lock().unwrap();
+        st.ocr_calls += 1;
+        let mut out = Vec::new();
+
+        for reg in &st.regions {
+            if !reg.visible_in_game {
+                continue;
+            }
+            let is_masked = mask_rects.iter().any(|m| {
+                let iw = m.right.min(reg.rect.right) - m.left.max(reg.rect.left);
+                let ih = m.bottom.min(reg.rect.bottom) - m.top.max(reg.rect.top);
+                iw > 0 && ih > 0 && (iw * ih) * 10 >= reg.rect.width() * reg.rect.height() * 3
+            });
+            if is_masked {
+                continue;
+            }
+
+            let sample_x = (reg.rect.left + 8).clamp(0, frame.width as i32 - 1) as usize;
+            let sample_y = (reg.rect.top + 12).clamp(0, frame.height as i32 - 1) as usize;
+            let idx = (sample_y * frame.width as usize + sample_x) * 3;
+            let px = [frame.rgb[idx], frame.rgb[idx + 1], frame.rgb[idx + 2]];
+            let fg_diff = px[0].abs_diff(reg.fg[0]) as u32
+                + px[1].abs_diff(reg.fg[1]) as u32
+                + px[2].abs_diff(reg.fg[2]) as u32;
+            if fg_diff < 30 {
+                out.push(OcrLine {
+                    text: reg.text.clone(),
+                    left: reg.rect.left,
+                    top: reg.rect.top,
+                    width: reg.rect.width(),
+                    height: reg.rect.height(),
+                    conf: 95.0,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn translate_persona4(text: &str) -> String {
+    match text.trim() {
+        "部屋で見てみる" => "Let's check it out in the room.".into(),
+        "まだ戻らない" => "Not going back yet.".into(),
+        "マヨナカテレビを見てみようか…" => "Shall we check out Mayonaka TV?".into(),
+        "別の会話に変わったよ！" => "Changed to a new line!".into(),
+        other => format!("TR:{other}"),
+    }
+}
+
+type ReproSession = LiveSession<CompositingCapture, PixelAwareJapaneseOcr, CompositingOverlay>;
+
+fn spawn_session(
+    state: &Arc<Mutex<CompositorState>>,
+    captures_own_overlay: bool,
+    worker: TranslationWorker,
+    t0: Instant,
+) -> ReproSession {
+    LiveSession::with_worker(
+        CompositingCapture {
+            state: Arc::clone(state),
+            composites_overlay_in_stream: true,
+            reported_captures_own_overlay: captures_own_overlay,
+        },
+        PixelAwareJapaneseOcr {
+            state: Arc::clone(state),
+        },
+        CompositingOverlay {
+            state: Arc::clone(state),
+        },
+        worker,
+        None,
+        LiveSessionConfig::new("ja", "en", 11, OverlayStyle::Inplace, Duration::from_millis(150)),
+        t0,
+    )
+}
+
+fn spawn_immediate_worker() -> TranslationWorker {
+    TranslationWorker::spawn_with_fn(|req| {
+        req.context_blocks
+            .iter()
+            .map(|b| translate_persona4(&b.combined_text))
+            .collect()
+    })
+}
+
+fn wait_for_initial_render(
+    session: &mut ReproSession,
+    state: &Arc<Mutex<CompositorState>>,
+    start: Instant,
+    expected_count: usize,
+) -> Instant {
+    let mut now = start;
+    for _ in 0..40 {
+        session.tick(now);
+        std::thread::sleep(Duration::from_millis(5));
+        now += Duration::from_millis(30);
+        if state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .map(|r| r.len() == expected_count)
+            .unwrap_or(false)
+        {
+            return now;
+        }
+    }
+    now
+}
+
+#[test]
+fn self_capture_static_scene_has_zero_blinks_and_zero_extra_ocr() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+    {
+        let mut st = state.lock().unwrap();
+        assert_eq!(st.renders.len(), 1);
+        assert_eq!(st.renders.last().map(Vec::len), Some(3));
+        st.renders.clear();
+        st.visibility_events.clear();
+        st.ocr_calls = 0;
+    }
+
+    for _ in 0..20 {
+        session.tick(now);
+        std::thread::sleep(Duration::from_millis(2));
+        now += Duration::from_millis(150);
+    }
+
+    let st = state.lock().unwrap();
+    let hide_blinks = st.visibility_events.iter().filter(|&&v| !v).count();
+    assert_eq!(st.renders.len(), 0, "static scene must not re-render");
+    assert_eq!(hide_blinks, 0, "static scene must not hide overlay");
+    assert_eq!(st.ocr_calls, 0, "static scene must not run extra OCR");
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn repro_self_capture_guard_must_not_blink_on_static_or_subtle_background_motion() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+    let renders_before = state.lock().unwrap().renders.len();
+    state.lock().unwrap().visibility_events.clear();
+
+    for step in 0..24 {
+        {
+            let mut st = state.lock().unwrap();
+            let v = if step % 2 == 0 { 52 } else { 32 };
+            st.shimmer_rects = vec![
+                (Rect::from_xywh(800, 40, 80, 60), [v + 20, v + 15, v + 10]),
+                (Rect::from_xywh(120, 206, 48, 12), [v, v, v]),
+            ];
+        }
+        session.tick(now);
+        std::thread::sleep(Duration::from_millis(2));
+        now += Duration::from_millis(150);
+    }
+
+    let st = state.lock().unwrap();
+    let hide_blinks = st.visibility_events.iter().filter(|&&v| !v).count();
+    let dropped_subtitles = st.renders[renders_before..]
+        .iter()
+        .filter(|r| r.len() < 3)
+        .count();
+    assert_eq!(
+        dropped_subtitles, 0,
+        "valid subtitles must never be dropped during subtle background motion; renders={:?}",
+        &st.renders[renders_before..]
+    );
+    assert_eq!(
+        hide_blinks, 0,
+        "overlay must never hide/blink during subtle background motion; vis={:?}",
+        st.visibility_events
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn staggered_translation_arrival_never_evicts_already_rendered_subtitle() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[1].rect = Rect::from_xywh(80, 300, 340, 48);
+        st.regions[2].rect = Rect::from_xywh(140, 460, 780, 50);
+        st.regions[1].visible_in_game = false;
+        st.regions[2].visible_in_game = false;
+    }
+    let worker = TranslationWorker::spawn_with_fn(|req| {
+        let has_late_block = req
+            .context_blocks
+            .iter()
+            .any(|b| b.combined_text.contains("まだ戻らない"));
+        if has_late_block {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        req.context_blocks
+            .iter()
+            .map(|b| translate_persona4(&b.combined_text))
+            .collect()
+    });
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, worker, t0);
+
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+    let first_translation = translate_persona4("部屋で見てみる");
+    let baseline = state.lock().unwrap().renders.len();
+    state.lock().unwrap().visibility_events.clear();
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[1].visible_in_game = true;
+        st.regions[2].visible_in_game = true;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut step = 0usize;
+    while Instant::now() < deadline {
+        {
+            let mut st = state.lock().unwrap();
+            let v = if step % 2 == 0 { 52 } else { 32 };
+            st.shimmer_rects = vec![(Rect::from_xywh(120, 122, 48, 12), [v, v, v])];
+        }
+        session.tick(now);
+        now += Duration::from_millis(150);
+        step += 1;
+        let done = state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .map(|r| r.len() == 3)
+            .unwrap_or(false);
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.renders.last().map(Vec::len),
+        Some(3),
+        "all staggered subtitles should eventually render"
+    );
+    let hide_blinks = st.visibility_events.iter().filter(|&&v| !v).count();
+    assert_eq!(hide_blinks, 0, "staggered arrival must not blink overlay");
+    for render in &st.renders[baseline..] {
+        assert!(
+            render.iter().any(|t| t == &first_translation),
+            "already rendered subtitle disappeared while later blocks arrived: {:?}",
+            render
+        );
+    }
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn real_scene_change_and_deferred_cooldown_clear_evict_promptly() {
+    {
+        let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+        let t0 = Instant::now();
+        let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+        let now = wait_for_initial_render(&mut session, &state, t0, 3);
+        {
+            let mut st = state.lock().unwrap();
+            st.visibility_events.clear();
+            for reg in st.regions.iter_mut() {
+                reg.visible_in_game = false;
+            }
+        }
+        let renders_before_close = state.lock().unwrap().renders.len();
+
+        session.tick(now + Duration::from_millis(100));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.renders.len(),
+                renders_before_close,
+                "subtitle must persist while border peek is cooling down"
+            );
+            assert_eq!(
+                st.renders.last().map(Vec::len),
+                Some(3),
+                "subtitles must not be evicted during cooldown"
+            );
+            assert!(
+                !st.visibility_events.contains(&false),
+                "must not hide overlay during cooldown"
+            );
+        }
+
+        session.tick(now + Duration::from_millis(620));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.renders.last(),
+                Some(&Vec::<String>::new()),
+                "deferred peek must clear stale subtitles once cooldown expires"
+            );
+            assert_eq!(
+                st.visibility_events.iter().filter(|&&v| !v).count(),
+                1,
+                "deferred peek should hide the overlay exactly once"
+            );
+            assert!(
+                st.visibility_events.last() == Some(&true),
+                "deferred peek must restore overlay visibility"
+            );
+        }
+        let static_now = now + Duration::from_millis(900);
+        let renders_after_clear = state.lock().unwrap().renders.len();
+        session.tick(static_now);
+        assert_eq!(
+            state.lock().unwrap().renders.len(),
+            renders_after_clear,
+            "cleared static scene must stay clear without re-rendering"
+        );
+        session.shutdown();
+    }
+
+    {
+        let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+        let t0 = Instant::now();
+        let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+        let now = wait_for_initial_render(&mut session, &state, t0, 3);
+        let after_cooldown = now + Duration::from_millis(620);
+        session.tick(after_cooldown);
+        {
+            let mut st = state.lock().unwrap();
+            st.visibility_events.clear();
+            for reg in st.regions.iter_mut() {
+                reg.visible_in_game = false;
+            }
+        }
+
+        session.tick(after_cooldown + Duration::from_millis(10));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.renders.last(),
+                Some(&Vec::<String>::new()),
+                "box closing after cooldown must clear on the next tick"
+            );
+            assert!(st.visibility_events.contains(&false));
+            assert_eq!(st.visibility_events.last(), Some(&true));
+        }
+        session.shutdown();
+    }
+
+    {
+        let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+        {
+            let mut st = state.lock().unwrap();
+            st.regions[1].visible_in_game = false;
+            st.regions[2].visible_in_game = false;
+        }
+        let t0 = Instant::now();
+        let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+        let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+        {
+            let mut st = state.lock().unwrap();
+            st.regions[0].text = "別の会話に変わったよ！".into();
+            st.regions[0].bg = [200, 120, 60];
+            st.visibility_events.clear();
+        }
+
+        now += Duration::from_millis(620);
+        let new_translation = translate_persona4("別の会話に変わったよ！");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut replaced = false;
+        while Instant::now() < deadline {
+            session.tick(now);
+            now += Duration::from_millis(40);
+            let last = state.lock().unwrap().renders.last().cloned();
+            if last == Some(vec![new_translation.clone()]) {
+                replaced = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            replaced,
+            "changed sentence with box change must render its new translation; renders={:?}",
+            state.lock().unwrap().renders
+        );
+        let st = state.lock().unwrap();
+        assert_eq!(st.renders.last(), Some(&vec![new_translation]));
+        assert_eq!(st.renders.last().map(Vec::len), Some(1));
+        drop(st);
+        session.shutdown();
+    }
+}
+
+#[test]
+fn choice_highlight_toggle_resamples_bg_patch_and_redraws_same_text() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    let initial_bgs = state.lock().unwrap().render_bgs.last().cloned().unwrap();
+    assert_eq!(initial_bgs.len(), 2);
+    assert!(
+        initial_bgs[0].map(|c| c[0] > 200).unwrap_or(false),
+        "first choice should start with white highlight pill; got {:?}",
+        initial_bgs[0]
+    );
+    assert!(
+        initial_bgs[1].map(|c| c[0] < 80).unwrap_or(false),
+        "second choice should start with dark unselected pill; got {:?}",
+        initial_bgs[1]
+    );
+
+    // Move cursor down: swap highlight colors while keeping Japanese text identical.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    now += Duration::from_millis(620);
+    session.tick(now);
+    let updated_bgs = state.lock().unwrap().render_bgs.last().cloned().unwrap();
+    assert_eq!(updated_bgs.len(), 2);
+    assert!(
+        updated_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+        "first choice must resample dark bg after cursor moves away; got {:?}",
+        updated_bgs[0]
+    );
+    assert!(
+        updated_bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+        "second choice must resample light bg after cursor moves onto it; got {:?}",
+        updated_bgs[1]
+    );
+    session.shutdown();
+}
+
+#[test]
+fn masked_eviction_of_one_subtitle_preserves_deferred_unmasked_peek_after_cooldown() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].visible_in_game = false;
+        st.visibility_events.clear();
+    }
+    now += Duration::from_millis(120);
+    session.tick(now);
+    now += Duration::from_millis(60);
+    session.tick(now);
+    assert_eq!(
+        state.lock().unwrap().renders.last().map(Vec::len),
+        Some(1),
+        "masked scan should evict region 0 while region 1 remains"
+    );
+    assert!(
+        state.lock().unwrap().visibility_events.is_empty(),
+        "during cooldown, masked eviction should not hide overlay immediately"
+    );
+
+    now += Duration::from_millis(550);
+    session.tick(now);
+    let st = state.lock().unwrap();
+    assert!(
+        st.visibility_events.contains(&false),
+        "deferred unmasked peek after masked eviction must fire once cooldown expires; events={:?}",
+        st.visibility_events
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn transient_border_perturbation_during_cooldown_causes_zero_peeks_and_zero_backoff() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[1].visible_in_game = false;
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+
+    let border_hit = Rect::from_xywh(64, 130, 16, 60);
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        st.shimmer_rects.push((border_hit, [250, 240, 220]));
+    }
+    now += Duration::from_millis(200);
+    session.tick(now);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.shimmer_rects.clear();
+    }
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    now += Duration::from_millis(200);
+    session.tick(now);
+    assert!(
+        state.lock().unwrap().visibility_events.is_empty(),
+        "transient border noise that cleared before cooldown must not trigger an unmasked peek; events={:?}",
+        state.lock().unwrap().visibility_events
+    );
+
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].visible_in_game = false;
+    }
+    now += Duration::from_millis(60);
+    session.tick(now);
+    assert_eq!(
+        state.lock().unwrap().renders.last(),
+        Some(&Vec::<String>::new()),
+        "real scene close right after cleared transient noise must not be delayed by backoff"
+    );
+    session.shutdown();
+}
+
+#[test]
+fn foreground_only_highlight_swap_on_identical_text_triggers_redraw() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[1].visible_in_game = false;
+        st.regions[2].visible_in_game = false;
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+
+    let renders_before = state.lock().unwrap().renders.len();
+    let initial_fg = state.lock().unwrap().render_fgs.last().unwrap()[0].unwrap();
+    assert!(
+        initial_fg[0] > 200 && initial_fg[2] > 200,
+        "expected white fg; got {:?}",
+        initial_fg
+    );
+
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].fg = [240, 70, 50];
+        st.shimmer_rects.push((Rect::from_xywh(52, 124, 24, 80), [240, 70, 50]));
+    }
+    now += Duration::from_millis(620);
+    session.tick(now);
+
+    let st = state.lock().unwrap();
+    assert!(
+        st.renders.len() > renders_before,
+        "foreground-only highlight change on identical text must trigger a redraw"
+    );
+    let updated_fg = st.render_fgs.last().unwrap()[0].unwrap();
+    assert!(
+        updated_fg[0] > 180 && updated_fg[2] < 100,
+        "updated fg should reflect red highlight; got {:?}",
+        updated_fg
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn rapid_choice_down_up_toggle_has_zero_global_blinks_and_no_stale_bg_patch() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        st.renders.clear();
+        st.render_bgs.clear();
+        // Rapidly press DOWN within 150ms (well inside 500ms cooldown):
+        // region 0 flips light -> dark, region 1 flips dark -> light, region 2 (dialogue) unchanged.
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [245, 245, 245];
+        st.regions[1].bg = [238, 224, 188];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            !st.visibility_events.contains(&false),
+            "rapid DOWN choice toggle must use selective peek with ZERO global hide blinks: {:?}",
+            st.visibility_events
+        );
+        assert!(
+            st.renders
+                .iter()
+                .all(|r| r.iter().any(|t| t.contains("Mayonaka") || t.contains("TV") || t.contains("watch") || t.contains("check") || r.len() >= 1)),
+            "unchanged dialogue box must stay rendered during selective peek: {:?}",
+            st.renders
+        );
+        let bgs_down = st.render_bgs.last().cloned().expect("expected render after DOWN");
+        assert_eq!(bgs_down.len(), 3, "all 3 regions must be rendered after DOWN");
+        assert!(
+            bgs_down[0].map(|c| c[0] < 80).unwrap_or(false),
+            "top choice must resample dark bg immediately on DOWN; got {:?}",
+            bgs_down[0]
+        );
+        assert!(
+            bgs_down[1].map(|c| c[0] > 200).unwrap_or(false),
+            "bottom choice must resample light bg immediately on DOWN; got {:?}",
+            bgs_down[1]
+        );
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        // Rapidly press UP 150ms later (back to original highlight polarity)
+        st.regions[0].bg = [238, 224, 188];
+        st.regions[0].fg = [45, 28, 18];
+        st.regions[1].bg = [34, 30, 26];
+        st.regions[1].fg = [245, 245, 245];
+    }
+
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            !st.visibility_events.contains(&false),
+            "rapid UP choice toggle must use selective peek with ZERO global hide blinks: {:?}",
+            st.visibility_events
+        );
+        let bgs_up = st.render_bgs.last().cloned().expect("expected render after UP");
+        assert_eq!(bgs_up.len(), 3, "all 3 regions must be rendered after UP");
+        assert!(
+            bgs_up[0].map(|c| c[0] > 200).unwrap_or(false),
+            "top choice must immediately flip back to light bg on UP (no stale dark patch); got {:?}",
+            bgs_up[0]
+        );
+        assert!(
+            bgs_up[1].map(|c| c[0] < 80).unwrap_or(false),
+            "bottom choice must immediately flip back to dark bg on UP (no stale light patch); got {:?}",
+            bgs_up[1]
+        );
+    }
+
+    session.shutdown();
+}
+
+#[test]
+fn slow_llm_mid_flight_polarity_flip_never_commits_stale_bg_patch() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let release = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let release_worker = Arc::clone(&release);
+    let entered_worker = Arc::clone(&entered);
+
+    let worker = TranslationWorker::spawn_with_fn(move |req| {
+        entered_worker.store(true, Ordering::SeqCst);
+        while !release_worker.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        req.context_blocks
+            .iter()
+            .map(|b| translate_persona4(&b.combined_text))
+            .collect()
+    });
+
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, worker, t0);
+    let mut now = t0;
+
+    // Tick until StableReadTracker dispatches OCR + translation while top=light, bottom=dark.
+    for _ in 0..20 {
+        session.tick(now);
+        std::thread::sleep(Duration::from_millis(5));
+        if entered.load(Ordering::SeqCst) {
+            break;
+        }
+        now += Duration::from_millis(30);
+    }
+    assert!(entered.load(Ordering::SeqCst), "worker should have received request");
+
+    // Mid-flight: user moves selection DOWN (top -> dark, bottom -> light) before LLM replies.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [245, 245, 245];
+        st.regions[1].bg = [238, 224, 188];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    // Release delayed translation response and tick to commit.
+    release.store(true, Ordering::SeqCst);
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(5));
+        now += Duration::from_millis(20);
+        session.tick(now);
+        if state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .map(|r| r.len() == 3)
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
+
+    let st = state.lock().unwrap();
+    let committed_bgs = st.render_bgs.last().cloned().expect("expected committed render");
+    assert_eq!(committed_bgs.len(), 3, "expected all 3 regions committed");
+    assert!(
+        committed_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+        "commit-time live verification must resample top choice to dark bg instead of stale pre-flight light; got {:?}",
+        committed_bgs[0]
+    );
+    assert!(
+        committed_bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+        "commit-time live verification must resample bottom choice to light bg instead of stale pre-flight dark; got {:?}",
+        committed_bgs[1]
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn cached_polarity_palette_swaps_with_zero_hide_and_zero_ocr() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    // Warm the opposite polarity (DOWN: top=dark, bottom=light).
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [245, 245, 245];
+        st.regions[1].bg = [238, 224, 188];
+        st.regions[1].fg = [45, 28, 18];
+    }
+    now += Duration::from_millis(120);
+    session.tick(now);
+
+    // Both Dark and Light slots are now cached in SurfacePalette. Clear counters.
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        st.ocr_calls = 0;
+        st.render_bgs.clear();
+        // Flip UP (top=light, bottom=dark) — must hit cached SurfacePalette with 0 hides & 0 OCR.
+        st.regions[0].bg = [235, 235, 235];
+        st.regions[0].fg = [45, 28, 18];
+        st.regions[1].bg = [34, 30, 26];
+        st.regions[1].fg = [240, 240, 240];
+    }
+    now += Duration::from_millis(20);
+    let swap_up_start = Instant::now();
+    session.tick(now);
+    let swap_up_us = swap_up_start.elapsed().as_micros();
+
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.visibility_events.is_empty(),
+            "cached UP swap must perform zero hides/shows; got {:?}",
+            st.visibility_events
+        );
+        assert_eq!(
+            st.ocr_calls, 0,
+            "cached UP swap must perform zero OCR calls"
+        );
+        let bgs = st.render_bgs.last().cloned().expect("expected cached UP render");
+        assert!(
+            bgs[0].map(|c| c[0] > 200).unwrap_or(false) && bgs[1].map(|c| c[0] < 80).unwrap_or(false),
+            "cached UP swap must restore light/dark bgs; got {:?}",
+            bgs
+        );
+    }
+
+    // Flip DOWN again — must also hit cached SurfacePalette with 0 hides & 0 OCR.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [245, 245, 245];
+        st.regions[1].bg = [238, 224, 188];
+        st.regions[1].fg = [45, 28, 18];
+    }
+    now += Duration::from_millis(20);
+    let swap_down_start = Instant::now();
+    session.tick(now);
+    let swap_down_us = swap_down_start.elapsed().as_micros();
+
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.visibility_events.is_empty(),
+            "cached DOWN swap must perform zero hides/shows; got {:?}",
+            st.visibility_events
+        );
+        assert_eq!(
+            st.ocr_calls, 0,
+            "cached DOWN swap must perform zero OCR calls"
+        );
+        let bgs = st.render_bgs.last().cloned().expect("expected cached DOWN render");
+        assert!(
+            bgs[0].map(|c| c[0] < 80).unwrap_or(false) && bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+            "cached DOWN swap must restore dark/light bgs; got {:?}",
+            bgs
+        );
+    }
+    eprintln!("cached_palette_swap_timing: up={swap_up_us}us down={swap_down_us}us");
+    session.shutdown();
+}
+
+

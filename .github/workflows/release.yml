@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      bump:
+        type: choice
+        options: [prerelease, patch, minor, major, release]
+        default: prerelease
+        required: true
+      explicit_version:
+        type: string
+        default: ""
+        required: false
+      dry_run:
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: bump
+        env:
+          BUMP_KIND: ${{ inputs.bump }}
+          EXPLICIT_VERSION: ${{ inputs.explicit_version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          TARGET="$BUMP_KIND"
+          if [ -n "$EXPLICIT_VERSION" ]; then TARGET="$EXPLICIT_VERSION"; fi
+          python3 scripts/bump-version.py "$TARGET" --dry-run
+          if [ "$DRY_RUN" = "true" ]; then exit 0; fi
+          VERSION=$(python3 scripts/bump-version.py "$TARGET" | awk '{print $NF}')
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml CHANGELOG.md
+          git commit -m "chore(release): bump version to v$VERSION"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git push origin HEAD
+          git push origin "v$VERSION"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: [bump]
+    if: always() && (github.event_name == 'push' || (needs.bump.result == 'success' && inputs.dry_run != true))
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref_name || needs.bump.outputs.tag }}
+          fetch-depth: 0
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - id: version
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || needs.bump.outputs.tag }}
+        run: |
+          VERSION=$(python3 scripts/bump-version.py --check-tag "$TAG")
+          python3 -m unittest tests/test_bump_version.py
+          cargo test --workspace --lib
+          cargo test -p waytrans-core --tests
+          cargo test -p waytrans-cli
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: [verify]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: linux-x86_64
+            os: ubuntu-latest
+          - artifact: windows-x86_64
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev
+      - name: Build and package Linux
+        if: runner.os == 'Linux'
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          cargo build --release -p waytrans-cli
+          mkdir -p dist
+          tar -czf "dist/waytrans-${TAG}-linux-x86_64.tar.gz" -C target/release waytrans
+          cd dist
+          sha256sum "waytrans-${TAG}-linux-x86_64.tar.gz" > "waytrans-${TAG}-linux-x86_64.tar.gz.sha256"
+      - name: Build and package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          cargo build --release -p waytrans-cli
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $archive = "waytrans-$env:TAG-windows-x86_64.zip"
+          Compress-Archive -Path target/release/waytrans.exe -DestinationPath "dist/$archive"
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive`n" | Set-Content -NoNewline -Encoding ascii "dist/$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.artifact }}
+          path: dist/*
+
+  release:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub release
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/bump-version.py --extract-notes "$VERSION" > release-notes.md
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            gh release create "$TAG" dist/* --title "waytrans $TAG" --notes-file release-notes.md --prerelease
+          else
+            gh release create "$TAG" dist/* --title "waytrans $TAG" --notes-file release-notes.md
+          fi

@@ -10,5 +10,6 @@ pub mod types;
 
 pub use appearance::{
     load_appearance_config, parse_hex_color, AppearanceOverrides, ContrastMode, OverlayAppearance,
+    ResolvedInplaceStyle,
 };
 pub use types::*;

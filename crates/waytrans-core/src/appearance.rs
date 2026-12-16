@@ -3,13 +3,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::types::{BackgroundGradient, TextBlockStyle};
 use crate::{Result, WaytransError};
 
 pub const MIN_FONT_SCALE: f32 = 0.5;
 pub const MAX_FONT_SCALE: f32 = 2.5;
 pub const DEFAULT_FONT_SCALE: f32 = 1.0;
 pub const DEFAULT_OUTLINE_COLOR: [u8; 4] = [0, 0, 0, 255];
-pub const DEFAULT_INPLACE_BG: [u8; 4] = [14, 15, 22, 245];
+pub const DEFAULT_INPLACE_BG: [u8; 4] = [14, 15, 22, 255];
+pub const SELF_CAPTURE_UNDERLAY_ALPHA: u8 = 254;
 pub const LIGHT_FG: [u8; 3] = [245, 247, 255];
 pub const DARK_FG: [u8; 3] = [18, 20, 28];
 
@@ -72,9 +74,7 @@ impl WaytransConfigFile {
             font_family: nested
                 .and_then(|a| a.font_family.clone())
                 .or_else(|| self.flat.font_family.clone()),
-            font_scale: nested
-                .and_then(|a| a.font_scale)
-                .or(self.flat.font_scale),
+            font_scale: nested.and_then(|a| a.font_scale).or(self.flat.font_scale),
             outline_color: nested
                 .and_then(|a| a.outline_color.clone())
                 .or_else(|| self.flat.outline_color.clone()),
@@ -156,6 +156,30 @@ pub fn relative_luminance(rgb: [u8; 3]) -> f32 {
         + 0.0722 * srgb_channel_luminance(rgb[2])
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedInplaceStyle {
+    pub bg_rgba: [u8; 4],
+    pub bg_gradient: Option<BackgroundGradient>,
+    pub fg_rgb: [u8; 3],
+    pub outline_rgba: Option<[u8; 4]>,
+    pub busy_background: bool,
+}
+
+fn blend_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let inv = 1.0 - t;
+    [
+        (a[0] as f32 * inv + b[0] as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a[1] as f32 * inv + b[1] as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a[2] as f32 * inv + b[2] as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
 pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
     let la = relative_luminance(a);
     let lb = relative_luminance(b);
@@ -205,9 +229,11 @@ impl OverlayAppearance {
         (base_font_size.max(8) as f32 * 1.15 * self.font_scale).clamp(10.0, 96.0)
     }
 
-    /// Select pill background RGBA and foreground RGB according to `self.contrast`.
+    /// Select opaque replacement background RGBA and contrasting foreground RGB.
     pub fn resolve_inplace_palette(&self, bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
         let mut bg = bg_rgba.unwrap_or(DEFAULT_INPLACE_BG);
+        // Always render in-place replacement patches at 100% opacity so original text never ghosts through.
+        bg[3] = 255;
         let bg_rgb = [bg[0], bg[1], bg[2]];
         let light_ratio = contrast_ratio(bg_rgb, LIGHT_FG);
         let dark_ratio = contrast_ratio(bg_rgb, DARK_FG);
@@ -222,33 +248,251 @@ impl OverlayAppearance {
                 (bg, fg)
             }
             ContrastMode::High => {
-                // Guarantee WCAG AAA (>= 7.0) by snapping low-contrast midtones to a solid dark/light pill.
+                // Guarantee WCAG AAA (>= 7.0) by snapping low-contrast midtones to a solid dark/light patch.
                 let (best_fg, best_ratio) = if dark_ratio > light_ratio {
                     (DARK_FG, dark_ratio)
                 } else {
                     (LIGHT_FG, light_ratio)
                 };
                 if best_ratio >= 7.0 {
-                    bg[3] = bg[3].max(245);
                     (bg, best_fg)
                 } else if dark_ratio > light_ratio {
-                    ([245, 246, 250, 252], [10, 12, 18])
+                    ([245, 246, 250, 255], [10, 12, 18])
                 } else {
-                    ([10, 12, 18, 252], [255, 255, 255])
+                    ([10, 12, 18, 255], [255, 255, 255])
                 }
             }
             ContrastMode::Light => {
                 if light_ratio < 4.5 {
-                    bg = [14, 15, 22, bg[3].max(245)];
+                    bg = [14, 15, 22, 255];
                 }
                 (bg, [255, 255, 255])
             }
             ContrastMode::Dark => {
                 if dark_ratio < 4.5 {
-                    bg = [242, 244, 248, bg[3].max(245)];
+                    bg = [242, 244, 248, 255];
                 }
                 (bg, [16, 18, 24])
             }
+        }
+    }
+
+    pub fn resolve_inplace_palette_with_underlay(
+        &self,
+        bg_rgba: Option<[u8; 4]>,
+    ) -> ([u8; 4], [u8; 3]) {
+        let underlay_alpha = bg_rgba.and_then(|c| {
+            if (242..=254).contains(&c[3]) {
+                Some(c[3])
+            } else {
+                None
+            }
+        });
+        let (mut bg, fg) = self.resolve_inplace_palette(bg_rgba);
+        if let Some(alpha) = underlay_alpha {
+            bg[3] = alpha;
+        }
+        (bg, fg)
+    }
+
+    pub fn resolve_inplace_style(
+        &self,
+        bg_rgba: Option<[u8; 4]>,
+        bg_gradient: Option<BackgroundGradient>,
+        text_style: Option<TextBlockStyle>,
+    ) -> ResolvedInplaceStyle {
+        let underlay_alpha = bg_rgba.and_then(|c| {
+            if (242..=254).contains(&c[3]) {
+                Some(c[3])
+            } else {
+                None
+            }
+        });
+
+        if self.contrast != ContrastMode::Auto {
+            let (bg, fg) = self.resolve_inplace_palette_with_underlay(bg_rgba);
+            let required = match self.contrast {
+                ContrastMode::High => 7.0,
+                _ => 4.5,
+            };
+            let rgb_unchanged = bg_rgba
+                .map(|c| [c[0], c[1], c[2]] == [bg[0], bg[1], bg[2]])
+                .unwrap_or(false);
+            let gradient = if rgb_unchanged {
+                bg_gradient.filter(|g| {
+                    [g.top_left, g.top_right, g.bottom_left, g.bottom_right]
+                        .iter()
+                        .all(|&corner| contrast_ratio(corner, fg) >= required)
+                })
+            } else {
+                None
+            };
+            return ResolvedInplaceStyle {
+                bg_rgba: bg,
+                bg_gradient: gradient,
+                fg_rgb: fg,
+                outline_rgba: None,
+                busy_background: false,
+            };
+        }
+
+        let busy = text_style.map(|s| s.busy_background).unwrap_or(false);
+        let mut bg = bg_rgba
+            .or_else(|| text_style.map(|s| s.bg_rgba))
+            .unwrap_or(DEFAULT_INPLACE_BG);
+        bg[3] = underlay_alpha.unwrap_or(255);
+        let mut gradient = bg_gradient;
+
+        if busy {
+            let base_rgb = [bg[0], bg[1], bg[2]];
+            let prefers_dark_scrim = match text_style.and_then(|s| s.fg_rgb) {
+                Some(fg) => relative_luminance(fg) >= relative_luminance(base_rgb),
+                None => relative_luminance(base_rgb) < 0.5,
+            };
+            let scrim = if prefers_dark_scrim {
+                [14, 16, 24]
+            } else {
+                [242, 240, 236]
+            };
+            let blended = blend_rgb(base_rgb, scrim, 0.72);
+            bg[0] = blended[0];
+            bg[1] = blended[1];
+            bg[2] = blended[2];
+            gradient = None;
+        }
+
+        let bg_rgb = [bg[0], bg[1], bg[2]];
+        let fg_rgb;
+        let mut outline_rgba;
+
+        if let Some(sampled_fg) = text_style.and_then(|s| s.fg_rgb) {
+            let cr = contrast_ratio(bg_rgb, sampled_fg);
+            let sampled_outline = text_style.and_then(|s| s.outline_rgba);
+            if let Some(out) = sampled_outline {
+                if contrast_ratio(sampled_fg, [out[0], out[1], out[2]]) >= 6.0 {
+                    fg_rgb = sampled_fg;
+                    outline_rgba = Some(out);
+                } else if cr >= 4.5 {
+                    fg_rgb = sampled_fg;
+                    outline_rgba = None;
+                } else {
+                    let target = if relative_luminance(sampled_fg) >= relative_luminance(bg_rgb) {
+                        [252, 252, 255]
+                    } else {
+                        [16, 16, 20]
+                    };
+                    let mut best_fg = sampled_fg;
+                    let mut best_ratio = cr;
+                    for step in 1..=12 {
+                        let t = step as f32 / 12.0;
+                        let cand = blend_rgb(sampled_fg, target, t);
+                        let ratio = contrast_ratio(bg_rgb, cand);
+                        if ratio > best_ratio {
+                            best_ratio = ratio;
+                            best_fg = cand;
+                        }
+                        if ratio >= 4.8 {
+                            break;
+                        }
+                    }
+                    if best_ratio < 4.5 {
+                        let light_ratio = contrast_ratio(bg_rgb, LIGHT_FG);
+                        let dark_ratio = contrast_ratio(bg_rgb, DARK_FG);
+                        if light_ratio >= dark_ratio {
+                            fg_rgb = LIGHT_FG;
+                            outline_rgba = Some([16, 14, 10, 155]);
+                        } else {
+                            fg_rgb = DARK_FG;
+                            outline_rgba = Some([248, 248, 252, 155]);
+                        }
+                    } else {
+                        fg_rgb = best_fg;
+                        outline_rgba = None;
+                    }
+                }
+            } else if cr >= 4.5 {
+                fg_rgb = sampled_fg;
+                outline_rgba = None;
+            } else {
+                let target = if relative_luminance(sampled_fg) >= relative_luminance(bg_rgb) {
+                    [252, 252, 255]
+                } else {
+                    [16, 16, 20]
+                };
+                let mut best_fg = sampled_fg;
+                let mut best_ratio = cr;
+                for step in 1..=12 {
+                    let t = step as f32 / 12.0;
+                    let cand = blend_rgb(sampled_fg, target, t);
+                    let ratio = contrast_ratio(bg_rgb, cand);
+                    if ratio > best_ratio {
+                        best_ratio = ratio;
+                        best_fg = cand;
+                    }
+                    if ratio >= 4.8 {
+                        break;
+                    }
+                }
+                if best_ratio < 4.5 {
+                    let light_ratio = contrast_ratio(bg_rgb, LIGHT_FG);
+                    let dark_ratio = contrast_ratio(bg_rgb, DARK_FG);
+                    if light_ratio >= dark_ratio {
+                        fg_rgb = LIGHT_FG;
+                        outline_rgba = Some([16, 14, 10, 155]);
+                    } else {
+                        fg_rgb = DARK_FG;
+                        outline_rgba = Some([248, 248, 252, 155]);
+                    }
+                } else {
+                    fg_rgb = best_fg;
+                    outline_rgba = None;
+                }
+            }
+        } else {
+            let light_ratio = contrast_ratio(bg_rgb, LIGHT_FG);
+            let dark_ratio = contrast_ratio(bg_rgb, DARK_FG);
+            if dark_ratio > light_ratio {
+                fg_rgb = DARK_FG;
+                outline_rgba = if dark_ratio < 4.5 {
+                    Some([248, 248, 252, 155])
+                } else {
+                    None
+                };
+            } else {
+                fg_rgb = LIGHT_FG;
+                outline_rgba = if light_ratio < 4.5 {
+                    Some([16, 14, 10, 155])
+                } else {
+                    None
+                };
+            }
+        }
+
+        if let Some(g) = gradient {
+            if outline_rgba.is_none() {
+                let corners = [g.top_left, g.top_right, g.bottom_left, g.bottom_right];
+                if corners
+                    .iter()
+                    .any(|&corner| contrast_ratio(corner, fg_rgb) < 4.0)
+                {
+                    gradient = None;
+                }
+            }
+        }
+
+        if busy && outline_rgba.is_none() {
+            outline_rgba = Some(if relative_luminance(fg_rgb) >= 0.4 {
+                [12, 14, 20, 225]
+            } else {
+                [248, 248, 252, 225]
+            });
+        }
+        ResolvedInplaceStyle {
+            bg_rgba: bg,
+            bg_gradient: gradient,
+            fg_rgb,
+            outline_rgba,
+            busy_background: busy,
         }
     }
 
@@ -256,7 +500,15 @@ impl OverlayAppearance {
     pub fn resolve_above_colors(&self) -> ([u8; 3], [u8; 4]) {
         match self.contrast {
             ContrastMode::Dark => ([18, 20, 28], [248, 250, 255, self.outline_color[3]]),
-            ContrastMode::High => ([255, 255, 255], [self.outline_color[0], self.outline_color[1], self.outline_color[2], 255]),
+            ContrastMode::High => (
+                [255, 255, 255],
+                [
+                    self.outline_color[0],
+                    self.outline_color[1],
+                    self.outline_color[2],
+                    255,
+                ],
+            ),
             ContrastMode::Auto | ContrastMode::Light => ([255, 255, 255], self.outline_color),
         }
     }
@@ -292,7 +544,10 @@ mod tests {
     #[test]
     fn parses_hex_colors_and_rejects_invalid_values() {
         assert_eq!(parse_hex_color("#1a2b3c").unwrap(), [0x1a, 0x2b, 0x3c, 255]);
-        assert_eq!(parse_hex_color("1a2b3c80").unwrap(), [0x1a, 0x2b, 0x3c, 0x80]);
+        assert_eq!(
+            parse_hex_color("1a2b3c80").unwrap(),
+            [0x1a, 0x2b, 0x3c, 0x80]
+        );
         assert!(parse_hex_color("#123").is_err());
         assert!(parse_hex_color("#zzzzzz").is_err());
     }
@@ -309,9 +564,11 @@ mod tests {
     #[test]
     fn selects_high_contrast_text_on_dark_light_and_midtone_scenes() {
         let auto = OverlayAppearance::default();
-        let (_, dark_scene_fg) = auto.resolve_inplace_palette(Some([16, 18, 28, 240]));
+        let (dark_bg, dark_scene_fg) = auto.resolve_inplace_palette(Some([16, 18, 28, 200]));
+        assert_eq!(dark_bg[3], 255);
         assert_eq!(dark_scene_fg, LIGHT_FG);
-        let (_, light_scene_fg) = auto.resolve_inplace_palette(Some([238, 240, 245, 240]));
+        let (light_bg, light_scene_fg) = auto.resolve_inplace_palette(Some([238, 240, 245, 200]));
+        assert_eq!(light_bg[3], 255);
         assert_eq!(light_scene_fg, DARK_FG);
 
         let high = OverlayAppearance {
@@ -319,10 +576,76 @@ mod tests {
             ..Default::default()
         };
         let (mid_bg, mid_fg) = high.resolve_inplace_palette(Some([120, 120, 120, 200]));
+        assert_eq!(mid_bg[3], 255);
         assert!(
             contrast_ratio([mid_bg[0], mid_bg[1], mid_bg[2]], mid_fg) >= 7.0,
             "high contrast mode must achieve >= 7.0 contrast ratio"
         );
+    }
+
+    #[test]
+    fn underlay_palette_helper_preserves_translucent_alpha_without_weakening_legacy_palette() {
+        let app = OverlayAppearance::default();
+        let (legacy_bg, _) =
+            app.resolve_inplace_palette(Some([16, 18, 28, SELF_CAPTURE_UNDERLAY_ALPHA]));
+        assert_eq!(legacy_bg[3], 255);
+        for alpha in 242..=250 {
+            let (bg, fg) = app.resolve_inplace_palette_with_underlay(Some([16, 18, 28, alpha]));
+            assert_eq!(bg[3], alpha);
+            assert_eq!(fg, LIGHT_FG);
+        }
+        let (opaque_bg, _) = app.resolve_inplace_palette_with_underlay(Some([16, 18, 28, 240]));
+        assert_eq!(opaque_bg[3], 255);
+        let (fallback_bg, _) = app.resolve_inplace_palette_with_underlay(None);
+        assert_eq!(fallback_bg[3], 255);
+    }
+
+    #[test]
+    fn resolves_sampled_pill_and_busy_scene_styles_without_losing_surface_metadata() {
+        let appearance = OverlayAppearance::default();
+        let white_surface = crate::types::TextBlockStyle {
+            bg_rgba: [255, 255, 255, 255],
+            bg_gradient: None,
+            fg_rgb: Some([92, 54, 34]),
+            outline_rgba: None,
+            surface_rect: Some(crate::Rect::from_xywh(20, 30, 280, 48)),
+            centered_in_surface: true,
+            busy_background: false,
+        };
+        let white = appearance.resolve_inplace_style(
+            Some(white_surface.bg_rgba),
+            None,
+            Some(white_surface),
+        );
+        assert_eq!(white.bg_rgba, [255, 255, 255, 255]);
+        assert_eq!(white.bg_gradient, None);
+        assert_eq!(white.fg_rgb, [92, 54, 34]);
+        assert_eq!(
+            white_surface.surface_rect,
+            Some(crate::Rect::from_xywh(20, 30, 280, 48))
+        );
+
+        let busy_scene = crate::types::TextBlockStyle {
+            bg_rgba: [88, 108, 138, 255],
+            bg_gradient: None,
+            fg_rgb: Some([250, 250, 250]),
+            outline_rgba: None,
+            surface_rect: None,
+            centered_in_surface: false,
+            busy_background: true,
+        };
+        let busy = appearance.resolve_inplace_style(
+            Some(busy_scene.bg_rgba),
+            Some(crate::types::BackgroundGradient {
+                top_left: [70, 90, 120],
+                top_right: [100, 120, 150],
+                bottom_left: [70, 90, 120],
+                bottom_right: [100, 120, 150],
+            }),
+            Some(busy_scene),
+        );
+        assert!(busy.busy_background);
+        assert_eq!(busy.bg_gradient, None);
     }
 
     #[test]

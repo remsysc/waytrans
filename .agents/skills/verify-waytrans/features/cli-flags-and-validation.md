@@ -8,7 +8,7 @@ CLI flags and validation let a user inspect build metadata and help, fail fast o
 - `cli-help` prints all supported flags and defaults.
 - `cli-bounds-interval` rejects `--interval` below `0.05` with exit code `2`.
 - `cli-bounds-psm` rejects `--psm` outside `0..=13` with exit code `2`.
-- `cli-appearance-validation` rejects out-of-range `--font-scale` (`0.5..=2.5`), malformed `--outline-color` (expected `#RRGGBB` or `#RRGGBBAA`), or missing `--config` files with exit code `1` and an `Appearance config error:` message.
+- `cli-appearance-validation` rejects out-of-range `--font-scale` (`0.5..=2.5`), malformed `--outline-color` (expected `RRGGBB` or `RRGGBBAA`, with an optional leading `#`), invalid JSON in `--config` or the default `config.json`, or missing `--config` files with exit code `1` and an `Appearance config error:` message. Fail-fast applies in `--live` mode; oneshot mode falls back to defaults.
 - `cli-ocr-engine-unavailable` rejects `--ocr-engine onnx` when `libonnxruntime.so` or required ONNX models are missing with exit code `1` and an `OCR engine 'onnx' unavailable:` message.
 - `cli-stop-idle` prints `"No active live translation session found."` and exits `0` when no live PID exists.
 
@@ -25,7 +25,8 @@ CLI flags and validation let a user inspect build metadata and help, fail fast o
 Preconditions:
 
 - `control-waytrans.sh build` succeeded and `control-waytrans.sh doctor` reports `binary: OK`.
-- No live session exists inside `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid`.
+- `doctor` reports `tool.grim: OK` and `libtesseract: OK` for `cli-appearance-validation`.
+- No live session exists inside `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` or `live.pid.lock`.
 
 - **Version output.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/cli-flags/version" -- --version`. `exit_code.txt` is `0` and `stdout.txt` matches `waytrans <version> (<sha-or-date>)`.
 - **Help output.** Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh run-cli --out "$WAYTRANS_VERIFY_EVIDENCE_DIR/cli-flags/help" -- --help`. `exit_code.txt` is `0` and `stdout.txt` includes `--live`, `--engine`, `--style`, `--zone`, `--font-family`, `--font-scale`, `--outline-color`, `--contrast`, `--config`, `--profile`, `--capture-backend`, `--ocr-engine`, and `--onnx-model-dir`.
@@ -37,5 +38,6 @@ Preconditions:
 
 ## Gotchas
 
-- `waytrans` validates `--interval` and `--psm` in `main` before checking Wayland or Tesseract availability (exit code `2`), whereas appearance (`--font-scale`, `--outline-color`, `--config`) and `--ocr-engine` checks run inside `run_live_loop` (exit code `1`) and require passing `--capture-backend grim` when invoked via `run-cli` so `--capture-backend auto` does not open a portal dialog.
+- `waytrans` validates `--interval` and `--psm` in `main` before checking Wayland or Tesseract availability (exit code `2`). `ocr.check_available()` runs first, followed immediately by `resolve_overlay_appearance()` before `WaylandCapture::open()`, `WaylandLayerOverlay::new()`, or `notify_fallback("Game HUD Mode Active", ...)`. Because appearance validation runs before capture opens, `cli-appearance-validation` requires `libtesseract` (when using `--ocr-engine tesseract`), emits a `"Config Error"` notification (or stdout fallback) plus `Appearance config error:` on stderr, and exits `1` without emitting `"Game HUD Mode Active"`. Passing `--capture-backend grim` remains a defensive guard if validation were to pass.
 - Clap exits before `main` body for unparseable types (for example `--psm abc`), whereas range checks (`< 0.05` and `!(0..=13)`) emit the custom error strings above with exit code `2`.
+- Ambient `WAYTRANS_*` environment variables bind to CLI flags in clap; keep them unset unless testing environment variable overrides.
