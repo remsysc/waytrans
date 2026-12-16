@@ -204,6 +204,7 @@ pub struct SelfCaptureGuard {
     last_intrusion_sig: String,
     settle_delay: Duration,
     pending_border_peek: bool,
+    pending_eviction_peek: bool,
 }
 
 impl SelfCaptureGuard {
@@ -215,6 +216,7 @@ impl SelfCaptureGuard {
             last_intrusion_sig: String::new(),
             settle_delay: Duration::from_millis(85),
             pending_border_peek: false,
+            pending_eviction_peek: false,
         }
     }
 
@@ -226,6 +228,7 @@ impl SelfCaptureGuard {
         self.active_mask_rects.clear();
         self.last_intrusion_sig.clear();
         self.pending_border_peek = false;
+        self.pending_eviction_peek = false;
     }
 
     pub fn should_peek_inplace(
@@ -241,13 +244,29 @@ impl SelfCaptureGuard {
         self.pending_border_peek = true;
     }
 
+    pub fn mark_eviction_peek(&mut self) {
+        self.pending_eviction_peek = true;
+    }
+
+    pub fn is_eviction_peek_due(
+        &self,
+        style: OverlayStyle,
+        has_subtitles: bool,
+        now: Instant,
+    ) -> bool {
+        self.pending_eviction_peek
+            && style == OverlayStyle::Inplace
+            && has_subtitles
+            && now >= self.next_inplace_peek_at
+    }
+
     pub fn is_deferred_peek_due(
         &self,
         style: OverlayStyle,
         has_subtitles: bool,
         now: Instant,
     ) -> bool {
-        self.pending_border_peek
+        (self.pending_border_peek || self.pending_eviction_peek)
             && style == OverlayStyle::Inplace
             && has_subtitles
             && now >= self.next_inplace_peek_at
@@ -447,6 +466,9 @@ impl SelfCaptureGuard {
         self.inplace_peek_backoff_secs = 0.0;
         self.last_intrusion_sig.clear();
         self.pending_border_peek = false;
+        if style != OverlayStyle::Inplace || !has_subtitles {
+            self.pending_eviction_peek = false;
+        }
         self.next_inplace_peek_at = if style == OverlayStyle::Inplace && has_subtitles {
             now + Duration::from_millis(500)
         } else {
@@ -456,6 +478,7 @@ impl SelfCaptureGuard {
 
     pub fn record_peek_backoff(&mut self, now: Instant) {
         self.pending_border_peek = false;
+        self.pending_eviction_peek = false;
         self.inplace_peek_backoff_secs = (self.inplace_peek_backoff_secs * 2.0).max(1.5).min(6.0);
         self.next_inplace_peek_at = now + Duration::from_secs_f64(self.inplace_peek_backoff_secs);
     }
@@ -853,25 +876,29 @@ where
         let mut attempted_inplace_peek = false;
         let mut unmasked_scan = false;
         let mut deferred_restore_visible = false;
+        let mut style_refreshed = false;
 
         let raw_blocks = if let Some(mut frame) = maybe_frame
             .take()
             .filter(|_| frame_changed || self.state.must_scan(now) || deferred_peek_due)
         {
             let mut hid_for_inplace = false;
+            let mut cleared_transient_border_peek = false;
             if let Some(ref mut guard) = self.self_capture_guard {
                 if (frame_changed || deferred_peek_due)
                     && style == OverlayStyle::Inplace
                     && !self.sticky_subtitles.is_empty()
                 {
+                    let eviction_peek_due = guard.is_eviction_peek_due(style, true, now);
                     let all_borders_unchanged = self
                         .sticky_subtitles
                         .iter()
                         .all(|s| guard.border_unchanged(&frame, s))
                         && !guard.right_tail_changed(&frame, &self.sticky_subtitles);
-                    if underlay_changed || !all_borders_unchanged {
+                    if underlay_changed || !all_borders_unchanged || eviction_peek_due {
                         if underlay_changed || guard.should_peek_inplace(style, true, now) {
                             guard.pending_border_peek = false;
+                            guard.pending_eviction_peek = false;
                             attempted_inplace_peek = true;
                             let (clean_opt, kept_hidden) = guard.capture_unmasked_inplace_frame(
                                 &mut self.capture,
@@ -889,8 +916,13 @@ where
                         }
                     } else if deferred_peek_due {
                         guard.pending_border_peek = false;
+                        cleared_transient_border_peek = true;
                     }
                 }
+            }
+
+            if cleared_transient_border_peek && !frame_changed && !self.state.must_scan(now) {
+                return self.state.next_poll_delay(self.config.base_interval);
             }
 
             let ocr_masks = self
@@ -976,6 +1008,7 @@ where
                     attempted_inplace_peek = true;
                     if let Some(ref mut guard) = self.self_capture_guard {
                         guard.pending_border_peek = false;
+                        guard.pending_eviction_peek = false;
                     }
                     let (clean_frame, kept_hidden) = self
                         .self_capture_guard
@@ -1035,6 +1068,34 @@ where
             }
 
             self.sticky_subtitles = rec.surviving;
+            if unmasked_scan && !rec.refreshed_indices.is_empty() {
+                for &idx in &rec.refreshed_indices {
+                    if let Some(sub) = self.sticky_subtitles.get_mut(idx) {
+                        if let Some(patch) = sample_background_patch(&frame, sub.src_rect) {
+                            sub.bg_patch = Some(Arc::new(patch));
+                            style_refreshed = true;
+                        }
+                        if let Some(sampled_style) = sample_text_block_style(&frame, sub.src_rect) {
+                            sub.bg_rgba = Some(sampled_style.bg_rgba);
+                            sub.bg_gradient = sampled_style.bg_gradient;
+                            sub.text_style = Some(sampled_style);
+                            style_refreshed = true;
+                        }
+                        if let Some(border_sig) = self
+                            .self_capture_guard
+                            .as_ref()
+                            .and_then(|g| g.border_sig_for_block(&frame, sub.src_rect, style))
+                        {
+                            sub.border_sig = Some(border_sig);
+                        }
+                    }
+                }
+            }
+            if rec.removed_any && !self.sticky_subtitles.is_empty() && !unmasked_scan {
+                if let Some(ref mut guard) = self.self_capture_guard {
+                    guard.mark_eviction_peek();
+                }
+            }
             if rec.removed_any
                 || (self.sticky_subtitles.is_empty()
                     && raw_blocks.is_empty()
@@ -1143,7 +1204,7 @@ where
             .collect::<Vec<_>>()
             .join("|");
 
-        if text_sig == self.state.last_text_hash && !mask_hits_source {
+        if text_sig == self.state.last_text_hash && !mask_hits_source && !style_refreshed {
             if deferred_restore_visible {
                 let _ = self.overlay.set_visible(true);
             }

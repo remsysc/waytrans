@@ -144,6 +144,7 @@ pub struct ReconcileResult {
     pub new_blocks: Vec<DialogueBlock>,
     pub removed_any: bool,
     pub needs_followup_scan: bool,
+    pub refreshed_indices: Vec<usize>,
 }
 
 pub struct StableReadTracker {
@@ -232,6 +233,7 @@ impl SubtitleReconciler {
     {
         let mut surviving: Vec<StickySubtitle> = Vec::new();
         let mut patch_locked_indices: Vec<usize> = Vec::new();
+        let mut refreshed_indices: Vec<usize> = Vec::new();
         let mut removed_any = false;
 
         for sub_orig in sticky_subtitles {
@@ -264,16 +266,22 @@ impl SubtitleReconciler {
             });
             if matched_raw {
                 sub.miss_count = 0;
+                let mut refreshed = false;
                 if let (Some(ref f_src), Some(ref f_refresh)) =
                     (&source_unchanged_fn, &refresh_patch_fn)
                 {
                     if !f_src(&sub) {
                         if let Some(sig) = f_refresh(&sub) {
                             sub.src_patch_sig = Some(sig);
+                            refreshed = true;
                         }
                     }
                 }
+                let idx = surviving.len();
                 surviving.push(sub);
+                if refreshed {
+                    refreshed_indices.push(idx);
+                }
                 continue;
             }
 
@@ -337,6 +345,7 @@ impl SubtitleReconciler {
             new_blocks,
             removed_any,
             needs_followup_scan,
+            refreshed_indices,
         }
     }
 }
