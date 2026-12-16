@@ -212,6 +212,8 @@ pub struct TextBlockStyle {
     pub fg_rgb: Option<[u8; 3]>,
     pub outline_rgba: Option<[u8; 4]>,
     pub surface_rect: Option<Rect>,
+    #[serde(default)]
+    pub ink_rect: Option<Rect>,
     pub centered_in_surface: bool,
     pub busy_background: bool,
 }

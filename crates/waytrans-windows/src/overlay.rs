@@ -1204,6 +1204,7 @@ mod tests {
                     right: 200,
                     bottom: 120,
                 }),
+                ink_rect: None,
                 centered_in_surface: false,
                 busy_background: false,
             }),
