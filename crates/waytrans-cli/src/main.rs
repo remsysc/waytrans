@@ -446,6 +446,16 @@ fn run_live_loop(args: &Args) -> i32 {
         return 1;
     }
 
+    let appearance = match resolve_overlay_appearance(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Appearance config error: {e}");
+            notify_fallback("Config Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(&pid_path);
+            return 1;
+        }
+    };
+
     let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
     let (scan_x, scan_y, scan_w, scan_h) = if use_fullscreen {
         match args.zone {
@@ -515,23 +525,6 @@ fn run_live_loop(args: &Args) -> i32 {
         capture.captures_own_overlay()
     );
 
-    notify_fallback(
-        "Game HUD Mode Active",
-        &format!(
-            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
-        ),
-        &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
-    );
-
-    let appearance = match resolve_overlay_appearance(args) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("Appearance config error: {e}");
-            notify_fallback("Config Error", &e.to_string(), "waytrans");
-            let _ = fs::remove_file(&pid_path);
-            return 1;
-        }
-    };
     let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
         Ok(o) => o,
         Err(e) => {
@@ -540,6 +533,14 @@ fn run_live_loop(args: &Args) -> i32 {
             return 1;
         }
     };
+
+    notify_fallback(
+        "Game HUD Mode Active",
+        &format!(
+            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
+        ),
+        &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
+    );
 
     let resolved_profile = args.profile.clone().or_else(|| {
         get_active_window_identity()

@@ -27,14 +27,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "[1/4] Checking workspace targets..."
+echo "[1/5] Checking workspace targets..."
 cargo check --workspace --all-targets
 
-echo "[2/4] Checking Windows stub/backend crate..."
+echo "[2/5] Checking Windows stub/backend crate..."
 cargo check -p waytrans-windows
 
-echo "[3/4] Running library unit tests..."
+echo "[3/5] Running library unit tests..."
 cargo test --workspace --lib
+
+echo "[4/5] Running core integration tests..."
+cargo test -p waytrans-core --tests
 
 find_jpn_traineddata() {
 	local candidates=(
@@ -61,7 +64,7 @@ find_jpn_traineddata() {
 	return 1
 }
 
-echo "[4/4] Checking OCR fixture suite..."
+echo "[5/5] Checking OCR fixture suite..."
 if MODEL_PATH="$(find_jpn_traineddata)"; then
 	echo "Found model: $MODEL_PATH"
 	if (( BENCH == 1 )); then

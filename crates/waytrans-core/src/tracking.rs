@@ -134,6 +134,7 @@ pub struct StickySubtitle {
     pub bg_gradient: Option<BackgroundGradient>,
     pub text_style: Option<TextBlockStyle>,
     pub underlay_sig: Option<Vec<u8>>,
+    pub right_tail_sig: Option<Vec<u8>>,
     pub miss_count: usize,
 }
 
@@ -236,6 +237,14 @@ impl SubtitleReconciler {
         for sub_orig in sticky_subtitles {
             let mut sub = sub_orig.clone();
 
+            let extended_in_raw = raw_blocks.iter().any(|rb| {
+                same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)
+            });
+            if extended_in_raw {
+                removed_any = true;
+                continue;
+            }
+
             if let Some(ref f_inplace) = inplace_unchanged_fn {
                 let conflicting_raw = raw_blocks.iter().any(|rb| {
                     significant_overlap(sub.src_rect, rb.rect(), 0.35)
@@ -246,14 +255,6 @@ impl SubtitleReconciler {
                     surviving.push(sub);
                     continue;
                 }
-            }
-
-            let extended_in_raw = raw_blocks.iter().any(|rb| {
-                same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)
-            });
-            if extended_in_raw {
-                removed_any = true;
-                continue;
             }
 
             let matched_raw = raw_blocks.iter().any(|rb| {
@@ -380,6 +381,7 @@ mod tests {
             bg_gradient: None,
             text_style: None,
             underlay_sig: None,
+            right_tail_sig: None,
             miss_count: 0,
         };
         let completed = blk("しかもなんか、バラエティ番組みたいな…", 80, 760, 920, 825);
@@ -431,6 +433,7 @@ mod tests {
             bg_gradient: None,
             text_style: None,
             underlay_sig: None,
+            right_tail_sig: None,
             miss_count: 0,
         };
         let partial_right = StickySubtitle {
@@ -454,6 +457,7 @@ mod tests {
             bg_gradient: None,
             text_style: None,
             underlay_sig: None,
+            right_tail_sig: None,
             miss_count: 0,
         };
         let full_raw = blk("しかもなんか、バラエティ番組みたいな…", 60, 140, 820, 176);

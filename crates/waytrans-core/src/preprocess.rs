@@ -350,7 +350,7 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
         gw,
         gh,
         225,
-        ((gw as f64 * 0.22) as usize).max(14),
+        ((gw as f64 * 0.14) as usize).max(10),
         4,
     );
 
@@ -435,19 +435,76 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
             let mut max_gxs: Vec<usize> = band.iter().map(|r| r.2).collect();
             max_gxs.sort_unstable();
             let max_gx = max_gxs[max_gxs.len() / 2];
-            let px1 = (min_gx * 16 + 4).min(w_s);
+            let mut px1 = (min_gx * 16 + 4).min(w_s);
             let inset_y = if (max_gy - min_gy + 1) * 4 <= 64 {
                 2
             } else {
                 6
             };
-            let py1 = (min_gy * 4 + inset_y).min(h_s);
-            let px2 = ((max_gx + 1) * 16).saturating_sub(4).min(w_s);
-            let py2 = ((max_gy + 1) * 4).saturating_sub(inset_y).min(h_s);
+            let mut py1 = (min_gy * 4 + inset_y).min(h_s);
+            let mut px2 = ((max_gx + 1) * 16).saturating_sub(4).min(w_s);
+            let mut py2 = ((max_gy + 1) * 4).saturating_sub(inset_y).min(h_s);
             let band_h = py2.saturating_sub(py1);
-            if band_h < 26 || band_h > 90 || px2 <= px1 {
+            if band_h < 20 || band_h > 96 || px2 <= px1 {
                 continue;
             }
+
+            // Expand horizontally across dark glyph columns that lowered the 3x3 min-filtered
+            // pill grid below 225, stopping at the true outer edges of the bright white pill.
+            let min_white_rows = (band_h / 5).max(3);
+            let col_has_pill_white = |x: usize, y1: usize, y2: usize| -> bool {
+                let mut white = 0usize;
+                for y in y1..y2 {
+                    if raw_gray[y * w_s + x] >= 205 {
+                        white += 1;
+                        if white >= min_white_rows {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            while px1 > 0 && col_has_pill_white(px1 - 1, py1, py2) {
+                px1 -= 1;
+            }
+            while px2 < w_s && col_has_pill_white(px2, py1, py2) {
+                px2 += 1;
+            }
+            // Trim 2px rounded-border AA fringe after reaching the true pill edges.
+            if px2 > px1 + 8 {
+                px1 += 2;
+                px2 -= 2;
+            }
+
+            // Expand vertically by up to 6px if tall glyphs eroded top/bottom pill rows.
+            let span_w = px2.saturating_sub(px1);
+            if span_w > 0 {
+                let min_white_cols = (span_w * 45) / 100;
+                let row_is_pill_white = |y: usize| -> bool {
+                    let mut white = 0usize;
+                    for x in px1..px2 {
+                        if raw_gray[y * w_s + x] >= 205 {
+                            white += 1;
+                        }
+                    }
+                    white >= min_white_cols
+                };
+                for _ in 0..6 {
+                    if py1 > 0 && row_is_pill_white(py1 - 1) {
+                        py1 -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                for _ in 0..6 {
+                    if py2 < h_s && row_is_pill_white(py2) {
+                        py2 += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
             let cy1 = py1.saturating_sub(8);
             let cy2 = (py2 + 6).min(h_s);
             let cx1 = px1.saturating_sub(16);
@@ -660,5 +717,62 @@ mod tests {
             0,
             "Line 1 white dialogue text below tilted banner must not be erased"
         );
+    }
+
+    #[test]
+    fn preserves_short_dark_text_on_left_of_white_choice_pill() {
+        let mut f = Frame::new(1280, 720, vec![0u8; 1280 * 720 * 3]);
+        fill_rect(&mut f, 0, 0, 1280, 720, [28, 25, 22]);
+        // Bright white rounded-style choice pill (height 44px -> 33px scaled)
+        fill_rect(&mut f, 240, 220, 780, 264, [248, 248, 245]);
+        // 4 dense dark-brown glyphs ("落ち着け") on the left side of the pill
+        for i in 0..4 {
+            let gx = 262 + i * 32;
+            fill_rect(&mut f, gx, 226, gx + 24, 232, [55, 38, 24]);
+            fill_rect(&mut f, gx + 9, 226, gx + 15, 258, [55, 38, 24]);
+            fill_rect(&mut f, gx, 252, gx + 24, 258, [55, 38, 24]);
+        }
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        for i in 0..4 {
+            let gx = 262 + i * 32;
+            assert_eq!(
+                px(gx + 12, 242),
+                0,
+                "glyph {i} center stroke on left side of white pill must survive preprocessing"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_1080p_white_choice_pill_even_when_left_text_leaves_short_blank_tail() {
+        let mut f = Frame::new(1920, 1080, vec![0u8; 1920 * 1080 * 3]);
+        fill_rect(&mut f, 0, 0, 1920, 1080, [24, 22, 20]);
+        // 460px-wide white choice pill at 1080p with 150px of dark text on the left
+        fill_rect(&mut f, 300, 320, 760, 372, [248, 248, 246]);
+        for i in 0..4 {
+            let gx = 324 + i * 36;
+            fill_rect(&mut f, gx, 328, gx + 28, 334, [55, 38, 24]);
+            fill_rect(&mut f, gx + 11, 328, gx + 17, 364, [55, 38, 24]);
+            fill_rect(&mut f, gx, 358, gx + 28, 364, [55, 38, 24]);
+        }
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        // Outer pill border halo must be cleared to white (255), while all 4 glyphs stay black (0)
+        assert_eq!(px(300, 320), 255, "pill top-left border halo must be cleared");
+        for i in 0..4 {
+            let gx = 324 + i * 36;
+            assert_eq!(px(gx + 14, 346), 0, "1080p white pill glyph {i} must survive");
+        }
     }
 }

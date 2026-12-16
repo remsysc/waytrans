@@ -875,6 +875,7 @@ impl TranslatorService {
 
     fn store_translation(
         &self,
+        engine: Engine,
         source_lang: &str,
         target_lang: &str,
         orig_txt: &str,
@@ -886,10 +887,10 @@ impl TranslatorService {
         if cleaned.is_empty() || trans_txt.is_empty() {
             return;
         }
-        let prefix = if self.engine == Engine::Google {
+        let prefix = if engine == Engine::Google {
             String::new()
         } else {
-            format!("{}:", self.engine.as_str())
+            format!("{}:", engine.as_str())
         };
         if let Some(sig) = scene_sig {
             self.cache.set(
@@ -920,6 +921,7 @@ impl TranslatorService {
 
     fn lookup_cached(
         &self,
+        engine: Engine,
         orig_txt: &str,
         source_lang: &str,
         target_lang: &str,
@@ -930,10 +932,10 @@ impl TranslatorService {
         if cleaned.is_empty() {
             return None;
         }
-        let prefix = if self.engine == Engine::Google {
+        let prefix = if engine == Engine::Google {
             String::new()
         } else {
-            format!("{}:", self.engine.as_str())
+            format!("{}:", engine.as_str())
         };
         if let Some(sig) = scene_sig {
             if let Some(hit) = self
@@ -970,7 +972,7 @@ impl TranslatorService {
     }
 
     pub fn is_translation_cached(&self, text: &str, source_lang: &str, target_lang: &str) -> bool {
-        self.lookup_cached(text, source_lang, target_lang, None, None)
+        self.lookup_cached(self.engine, text, source_lang, target_lang, None, None)
             .is_some()
     }
 
@@ -1282,7 +1284,7 @@ impl TranslatorService {
         }
 
         if self.engine != Engine::Google {
-            if let Some(hit) = self.lookup_cached(cleaned, source_lang, target_lang, None, None) {
+            if let Some(hit) = self.lookup_cached(self.engine, cleaned, source_lang, target_lang, None, None) {
                 return Ok(hit);
             }
             let metas = [BlockMeta {
@@ -1294,7 +1296,7 @@ impl TranslatorService {
             if let Some(mut res) = self.translate_blocks_llm(&metas, &[], source_lang, target_lang) {
                 if let Some(first) = res.pop() {
                     if !first.is_empty() {
-                        self.store_translation(source_lang, target_lang, cleaned, &first, None, None);
+                        self.store_translation(self.engine, source_lang, target_lang, cleaned, &first, None, None);
                         return Ok(first);
                     }
                 }
@@ -1438,6 +1440,7 @@ impl TranslatorService {
                 }
                 let turn_ctx = format!("{}|{}", m.speaker, last_turn_key);
                 if let Some(hit) = self.lookup_cached(
+                    self.engine,
                     &m.text,
                     source_lang,
                     target_lang,
@@ -1465,6 +1468,7 @@ impl TranslatorService {
                     if !final_tr.is_empty() {
                         let turn_ctx = format!("{}|{}", m.speaker, last_turn_key);
                         self.store_translation(
+                            self.engine,
                             source_lang,
                             target_lang,
                             &m.text,
@@ -1513,9 +1517,14 @@ impl TranslatorService {
                 pure_glossary_translation(txt, source_lang, target_lang, &active_glossary)
             {
                 results[i] = exact;
-            } else if let Some(hit) =
-                self.lookup_cached(txt, source_lang, target_lang, Some(&scene_sig), None)
-            {
+            } else if let Some(hit) = self.lookup_cached(
+                Engine::Google,
+                txt,
+                source_lang,
+                target_lang,
+                Some(&scene_sig),
+                None,
+            ) {
                 results[i] = hit;
             } else {
                 missing = true;
@@ -1616,6 +1625,7 @@ impl TranslatorService {
                     let orig = blocks[0].combined_text.trim();
                     results[0] = cleaned.clone();
                     self.store_translation(
+                        Engine::Google,
                         source_lang,
                         target_lang,
                         orig,
@@ -1641,6 +1651,7 @@ impl TranslatorService {
                     results[*blk_i] = cleaned.clone();
                     let orig = blocks[*blk_i].combined_text.trim();
                     self.store_translation(
+                        Engine::Google,
                         source_lang,
                         target_lang,
                         orig,
@@ -1894,5 +1905,30 @@ mod tests {
         assert!(usr.contains("花村 陽介 = Yosuke Hanamura (pronouns: he/him)"));
         assert!(usr.contains("1. [speaker name] 花村陽介"));
         assert!(usr.contains("2. [花村陽介] 天城だよな！顔本人だったし、つーか名乗ってたぜ！"));
+    }
+
+    #[test]
+    fn google_fallback_cache_does_not_pollute_openai_namespace() {
+        let svc = TranslatorService::new(Engine::OpenAi, None, Some("qwen2.5:7b".into()), None);
+        let src = "これは長い日本語のテスト文章ですのでキャッシュされます";
+        svc.store_translation(
+            Engine::Google,
+            "ja",
+            "en",
+            src,
+            "Google fallback translation",
+            Some("scene-1"),
+            None,
+        );
+        assert!(!svc.is_translation_cached(src, "ja", "en"));
+        assert_eq!(
+            svc.lookup_cached(Engine::OpenAi, src, "ja", "en", Some("scene-1"), None),
+            None
+        );
+        assert_eq!(
+            svc.lookup_cached(Engine::Google, src, "ja", "en", Some("scene-1"), None)
+                .as_deref(),
+            Some("Google fallback translation")
+        );
     }
 }
