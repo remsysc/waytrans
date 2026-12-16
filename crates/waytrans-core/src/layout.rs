@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::types::{significant_overlap, DialogueBlock, OcrLine, OverlayItem, OverlayStyle, Rect};
+use crate::types::{significant_overlap, DialogueBlock, OcrLine, OverlayItem, Rect};
 
 static DATE_CLOCK_HUD_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^(?:\d{1,2}\s*[/:]\s*\d{1,2}|\d{3,4}[日月火水木金土]?)(?:\s*[日月火水木金土昼朝夕夜]{0,2})?$")
@@ -491,47 +491,24 @@ pub fn compute_smart_placement(
     viewport_width: i32,
     viewport_height: i32,
     scan_offset: (i32, i32),
-    style: OverlayStyle,
 ) -> (i32, i32, i32, i32, i32) {
-    let font_size = match style {
-        OverlayStyle::Inplace => {
-            ((block.avg_line_height as f64 * 0.48).round() as i32).clamp(12, 30)
-        }
-        OverlayStyle::Above => ((block.avg_line_height as f64 * 0.65) as i32).clamp(13, 18),
-    };
+    let font_size = ((block.avg_line_height as f64 * 0.48).round() as i32).clamp(12, 30);
     let estimated_char_w = font_size as f64 * 0.68;
     let text_len = translated_text.chars().count().max(1) as f64;
     let natural_w = (text_len * estimated_char_w) as i32 + 24;
 
     let abs_left = scan_offset.0 + block.left;
     let abs_top = scan_offset.1 + block.top;
-    let abs_bottom = scan_offset.1 + block.bottom;
 
-    if style == OverlayStyle::Inplace {
-        let cover_pad_x = inplace_bleed_x(block.height());
-        let cover_pad_y = inplace_bleed_y(block.height());
-        let covered_w = block.width() + cover_pad_x * 2;
-        let covered_h = block.height() + cover_pad_y * 2;
-        let max_w = (viewport_width - 16).min(covered_w).max(60);
-        let lines_est = ((natural_w - 1) / max_w.max(1)) + 1;
-        let est_h = ((lines_est as f64 * font_size as f64 * 1.22) as i32 + 12).max(covered_h);
-        let pos_x = (abs_left - cover_pad_x).clamp(4, (viewport_width - max_w - 4).max(4));
-        let pos_y = (abs_top - cover_pad_y).clamp(4, (viewport_height - est_h - 4).max(4));
-        return (pos_x, pos_y, font_size, max_w, est_h);
-    }
-
-    let single_line_w = (natural_w + 16).max(block.width());
-    let max_w = single_line_w.max(120).min((viewport_width - 20).max(120));
+    let cover_pad_x = inplace_bleed_x(block.height());
+    let cover_pad_y = inplace_bleed_y(block.height());
+    let covered_w = block.width() + cover_pad_x * 2;
+    let covered_h = block.height() + cover_pad_y * 2;
+    let max_w = (viewport_width - 16).min(covered_w).max(60);
     let lines_est = ((natural_w - 1) / max_w.max(1)) + 1;
-    let est_h = (lines_est as f64 * font_size as f64 * 1.24) as i32 + 3;
-    let pos_x = abs_left.clamp(8, (viewport_width - max_w - 8).max(8));
-
-    let margin = 5;
-    let mut target_y = abs_top - est_h - margin;
-    if target_y < 8 {
-        target_y = abs_bottom + margin;
-    }
-    let pos_y = target_y.clamp(8, (viewport_height - est_h - 8).max(8));
+    let est_h = ((lines_est as f64 * font_size as f64 * 1.22) as i32 + 12).max(covered_h);
+    let pos_x = (abs_left - cover_pad_x).clamp(4, (viewport_width - max_w - 4).max(4));
+    let pos_y = (abs_top - cover_pad_y).clamp(4, (viewport_height - est_h - 4).max(4));
     (pos_x, pos_y, font_size, max_w, est_h)
 }
 
@@ -1005,6 +982,7 @@ mod tests {
             bg_rgba: None,
             bg_gradient: None,
             text_style: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
         };
 
         // 1. Same-row narrowed pill (actual_w=110, stale max_width=260) next to neighbor at x=240.

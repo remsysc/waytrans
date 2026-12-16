@@ -63,7 +63,10 @@ impl TextPipeNormalizer {
             return TextPipeEvent::IgnoredNoise;
         }
 
-        if self.require_cjk && !contains_japanese_script(&cleaned) {
+        if self.require_cjk
+            && !contains_japanese_script(&cleaned)
+            && !is_japanese_vn_interjection(&cleaned)
+        {
             return TextPipeEvent::IgnoredNoise;
         }
 
@@ -159,6 +162,11 @@ pub fn contains_japanese_script(text: &str) -> bool {
     })
 }
 
+fn is_japanese_vn_interjection(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '…' | '‥' | '「' | '」' | '『' | '』' | '！' | '？'))
+}
+
 pub fn split_speaker_and_dialogue(text: &str) -> (Option<String>, String) {
     if let Some(rest) = text.strip_prefix('【') {
         if let Some(end) = rest.find('】') {
@@ -219,7 +227,7 @@ fn contains_speaker_particle(prefix: &str) -> bool {
     prefix.chars().any(|c| {
         matches!(
             c,
-            'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'も' | '、' | '。' | '！' | '？' | '!'
+            'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'も' | 'の' | 'へ' | '、' | '。' | '！' | '？' | '!'
         )
     })
 }

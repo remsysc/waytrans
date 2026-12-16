@@ -28,7 +28,7 @@ use waytrans_core::layout::{
     compute_inplace_wrap_width, inplace_bleed_x, inplace_bleed_y, resolve_subtitle_collisions,
 };
 use waytrans_core::{
-    BackgroundGradient, OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, Rect,
+    BackgroundGradient, MaskMode, OverlayAppearance, OverlayItem, OverlayRenderer, Rect,
     Result, TextBlockStyle, WaytransError,
 };
 
@@ -53,7 +53,7 @@ pub struct PreparedDraw {
     pub h: i32,
     pub font_size: f32,
     pub text: String,
-    pub style: OverlayStyle,
+    pub mask_mode: MaskMode,
     pub bg_rgba: Option<[u8; 4]>,
     pub bg_gradient: Option<BackgroundGradient>,
     pub text_style: Option<TextBlockStyle>,
@@ -541,11 +541,10 @@ pub fn render_item_to_pixmap(
     item: &PreparedDraw,
     appearance: &OverlayAppearance,
 ) {
-    let pad_x = if item.style == OverlayStyle::Inplace {
-        4.0
-    } else {
-        2.0
-    };
+    if item.mask_mode == MaskMode::Ignore {
+        return;
+    }
+    let pad_x = 4.0;
     let text_max_w = (item.w as f32 - pad_x * 2.0).max(20.0);
     let (buf, _tw, th, _) = measure_text(
         font_system,
@@ -555,46 +554,30 @@ pub fn render_item_to_pixmap(
         appearance.font_family.as_deref(),
     );
 
-    if item.style == OverlayStyle::Inplace {
-        let resolved =
-            appearance.resolve_inplace_style(item.bg_rgba, item.bg_gradient, item.text_style);
-        if appearance.contrast == waytrans_core::ContrastMode::Auto {
-            if let Some(patch) = &item.bg_patch {
-                blit_background_patch(pixmap, patch, resolved.bg_rgba[3]);
-            } else {
-                let (fx, fy, fw, fh) =
-                    if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-                        let x0 = item.x.max(surf.left + 1);
-                        let y0 = item.y.max(surf.top + 1);
-                        let x1 = (item.x + item.w).min(surf.right - 1).max(x0 + 1);
-                        let y1 = (item.y + item.h).min(surf.bottom - 1).max(y0 + 1);
-                        (x0, y0, x1 - x0, y1 - y0)
-                    } else {
-                        (item.x, item.y, item.w, item.h)
-                    };
-                fill_inplace_patch(
-                    pixmap,
-                    fx,
-                    fy,
-                    fw,
-                    fh,
-                    [
-                        resolved.bg_rgba[0],
-                        resolved.bg_rgba[1],
-                        resolved.bg_rgba[2],
-                    ],
-                    resolved.bg_gradient,
-                    resolved.bg_rgba[3],
-                    resolved.busy_background,
-                );
-            }
+    let resolved =
+        appearance.resolve_inplace_style(item.bg_rgba, item.bg_gradient, item.text_style);
+    if item.mask_mode == MaskMode::InkPatch
+        && appearance.contrast == waytrans_core::ContrastMode::Auto
+    {
+        if let Some(patch) = &item.bg_patch {
+            blit_background_patch(pixmap, patch, resolved.bg_rgba[3]);
         } else {
+            let (fx, fy, fw, fh) =
+                if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+                    let x0 = item.x.max(surf.left + 1);
+                    let y0 = item.y.max(surf.top + 1);
+                    let x1 = (item.x + item.w).min(surf.right - 1).max(x0 + 1);
+                    let y1 = (item.y + item.h).min(surf.bottom - 1).max(y0 + 1);
+                    (x0, y0, x1 - x0, y1 - y0)
+                } else {
+                    (item.x, item.y, item.w, item.h)
+                };
             fill_inplace_patch(
                 pixmap,
-                item.x,
-                item.y,
-                item.w,
-                item.h,
+                fx,
+                fy,
+                fw,
+                fh,
                 [
                     resolved.bg_rgba[0],
                     resolved.bg_rgba[1],
@@ -605,16 +588,34 @@ pub fn render_item_to_pixmap(
                 resolved.busy_background,
             );
         }
-        let centered = item
+    } else {
+        fill_inplace_patch(
+            pixmap,
+            item.x,
+            item.y,
+            item.w,
+            item.h,
+            [
+                resolved.bg_rgba[0],
+                resolved.bg_rgba[1],
+                resolved.bg_rgba[2],
+            ],
+            resolved.bg_gradient,
+            resolved.bg_rgba[3],
+            resolved.busy_background,
+        );
+    }
+    let centered = item.mask_mode == MaskMode::OpaqueFill
+        || item
             .text_style
             .map(|s| s.centered_in_surface)
             .unwrap_or(false);
-        let text_x = if centered {
-            item.x + ((item.w as f32 - _tw) / 2.0).max(pad_x).round() as i32
-        } else {
-            item.x + pad_x as i32
-        };
-        let text_y = item.y + ((item.h as f32 - th) / 2.0).max(2.0).round() as i32;
+    let text_x = if centered {
+        item.x + ((item.w as f32 - _tw) / 2.0).max(pad_x).round() as i32
+    } else {
+        item.x + pad_x as i32
+    };
+    let text_y = item.y + ((item.h as f32 - th) / 2.0).max(2.0).round() as i32;
         if let Some([out_r, out_g, out_b, out_a]) = resolved.outline_rgba {
             if out_a > 0 {
                 let outline = TextColor::rgba(out_r, out_g, out_b, out_a);
@@ -649,43 +650,6 @@ pub fn render_item_to_pixmap(
             text_y,
             TextColor::rgb(resolved.fg_rgb[0], resolved.fg_rgb[1], resolved.fg_rgb[2]),
         );
-    } else {
-        let tx = item.x + pad_x as i32;
-        let ty = item.y;
-        let ([fg_r, fg_g, fg_b], [out_r, out_g, out_b, out_a]) = appearance.resolve_above_colors();
-        if out_a > 0 {
-            let outline = TextColor::rgba(out_r, out_g, out_b, out_a);
-            for (ox, oy) in [
-                (-1, 0),
-                (1, 0),
-                (0, -1),
-                (0, 1),
-                (-1, -1),
-                (1, 1),
-                (-1, 1),
-                (1, -1),
-            ] {
-                render_text_glyphs(
-                    pixmap,
-                    font_system,
-                    swash_cache,
-                    &buf,
-                    tx + ox,
-                    ty + oy,
-                    outline,
-                );
-            }
-        }
-        render_text_glyphs(
-            pixmap,
-            font_system,
-            swash_cache,
-            &buf,
-            tx,
-            ty,
-            TextColor::rgb(fg_r, fg_g, fg_b),
-        );
-    }
 }
 
 /// Lay out subtitle items so `Inplace` replacement patches fully cover original text strokes
@@ -693,7 +657,6 @@ pub fn render_item_to_pixmap(
 pub fn prepare_draw_items(
     items: &mut [OverlayItem],
     source_obstacles: &[Rect],
-    style: OverlayStyle,
     scan_offset: (i32, i32),
     mon_w: i32,
     mon_h: i32,
@@ -710,7 +673,7 @@ pub fn prepare_draw_items(
         let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
         let src_w = item.src_w.max(0);
 
-        if style == OverlayStyle::Inplace {
+        if item.mask_mode != MaskMode::Ignore {
             let pad_x: i32 = 4;
             let pad_y: i32 = 2;
             let cover_pad_x = inplace_bleed_x(src_h);
@@ -995,14 +958,7 @@ pub fn prepare_draw_items(
         }
     }
 
-    match style {
-        OverlayStyle::Above => {
-            resolve_subtitle_collisions(items, mon_h, source_obstacles, false);
-        }
-        OverlayStyle::Inplace => {
-            resolve_subtitle_collisions(items, mon_h, &[], true);
-        }
-    }
+    resolve_subtitle_collisions(items, mon_h, &[], true);
 
     let mut prepared = Vec::with_capacity(items.len());
     let mut masks = Vec::with_capacity(items.len());
@@ -1011,6 +967,9 @@ pub fn prepare_draw_items(
         .zip(resolved_fonts.into_iter())
         .zip(resolved_texts.into_iter())
     {
+        if item.mask_mode == MaskMode::Ignore {
+            continue;
+        }
         prepared.push(PreparedDraw {
             x: item.pos_x,
             y: item.pos_y,
@@ -1018,7 +977,7 @@ pub fn prepare_draw_items(
             h: item.est_height,
             font_size: font_px,
             text,
-            style,
+            mask_mode: item.mask_mode,
             bg_patch: item.bg_patch.clone(),
             bg_rgba: item.bg_rgba,
             bg_gradient: item.bg_gradient,
@@ -1278,13 +1237,11 @@ impl OverlayRenderer for WaylandLayerOverlay {
         &mut self,
         items: &mut [OverlayItem],
         source_obstacles: &[Rect],
-        style: OverlayStyle,
         scan_offset: (i32, i32),
     ) -> Result<Vec<Rect>> {
         let (prepared, masks) = prepare_draw_items(
             items,
             source_obstacles,
-            style,
             scan_offset,
             self.mon_w,
             self.mon_h,
@@ -1590,7 +1547,7 @@ mod tests {
                 h: rect.height(),
                 font_size: 28.0,
                 text: "The evening light fades across the quiet town.\nSomewhere beyond the rooftops, a familiar voice calls.".into(),
-                style: OverlayStyle::Inplace,
+                mask_mode: MaskMode::InkPatch,
                 bg_rgba: text_style.map(|s| [s.bg_rgba[0], s.bg_rgba[1], s.bg_rgba[2], waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA]),
                 bg_gradient: text_style.and_then(|s| s.bg_gradient),
                 text_style,
@@ -1731,7 +1688,7 @@ mod tests {
                     h: rect.height(),
                     font_size: est_font,
                     text: text.into(),
-                    style: OverlayStyle::Inplace,
+                    mask_mode: MaskMode::InkPatch,
                     bg_rgba: text_style.map(|s| [s.bg_rgba[0], s.bg_rgba[1], s.bg_rgba[2], waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA]),
                     bg_gradient: text_style.and_then(|s| s.bg_gradient),
                     text_style,
@@ -1805,6 +1762,7 @@ mod tests {
             bg_patch: None,
             bg_rgba: Some([30, 80, 180, 255]),
             bg_gradient: None,
+            mask_mode: MaskMode::InkPatch,
             text_style: Some(waytrans_core::TextBlockStyle {
                 bg_rgba: [30, 80, 180, 255],
                 bg_gradient: None,
@@ -1825,7 +1783,6 @@ mod tests {
         let (prepared, _) = prepare_draw_items(
             std::slice::from_mut(&mut item),
             &[],
-            OverlayStyle::Inplace,
             (0, 0),
             300,
             200,
@@ -1900,7 +1857,6 @@ mod tests {
                 w as i32,
                 h as i32,
                 (0, 0),
-                OverlayStyle::Inplace,
             );
             let rect = Rect::from_xywh(left, top, right - left, bottom - top);
             items.push(OverlayItem {
@@ -1915,6 +1871,7 @@ mod tests {
                 src_w: right - left,
                 src_top_mon: top,
                 src_bottom_mon: bottom,
+                mask_mode: MaskMode::InkPatch,
                 bg_patch: sample_background_patch(&frame, rect).map(std::sync::Arc::new),
                 bg_rgba: sample_local_background_rgba(&frame, rect).map(|mut c| {
                     c[3] = waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
@@ -1929,7 +1886,6 @@ mod tests {
         let (prepared, masks) = prepare_draw_items(
             &mut items,
             &[],
-            OverlayStyle::Inplace,
             (0, 0),
             w as i32,
             h as i32,
@@ -2157,6 +2113,7 @@ mod tests {
                 bg_rgba: Some([255, 140, 0, 255]),
                 bg_gradient: None,
                 text_style: None,
+                mask_mode: MaskMode::InkPatch,
             },
             // Two-line Japanese dialogue block (height = 110px) with shorter 1-line English translation
             OverlayItem {
@@ -2175,13 +2132,13 @@ mod tests {
                 bg_rgba: Some([110, 96, 65, 255]),
                 bg_gradient: None,
                 text_style: None,
+                mask_mode: MaskMode::InkPatch,
             },
         ];
 
         let (prepared, _masks) = prepare_draw_items(
             &mut items,
             &[],
-            OverlayStyle::Inplace,
             (0, 0),
             1280,
             720,
@@ -2222,7 +2179,7 @@ mod tests {
                 h: 64,
                 font_size: appearance.scaled_font_px(20),
                 text: "We should head back before sunset.".to_string(),
-                style: OverlayStyle::Inplace,
+                mask_mode: MaskMode::InkPatch,
                 bg_patch: None,
                 bg_rgba: Some([118, 120, 124, 240]),
                 bg_gradient: None,
@@ -2235,7 +2192,7 @@ mod tests {
                 h: 48,
                 font_size: appearance.scaled_font_px(18),
                 text: "Let's check the courtyard first.".to_string(),
-                style: OverlayStyle::Above,
+                mask_mode: MaskMode::OpaqueFill,
                 bg_patch: None,
                 bg_rgba: None,
                 bg_gradient: None,
@@ -2294,7 +2251,7 @@ mod tests {
             h: 60,
             font_size: 18.0,
             text: "Test".to_string(),
-            style: OverlayStyle::Inplace,
+            mask_mode: MaskMode::InkPatch,
             bg_patch: None,
             bg_rgba: Some([120, 120, 120, expected_alpha]),
             bg_gradient: Some(BackgroundGradient {
@@ -2588,7 +2545,6 @@ mod tests {
                 sc.w as i32,
                 sc.h as i32,
                 (0, 0),
-                OverlayStyle::Inplace,
             );
             let mut item = OverlayItem {
                 bg_patch: Some(std::sync::Arc::new(patch)),
@@ -2606,11 +2562,11 @@ mod tests {
                 bg_rgba: text_style.map(|s| s.bg_rgba),
                 bg_gradient: text_style.and_then(|s| s.bg_gradient),
                 text_style,
+                mask_mode: MaskMode::InkPatch,
             };
             let (prepared, _) = prepare_draw_items(
                 std::slice::from_mut(&mut item),
                 &[],
-                OverlayStyle::Inplace,
                 (0, 0),
                 sc.w as i32,
                 sc.h as i32,
@@ -2675,7 +2631,6 @@ mod tests {
             640,
             320,
             (0, 0),
-            OverlayStyle::Inplace,
         );
         let mut item = OverlayItem {
             bg_patch: None,
@@ -2693,12 +2648,12 @@ mod tests {
             bg_rgba: Some([232, 232, 232, 255]),
             bg_gradient: None,
             text_style,
+            mask_mode: MaskMode::InkPatch,
         };
 
         let (prepared, _) = prepare_draw_items(
             std::slice::from_mut(&mut item),
             &[],
-            OverlayStyle::Inplace,
             (0, 0),
             640,
             320,
@@ -2735,6 +2690,96 @@ mod tests {
                 "fallback inplace backdrop must not bleed below surface_rect at x={x}"
             );
         }
+    }
+
+    #[test]
+    fn mask_mode_variants_render_opaque_inkpatch_and_ignore_correctly() {
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+
+        let mut items = vec![
+            OverlayItem {
+                pos_x: 40,
+                pos_y: 20,
+                font_size: 20,
+                max_width: 240,
+                est_height: 44,
+                actual_w: 240,
+                trans: "Yes, let's go".to_string(),
+                src_left_mon: 40,
+                src_w: 240,
+                src_top_mon: 20,
+                src_bottom_mon: 64,
+                bg_patch: None,
+                bg_rgba: Some([18, 24, 48, 255]),
+                bg_gradient: None,
+                text_style: None,
+                mask_mode: MaskMode::OpaqueFill,
+            },
+            OverlayItem {
+                pos_x: 40,
+                pos_y: 100,
+                font_size: 20,
+                max_width: 300,
+                est_height: 44,
+                actual_w: 300,
+                trans: "The train arrives soon.".to_string(),
+                src_left_mon: 40,
+                src_w: 300,
+                src_top_mon: 100,
+                src_bottom_mon: 144,
+                bg_patch: None,
+                bg_rgba: Some([28, 28, 32, 240]),
+                bg_gradient: None,
+                text_style: None,
+                mask_mode: MaskMode::InkPatch,
+            },
+            OverlayItem {
+                pos_x: 40,
+                pos_y: 180,
+                font_size: 18,
+                max_width: 120,
+                est_height: 36,
+                actual_w: 120,
+                trans: "AUTO".to_string(),
+                src_left_mon: 40,
+                src_w: 120,
+                src_top_mon: 180,
+                src_bottom_mon: 216,
+                bg_patch: None,
+                bg_rgba: Some([255, 0, 0, 255]),
+                bg_gradient: None,
+                text_style: None,
+                mask_mode: MaskMode::Ignore,
+            },
+        ];
+
+        let (prepared, masks) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            400,
+            260,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 2, "Ignore item must be omitted from prepared draws");
+        assert_eq!(masks.len(), 2, "Ignore item must be omitted from masks");
+        assert_eq!(prepared[0].mask_mode, MaskMode::OpaqueFill);
+        assert_eq!(prepared[1].mask_mode, MaskMode::InkPatch);
+
+        let mut pixmap = Pixmap::new(400, 260).unwrap();
+        for item in &prepared {
+            render_item_to_pixmap(&mut pixmap, &mut font_system, &mut swash_cache, item, &appearance);
+        }
+        let data = pixmap.data();
+        // OpaqueFill region (around y=42, x=50) must be opaque
+        let opaque_px_a = data[(42 * 400 + 50) * 4 + 3];
+        assert_eq!(opaque_px_a, 255);
+        // Ignore region (around y=198, x=60) must remain completely transparent
+        let ignored_px_a = data[(198 * 400 + 60) * 4 + 3];
+        assert_eq!(ignored_px_a, 0);
     }
 }
 

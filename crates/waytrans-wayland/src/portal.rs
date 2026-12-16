@@ -284,6 +284,31 @@ pub fn save_restore_token_to(path: &Path, token: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn clear_restore_token_at(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+pub fn negotiate_with_token_retry<T, F>(
+    restore_token_path: &Path,
+    mut attempt: F,
+) -> Result<T>
+where
+    F: FnMut(Option<&str>) -> Result<T>,
+{
+    let saved_token = load_restore_token_from(restore_token_path);
+    match attempt(saved_token.as_deref()) {
+        Ok(val) => Ok(val),
+        Err(err) if saved_token.is_some() => {
+            warn!(
+                "Portal SelectSources with restore token failed ({err}); clearing cached token and retrying"
+            );
+            clear_restore_token_at(restore_token_path);
+            attempt(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 struct StreamSlot {
     state: PortalStreamState,
     latest_frame: Option<Frame>,
@@ -312,7 +337,16 @@ pub fn portal_stream_captures_own_overlay(source_type: Option<SourceType>) -> bo
 }
 
 fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiation> {
-    let saved_token = load_restore_token_from(restore_token_path);
+    negotiate_with_token_retry(restore_token_path, |token| {
+        negotiate_portal_session_with_token(restore_token_path, token)
+    })
+}
+
+fn negotiate_portal_session_with_token(
+    restore_token_path: &Path,
+    saved_token: Option<&str>,
+) -> Result<PortalNegotiation> {
+    let token_owned = saved_token.map(str::to_string);
     futures_lite::future::block_on(async move {
         let proxy = Screencast::new()
             .await
@@ -328,7 +362,7 @@ fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiati
             .set_multiple(false)
             .set_cursor_mode(CursorMode::HIDDEN)
             .set_persist_mode(PersistMode::ExplicitlyRevoked);
-        if let Some(ref token) = saved_token {
+        if let Some(ref token) = token_owned {
             select_opts = select_opts.set_restore_token(token.as_str());
         }
 
@@ -724,7 +758,7 @@ impl PipeWirePortalCapture {
                 WaytransError::Capture(format!("Failed to spawn PipeWire thread: {e}"))
             })?;
 
-        let mut capture = Self {
+        let capture = Self {
             scan_x,
             scan_y,
             scan_w,
@@ -741,20 +775,6 @@ impl PipeWirePortalCapture {
         };
 
         capture.wait_for_frame(FIRST_FRAME_TIMEOUT)?;
-
-        if source_type == Some(SourceType::WINDOW) {
-            let (lock, _) = &*capture.shared;
-            let native_size = lock
-                .lock()
-                .ok()
-                .and_then(|slot| slot.latest_frame.as_ref().map(|f| (f.width, f.height)));
-            if let Some((fw, fh)) = native_size {
-                if fw < capture.scan_w || fh < capture.scan_h {
-                    capture.scan_w = fw;
-                    capture.scan_h = fh;
-                }
-            }
-        }
 
         info!(
             "PipeWire portal capture connected (node={}, scan={}x{}, source_type={:?}, captures_own_overlay={})",
@@ -1067,6 +1087,77 @@ mod tests {
             load_restore_token_from(&token_path).as_deref(),
             Some("token-abc-123")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computes_hidpi_window_crop_and_small_window_unscaled_crop() {
+        let mon = (0, 0, 1920u32, 1080u32);
+        let (crop, target) = compute_source_crop(
+            Some(SourceType::WINDOW),
+            3840,
+            2160,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(
+            crop,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160
+            }
+        );
+        assert_eq!(target, Some((1920, 1080)));
+
+        let (crop_small, target_small) = compute_source_crop(
+            Some(SourceType::WINDOW),
+            1280,
+            720,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(
+            crop_small,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720
+            }
+        );
+        assert_eq!(target_small, None);
+    }
+
+    #[test]
+    fn revoked_restore_token_is_cleared_and_retried_tokenless() {
+        let dir = std::env::temp_dir().join(format!(
+            "waytrans-portal-retry-test-{}",
+            std::process::id()
+        ));
+        let token_path = dir.join("portal_restore_token");
+        let _ = fs::remove_dir_all(&dir);
+        save_restore_token_to(&token_path, "revoked-token").unwrap();
+
+        let mut seen_tokens: Vec<Option<String>> = Vec::new();
+        let result = negotiate_with_token_retry(&token_path, |tok| {
+            seen_tokens.push(tok.map(str::to_string));
+            if tok.is_some() {
+                Err(WaytransError::Capture("SelectSources failed".into()))
+            } else {
+                Ok("fresh-session")
+            }
+        })
+        .unwrap();
+
+        assert_eq!(result, "fresh-session");
+        assert_eq!(
+            seen_tokens,
+            vec![Some("revoked-token".to_string()), None]
+        );
+        assert_eq!(load_restore_token_from(&token_path), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

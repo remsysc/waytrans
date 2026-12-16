@@ -344,8 +344,8 @@ fn positional_hud(
     let in_bottom_toolbar = abs_top >= (viewport_h as f32 * 0.90) as i32;
     let in_side_corner = (abs_right <= (viewport_w as f32 * 0.25) as i32
         || abs_left >= (viewport_w as f32 * 0.75) as i32)
-        && (abs_top <= (viewport_h as f32 * 0.25) as i32
-            || abs_bottom >= (viewport_h as f32 * 0.85) as i32);
+        && (abs_top <= (viewport_h as f32 * 0.20) as i32
+            || abs_top >= (viewport_h as f32 * 0.90) as i32);
     in_top_strip || in_bottom_toolbar || in_side_corner
 }
 

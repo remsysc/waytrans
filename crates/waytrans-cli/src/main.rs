@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use waytrans_core::translator::{
 };
 use waytrans_core::{
     load_appearance_config, AppearanceOverrides, ContrastMode, DialogueBlock, Engine, Frame,
-    OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture,
+    MaskMode, OverlayAppearance, OverlayItem, OverlayRenderer, ScreenCapture,
 };
 use waytrans_ocr::{
     read_blocks_from_frame, setup_japanese_models, setup_onnx_models, DynamicOcr, OcrBackendKind,
@@ -95,6 +95,7 @@ impl From<CliContrast> for ContrastMode {
 enum CliOcrEngine {
     Tesseract,
     Onnx,
+    Meiki,
 }
 
 impl From<CliOcrEngine> for OcrBackendKind {
@@ -102,6 +103,7 @@ impl From<CliOcrEngine> for OcrBackendKind {
         match e {
             CliOcrEngine::Tesseract => OcrBackendKind::Tesseract,
             CliOcrEngine::Onnx => OcrBackendKind::Onnx,
+            CliOcrEngine::Meiki => OcrBackendKind::Meiki,
         }
     }
 }
@@ -117,14 +119,6 @@ impl From<CliCaptureBackend> for CaptureBackendPreference {
     }
 }
 
-impl From<CliStyle> for OverlayStyle {
-    fn from(s: CliStyle) -> Self {
-        match s {
-            CliStyle::Above => OverlayStyle::Above,
-            CliStyle::Inplace => OverlayStyle::Inplace,
-        }
-    }
-}
 
 fn resolve_engine_and_model(
     cli_engine: CliEngine,
@@ -215,8 +209,6 @@ struct Args {
     zone: CliZone,
 
     /// Live overlay placement style
-    #[arg(long, value_enum, default_value_t = CliStyle::Inplace)]
-    style: CliStyle,
 
     #[arg(
         long,
@@ -450,8 +442,7 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
     };
 
     let (_mon_x, _mon_y, mon_w, mon_h) = get_active_monitor_geometry();
-    let style: OverlayStyle = args.style.into();
-    let (engine, resolved_api_url, resolved_model) =
+        let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
     let engine_desc = match (&engine, &resolved_model) {
         (Engine::OpenAi, Some(m)) => format!("ollama:{m}"),
@@ -543,8 +534,7 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
     let tray_state = tray::TrayState {
         enabled: Arc::new(AtomicBool::new(true)),
         running: Arc::clone(&running),
-        style: Arc::new(Mutex::new(style)),
-    };
+            };
     let tray_guard = if !args.no_tray {
         tray::start_tray(tray_state.clone())
     } else {
@@ -612,8 +602,7 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
         Arc::clone(&translator),
         args.source.clone(),
         args.target.clone(),
-        style,
-        mon_w,
+                mon_w,
         mon_h,
         calibrated_box,
     );
@@ -630,9 +619,6 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
             thread::sleep(Duration::from_millis(80));
             continue;
         }
-
-        let current_style = *tray_state.style.lock().unwrap();
-        session.set_style(current_style);
 
         while let Ok(payload) = rx.try_recv() {
             session.ingest_raw(&payload);
@@ -742,16 +728,11 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     };
 
-    let style: OverlayStyle = args.style.into();
-    let (engine, resolved_api_url, resolved_model) =
+        let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
     let engine_desc = match (&engine, &resolved_model) {
         (Engine::OpenAi, Some(m)) => format!("ollama:{m}"),
         _ => engine.as_str().to_string(),
-    };
-    let style_desc = match style {
-        OverlayStyle::Above => "above original text (learning mode)",
-        OverlayStyle::Inplace => "in-place overlay",
     };
     let capture = match WaylandCapture::open(
         args.capture_backend.into(),
@@ -790,7 +771,7 @@ fn run_live_loop(args: &Args) -> i32 {
     notify_fallback(
         "Game HUD Mode Active",
         &format!(
-            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
+            "🎮 Monitoring ({scan_w}x{scan_h}) [{engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
         ),
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
@@ -827,8 +808,7 @@ fn run_live_loop(args: &Args) -> i32 {
     let tray_state = tray::TrayState {
         enabled: Arc::new(AtomicBool::new(true)),
         running: Arc::clone(&running),
-        style: Arc::new(Mutex::new(style)),
-    };
+            };
     let tray_guard = if !args.no_tray {
         tray::start_tray(tray_state.clone())
     } else {
@@ -846,8 +826,7 @@ fn run_live_loop(args: &Args) -> i32 {
         args.source.clone(),
         args.target.clone(),
         effective_psm,
-        style,
-        base_interval,
+                base_interval,
     )
     .with_smart_vn_pipeline(args.settle_frames);
     let mut session = LiveSession::new(
@@ -870,9 +849,6 @@ fn run_live_loop(args: &Args) -> i32 {
             thread::sleep(Duration::from_millis(100));
             continue;
         }
-
-        let current_style = *tray_state.style.lock().unwrap();
-        session.set_style(current_style);
 
         let next_delay = session.tick(Instant::now());
         thread::sleep(next_delay);
@@ -999,7 +975,7 @@ fn run_oneshot(args: &Args) -> i32 {
                 mon_h as i32,
                 scan_offset,
             );
-            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, scan_offset);
+            let _ = overlay.update_subtitles(&mut items, &[], scan_offset);
             let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
             thread::sleep(Duration::from_secs(wait_secs));
             overlay.shutdown();
@@ -1044,8 +1020,7 @@ fn run_live_loop(args: &Args) -> i32 {
         CliZone::All => (mon_x, mon_y, mon_w, mon_h),
     };
 
-    let style: OverlayStyle = args.style.into();
-    let (engine, resolved_api_url, resolved_model) =
+        let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
 
     let capture =
@@ -1098,8 +1073,7 @@ fn run_live_loop(args: &Args) -> i32 {
     let tray_state = tray::TrayState {
         enabled: Arc::new(AtomicBool::new(true)),
         running: Arc::clone(&running),
-        style: Arc::new(Mutex::new(style)),
-    };
+            };
     let _tray_guard = if !args.no_tray {
         tray::start_tray(tray_state.clone())
     } else {
@@ -1116,8 +1090,7 @@ fn run_live_loop(args: &Args) -> i32 {
         args.source.clone(),
         args.target.clone(),
         effective_psm,
-        style,
-        base_interval,
+                base_interval,
     );
     let mut session = LiveSession::new(
         capture,
@@ -1237,7 +1210,7 @@ fn run_oneshot(args: &Args) -> i32 {
                 mon_h as i32,
                 (0, 0),
             );
-            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (0, 0));
+            let _ = overlay.update_subtitles(&mut items, &[], (0, 0));
             let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
             thread::sleep(Duration::from_secs(wait_secs));
             overlay.shutdown();
@@ -1284,8 +1257,7 @@ fn build_oneshot_overlay_items(
             mon_w,
             mon_h,
             scan_offset,
-            OverlayStyle::Inplace,
-        );
+                    );
         let sampled_style = sample_text_block_style(frame, block.rect());
         let text_style = sampled_style.map(|mut st| {
             if let Some(ref mut surf) = st.surface_rect {
@@ -1313,6 +1285,7 @@ fn build_oneshot_overlay_items(
             bg_rgba: sampled_style.map(|s| s.bg_rgba),
             bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
             text_style,
+            mask_mode: MaskMode::InkPatch,
         });
     }
     if items.is_empty() && !fallback_translation.trim().is_empty() {
@@ -1344,6 +1317,7 @@ fn build_oneshot_overlay_items(
             bg_rgba: sampled_style.map(|s| s.bg_rgba),
             bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
             text_style,
+            mask_mode: MaskMode::InkPatch,
         });
     }
     items
@@ -1392,6 +1366,9 @@ fn main() {
         let result = match args.ocr_engine {
             CliOcrEngine::Tesseract => setup_japanese_models(),
             CliOcrEngine::Onnx => setup_onnx_models(args.onnx_model_dir.as_deref()).map(|_| ()),
+            CliOcrEngine::Meiki => {
+                waytrans_ocr::setup_meiki_models(args.onnx_model_dir.as_deref()).map(|_| ())
+            }
         };
         if let Err(e) = result {
             eprintln!("Error setting up models: {e}");

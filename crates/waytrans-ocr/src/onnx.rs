@@ -85,7 +85,7 @@ impl OnnxModelPaths {
     }
 }
 
-fn download_file_atomic(url: &str, dest: &Path, min_bytes: u64) -> Result<()> {
+pub(crate) fn download_file_atomic(url: &str, dest: &Path, min_bytes: u64) -> Result<()> {
     if dest.is_file() {
         if let Ok(meta) = fs::metadata(dest) {
             if meta.len() >= min_bytes {
@@ -425,7 +425,7 @@ pub fn load_dictionary(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-fn parse_det_prob_map_shape(shape: &[i64]) -> Result<(u32, u32)> {
+pub(crate) fn parse_det_prob_map_shape(shape: &[i64]) -> Result<(u32, u32)> {
     let (h, w) = match shape {
         [1, 1, h, w] => (*h, *w),
         [1, h, w] => (*h, *w),
@@ -444,7 +444,7 @@ fn parse_det_prob_map_shape(shape: &[i64]) -> Result<(u32, u32)> {
     Ok((w as u32, h as u32))
 }
 
-fn parse_rec_logits_shape(shape: &[i64]) -> Result<(usize, usize)> {
+pub(crate) fn parse_rec_logits_shape(shape: &[i64]) -> Result<(usize, usize)> {
     let (steps, classes) = match shape {
         [1, t, c] => (*t, *c),
         [t, c] => (*t, *c),
@@ -468,10 +468,10 @@ struct OrtApiBase {
     get_version_string: unsafe extern "C" fn() -> *const c_char,
 }
 
-struct OrtRuntimeInfo {
-    dylib_path: String,
-    version: String,
-    env: Environment,
+pub(crate) struct OrtRuntimeInfo {
+    pub(crate) dylib_path: String,
+    pub(crate) version: String,
+    pub(crate) env: Environment,
 }
 
 static ORT_INIT: OnceLock<OrtRuntimeInfo> = OnceLock::new();
@@ -500,7 +500,7 @@ fn candidate_ort_libraries() -> Vec<String> {
     out
 }
 
-fn ensure_ort_runtime() -> Result<&'static OrtRuntimeInfo> {
+pub(crate) fn ensure_ort_runtime() -> Result<&'static OrtRuntimeInfo> {
     if let Some(info) = ORT_INIT.get() {
         return Ok(info);
     }
@@ -572,7 +572,7 @@ struct OnnxSessions {
     dict: Vec<String>,
 }
 
-fn load_onnx_session(
+pub(crate) fn load_onnx_session(
     env: &Environment,
     model_path: &Path,
     intra_threads: usize,

@@ -1,13 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-
-use waytrans_core::OverlayStyle;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct TrayState {
     pub enabled: Arc<AtomicBool>,
     pub running: Arc<AtomicBool>,
-    pub style: Arc<Mutex<OverlayStyle>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -124,11 +121,6 @@ impl ksni::Tray for WaytransTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
         let active = self.state.enabled.load(Ordering::Relaxed);
-        let current_style = *self.state.style.lock().unwrap();
-        let style_label = match current_style {
-            OverlayStyle::Inplace => "Style: In-Place (Switch to Above)",
-            OverlayStyle::Above => "Style: Above (Switch to In-Place)",
-        };
         vec![
             StandardItem {
                 label: if active {
@@ -139,19 +131,6 @@ impl ksni::Tray for WaytransTray {
                 activate: Box::new(|this: &mut Self| {
                     let prev = this.state.enabled.load(Ordering::Relaxed);
                     this.state.enabled.store(!prev, Ordering::Relaxed);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: style_label.to_string(),
-                activate: Box::new(|this: &mut Self| {
-                    if let Ok(mut s) = this.state.style.lock() {
-                        *s = match *s {
-                            OverlayStyle::Inplace => OverlayStyle::Above,
-                            OverlayStyle::Above => OverlayStyle::Inplace,
-                        };
-                    }
                 }),
                 ..Default::default()
             }

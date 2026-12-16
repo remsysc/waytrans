@@ -6,7 +6,8 @@ use regex::Regex;
 use crate::appearance::relative_luminance;
 use crate::diff::border_ring_polarity_delta;
 use crate::types::{
-    significant_overlap, BackgroundGradient, BackgroundPatch, DialogueBlock, Rect, TextBlockStyle,
+    significant_overlap, BackgroundGradient, BackgroundPatch, DialogueBlock, MaskMode, Rect,
+    TextBlockStyle,
 };
 
 static SOFT_PUNCT_RE: Lazy<Regex> =
@@ -219,6 +220,7 @@ pub struct StickySubtitle {
     pub surface_palette: SurfacePalette,
     pub underlay_sig: Option<Vec<u8>>,
     pub right_tail_sig: Option<Vec<u8>>,
+    pub mask_mode: MaskMode,
     pub miss_count: usize,
 }
 
@@ -489,6 +491,7 @@ mod tests {
             surface_palette: SurfacePalette::default(),
             underlay_sig: None,
             right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
             miss_count: 0,
         };
         let completed = blk("しかもなんか、バラエティ番組みたいな…", 80, 760, 920, 825);
@@ -542,6 +545,7 @@ mod tests {
             surface_palette: SurfacePalette::default(),
             underlay_sig: None,
             right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
             miss_count: 0,
         };
         let partial_right = StickySubtitle {
@@ -567,6 +571,7 @@ mod tests {
             surface_palette: SurfacePalette::default(),
             underlay_sig: None,
             right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
             miss_count: 0,
         };
         let full_raw = blk("しかもなんか、バラエティ番組みたいな…", 60, 140, 820, 176);

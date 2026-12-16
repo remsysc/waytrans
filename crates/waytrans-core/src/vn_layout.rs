@@ -48,13 +48,16 @@ impl VnLayoutTracker {
         viewport_h: i32,
     ) -> VnSceneArchetype {
         if blocks.is_empty() {
+            self.adv_anchor = None;
             self.nvl_seen.clear();
             return VnSceneArchetype::Empty;
         }
 
         blocks.sort_by_key(|b| (b.top, b.left));
 
-        if let Some(menu) = detect_choice_menu(&blocks, viewport_w, viewport_h) {
+        let choice_blocks = split_horizontal_choice_blocks(&blocks);
+        if let Some(menu) = detect_choice_menu(&choice_blocks, viewport_w, viewport_h) {
+            self.adv_anchor = None;
             self.nvl_seen.clear();
             return menu;
         }
@@ -84,6 +87,7 @@ impl VnLayoutTracker {
                     fresh.push(block);
                 }
             }
+            self.adv_anchor = None;
             return VnSceneArchetype::NvlPage {
                 pinned_blocks: pinned,
                 new_blocks: fresh,
@@ -314,4 +318,91 @@ fn stabilize_anchor(prev: Option<Rect>, raw: Rect, deadband_px: i32) -> Rect {
         right: raw.right,
         bottom: raw.bottom,
     }
+}
+
+fn split_horizontal_choice_blocks(blocks: &[DialogueBlock]) -> Vec<DialogueBlock> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if block.lines.len() >= 2 {
+            let mut sorted = block.lines.clone();
+            sorted.sort_by_key(|l| l.left);
+            let first = &sorted[0];
+            let first_cy = first.top + first.height / 2;
+            let same_row = sorted.iter().all(|l| {
+                let cy = l.top + l.height / 2;
+                (cy - first_cy).abs() <= (first.height / 2).max(6)
+            });
+            let has_wide_gap = sorted.windows(2).any(|w| {
+                let gap = w[1].left - w[0].right();
+                let min_gap = (w[0].height.max(w[1].height) as f32 * 1.2) as i32;
+                gap >= min_gap.max(18)
+            });
+            if same_row && has_wide_gap {
+                for line in sorted {
+                    out.push(DialogueBlock {
+                        left: line.left,
+                        top: line.top,
+                        right: line.right(),
+                        bottom: line.bottom(),
+                        combined_text: line.text.clone(),
+                        avg_line_height: line.height.max(1),
+                        lines: vec![line],
+                    });
+                }
+                continue;
+            }
+        }
+        if block.lines.len() == 1 {
+            let text = block.combined_text.trim();
+            let parts: Vec<&str> = if text.contains('\u{3000}') {
+                text.split('\u{3000}')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else if text.contains("  ") {
+                text.split("  ")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if parts.len() >= 2 && parts.len() <= 4 && parts.iter().all(|p| p.chars().count() <= 14) {
+                let total_chars: usize = parts.iter().map(|p| p.chars().count().max(1)).sum();
+                let mut cursor_x = block.left;
+                let total_w = block.width().max(1);
+                for (idx, part) in parts.iter().enumerate() {
+                    let share = ((part.chars().count().max(1) as f32 / total_chars as f32)
+                        * total_w as f32)
+                        .round() as i32;
+                    let w = if idx + 1 == parts.len() {
+                        (block.right - cursor_x).max(1)
+                    } else {
+                        share.max(1)
+                    };
+                    let line = crate::types::OcrLine {
+                        text: (*part).to_string(),
+                        left: cursor_x,
+                        top: block.top,
+                        width: w,
+                        height: block.height(),
+                        conf: block.lines[0].conf,
+                    };
+                    out.push(DialogueBlock {
+                        left: line.left,
+                        top: line.top,
+                        right: line.right(),
+                        bottom: line.bottom(),
+                        combined_text: line.text.clone(),
+                        avg_line_height: block.avg_line_height,
+                        lines: vec![line],
+                    });
+                    cursor_x += w;
+                }
+                continue;
+            }
+        }
+        out.push(block.clone());
+    }
+    out
 }

@@ -9,7 +9,7 @@ use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::settle::StaticHudFilter;
 use waytrans_core::vn_layout::{VnLayoutTracker, VnSceneArchetype};
 use waytrans_core::{
-    Frame, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result as CoreResult, ScreenCapture,
+    Frame, OverlayItem, OverlayRenderer, Rect, Result as CoreResult, ScreenCapture,
 };
 use waytrans_ocr::{read_blocks_from_frame, TesseractOcr};
 
@@ -156,7 +156,6 @@ impl OverlayRenderer for FixtureOverlay {
         &mut self,
         items: &mut [OverlayItem],
         _source_obstacles: &[Rect],
-        _style: OverlayStyle,
         scan_offset: (i32, i32),
     ) -> CoreResult<Vec<Rect>> {
         let mut st = self.shared.lock().unwrap();
@@ -249,7 +248,7 @@ fn real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay() 
         },
         worker,
         None,
-        LiveSessionConfig::new("ja", "en", 11, OverlayStyle::Inplace, Duration::from_millis(150)),
+        LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150)),
         t0,
     );
 
@@ -394,4 +393,110 @@ fn smart_vn_pipeline_never_merges_persona4_choices() {
         eprintln!("choices_second_selected.png not found in any fixture dir; skipping its assertion");
     }
 }
+
+fn char_error_rate(reference: &str, hypothesis: &str) -> f64 {
+    let r: Vec<char> = reference.chars().filter(|c| !c.is_whitespace()).collect();
+    let h: Vec<char> = hypothesis.chars().filter(|c| !c.is_whitespace()).collect();
+    if r.is_empty() {
+        return if h.is_empty() { 0.0 } else { 1.0 };
+    }
+    let mut prev: Vec<usize> = (0..=h.len()).collect();
+    let mut curr = vec![0usize; h.len() + 1];
+    for (i, &rc) in r.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &hc) in h.iter().enumerate() {
+            let cost = usize::from(rc != hc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[h.len()] as f64 / r.len() as f64
+}
+
+#[test]
+fn ab_benchmark_ocr_engines_on_fixtures() {
+    use waytrans_core::OcrEngine;
+    use waytrans_ocr::{DynamicOcr, OcrBackendKind};
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixtures_dir = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures");
+    let expected_raw =
+        fs::read_to_string(fixtures_dir.join("expected.json")).expect("read expected.json");
+    let specs: HashMap<String, ExpectedSpec> =
+        serde_json::from_str(&expected_raw).expect("parse expected.json");
+
+    let mut loaded_frames: Vec<(String, Frame, ExpectedSpec)> = Vec::new();
+    for (name, spec) in specs {
+        let img_path = fixtures_dir.join(format!("{name}.png"));
+        if !img_path.exists() {
+            continue;
+        }
+        let dyn_img = image::open(&img_path).expect("open fixture png").to_rgb8();
+        let frame = Frame::new(dyn_img.width(), dyn_img.height(), dyn_img.into_raw());
+        loaded_frames.push((name, frame, spec));
+    }
+    if loaded_frames.is_empty() {
+        return;
+    }
+
+    let engines = [
+        ("tesseract", DynamicOcr::new(OcrBackendKind::Tesseract, true, true, None)),
+        ("onnx", DynamicOcr::new(OcrBackendKind::Onnx, true, true, None)),
+        ("meiki", DynamicOcr::new(OcrBackendKind::Meiki, true, true, None)),
+    ];
+
+    for (engine_name, engine) in engines {
+        if let Err(err) = engine.check_available() {
+            eprintln!("[ocr-bench] {engine_name}: skipped ({err})");
+            continue;
+        }
+        let mut total_cer = 0.0;
+        let mut cer_samples = 0usize;
+        let mut total_ms = 0.0;
+        let mut total_lines = 0usize;
+
+        for (name, frame, spec) in &loaded_frames {
+            let masks: Vec<Rect> = spec
+                .mask_rects
+                .iter()
+                .map(|&[x, y, w, h]| Rect::from_xywh(x, y, w, h))
+                .collect();
+            let t0 = Instant::now();
+            let lines = engine
+                .read_lines(frame, &masks, "ja", 11, 30.0, 62.0)
+                .unwrap_or_default();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            total_ms += elapsed_ms;
+            total_lines += lines.len().max(1);
+
+            let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("");
+            if !spec.contains.is_empty() {
+                let expected_joined = spec.contains.join("");
+                let cer = char_error_rate(&expected_joined, &joined);
+                total_cer += cer;
+                cer_samples += 1;
+                eprintln!(
+                    "[ocr-bench] {engine_name} | {name}: lines={} elapsed={elapsed_ms:.1}ms cer={cer:.3}",
+                    lines.len()
+                );
+            }
+        }
+        let avg_cer = if cer_samples > 0 {
+            total_cer / cer_samples as f64
+        } else {
+            0.0
+        };
+        let per_line_ms = total_ms / total_lines.max(1) as f64;
+        eprintln!(
+            "[ocr-bench] SUMMARY {engine_name}: avg_cer={avg_cer:.3} per_line={per_line_ms:.1}ms total={total_ms:.1}ms"
+        );
+    }
+}
+
 

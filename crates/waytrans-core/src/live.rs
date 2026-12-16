@@ -23,8 +23,8 @@ use crate::tracking::{
 use crate::translator::{detect_block_roles_and_speakers, TranslatorService};
 use crate::types::{
     boxes_overlap, significant_overlap, BackgroundPatch, DialogueBlock, DialogueTurn, Frame,
-    OcrEngine, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result as CoreResult,
-    ScreenCapture, TextBlockStyle,
+    MaskMode, OcrEngine, OverlayItem, OverlayRenderer, Rect, Result as CoreResult, ScreenCapture,
+    TextBlockStyle,
 };
 use crate::vn_layout::{VnLayoutTracker, VnSceneArchetype};
 
@@ -41,8 +41,7 @@ pub enum LivePhase {
 pub struct LiveLoopState {
     pub phase: LivePhase,
     pub scene_gen: u64,
-    pub active_style: OverlayStyle,
-    pub last_img_sig: Option<Vec<u8>>,
+        pub last_img_sig: Option<Vec<u8>>,
     pub last_text_hash: String,
     pub pending_scan: bool,
     pub needs_followup_scan: bool,
@@ -51,12 +50,11 @@ pub struct LiveLoopState {
 }
 
 impl LiveLoopState {
-    pub fn new(style: OverlayStyle) -> Self {
+    pub fn new() -> Self {
         Self {
             phase: LivePhase::Idle,
             scene_gen: 0,
-            active_style: style,
-            last_img_sig: None,
+                        last_img_sig: None,
             last_text_hash: String::new(),
             pending_scan: false,
             needs_followup_scan: false,
@@ -90,23 +88,6 @@ impl LiveLoopState {
         true
     }
 
-    pub fn set_style(&mut self, style: OverlayStyle) -> bool {
-        if self.active_style == style {
-            return false;
-        }
-        self.active_style = style;
-        self.scene_gen = self.scene_gen.wrapping_add(1);
-        if self.phase != LivePhase::Paused {
-            self.phase = LivePhase::Idle;
-        }
-        self.last_img_sig = None;
-        self.last_text_hash.clear();
-        self.in_flight_key = None;
-        self.pending_scan = false;
-        self.needs_followup_scan = false;
-        self.next_retry_at = None;
-        true
-    }
 
     pub fn must_scan(&self, now: Instant) -> bool {
         self.pending_scan
@@ -198,7 +179,7 @@ impl LiveLoopState {
             || self.needs_followup_scan;
         if fast {
             base_interval.min(Duration::from_millis(8))
-        } else if self.phase == LivePhase::Displaying && self.active_style == OverlayStyle::Inplace {
+        } else if self.phase == LivePhase::Displaying  {
             base_interval.min(Duration::from_millis(16))
         } else {
             base_interval
@@ -243,11 +224,10 @@ impl SelfCaptureGuard {
 
     pub fn should_peek_inplace(
         &self,
-        style: OverlayStyle,
         has_subtitles: bool,
         now: Instant,
     ) -> bool {
-        style == OverlayStyle::Inplace && has_subtitles && now >= self.next_inplace_peek_at
+        true && has_subtitles && now >= self.next_inplace_peek_at
     }
 
     pub fn mark_border_changed(&mut self) {
@@ -260,31 +240,28 @@ impl SelfCaptureGuard {
 
     pub fn is_eviction_peek_due(
         &self,
-        style: OverlayStyle,
         has_subtitles: bool,
         now: Instant,
     ) -> bool {
         self.pending_eviction_peek
-            && style == OverlayStyle::Inplace
+            && true
             && has_subtitles
             && now >= self.next_inplace_peek_at
     }
 
     pub fn is_deferred_peek_due(
         &self,
-        style: OverlayStyle,
         has_subtitles: bool,
         now: Instant,
     ) -> bool {
         (self.pending_border_peek || self.pending_eviction_peek)
-            && style == OverlayStyle::Inplace
+            && true
             && has_subtitles
             && now >= self.next_inplace_peek_at
     }
 
     pub fn ocr_masks(
         &self,
-        style: OverlayStyle,
         sticky: &[StickySubtitle],
         hid_for_inplace: bool,
     ) -> Vec<Rect> {
@@ -292,7 +269,7 @@ impl SelfCaptureGuard {
             return Vec::new();
         }
         let mut out = self.active_mask_rects.clone();
-        if style == OverlayStyle::Inplace && !out.is_empty() {
+        if true && !out.is_empty() {
             for s in sticky {
                 out.push(s.src_rect);
             }
@@ -416,9 +393,8 @@ impl SelfCaptureGuard {
         &self,
         frame: &Frame,
         rect: Rect,
-        style: OverlayStyle,
     ) -> Option<Vec<u8>> {
-        if style == OverlayStyle::Inplace {
+        if true {
             border_ring_signature(frame, rect, 20, &[])
         } else {
             None
@@ -427,12 +403,11 @@ impl SelfCaptureGuard {
 
     pub fn should_peek_for_intrusion(
         &mut self,
-        style: OverlayStyle,
         sticky: &[StickySubtitle],
         raw_blocks: &[DialogueBlock],
         now: Instant,
     ) -> bool {
-        let sig = intrusion_signature(style, sticky, raw_blocks, &self.active_mask_rects);
+        let sig = intrusion_signature(sticky, raw_blocks, &self.active_mask_rects);
         if sig.is_empty() {
             return false;
         }
@@ -494,7 +469,6 @@ impl SelfCaptureGuard {
         overlay: &mut dyn OverlayRenderer,
         sticky: &[StickySubtitle],
         dirty_indices: &[usize],
-        style: OverlayStyle,
         scan_offset: (i32, i32),
     ) -> (Option<Frame>, Vec<Rect>) {
         if dirty_indices.is_empty() {
@@ -532,14 +506,14 @@ impl SelfCaptureGuard {
             .collect();
 
         let clean_masks = overlay
-            .update_subtitles(&mut clean_items, &clean_obstacles, style, scan_offset)
+            .update_subtitles(&mut clean_items, &clean_obstacles, scan_offset)
             .unwrap_or_default();
         let clean = self.wait_for_revealed_frame(capture, &pre_sigs);
         (clean, clean_masks)
     }
 
-    pub fn mask_hits_source(&self, style: OverlayStyle, raw_blocks: &[DialogueBlock]) -> bool {
-        style == OverlayStyle::Above
+    pub fn mask_hits_source(&self, raw_blocks: &[DialogueBlock]) -> bool {
+        false
             && !self.active_mask_rects.is_empty()
             && self
                 .active_mask_rects
@@ -549,17 +523,16 @@ impl SelfCaptureGuard {
 
     pub fn record_render_committed(
         &mut self,
-        style: OverlayStyle,
         has_subtitles: bool,
         now: Instant,
     ) {
         self.inplace_peek_backoff_secs = 0.0;
         self.last_intrusion_sig.clear();
         self.pending_border_peek = false;
-        if style != OverlayStyle::Inplace || !has_subtitles {
+        if false || !has_subtitles {
             self.pending_eviction_peek = false;
         }
-        self.next_inplace_peek_at = if style == OverlayStyle::Inplace && has_subtitles {
+        self.next_inplace_peek_at = if true && has_subtitles {
             now + Duration::from_millis(500)
         } else {
             now
@@ -581,7 +554,6 @@ impl SelfCaptureGuard {
     pub fn settle_after_render(
         &mut self,
         capture: &mut dyn ScreenCapture,
-        style: OverlayStyle,
         sticky: &mut [StickySubtitle],
         now: Instant,
     ) -> (Option<Vec<u8>>, bool) {
@@ -590,7 +562,7 @@ impl SelfCaptureGuard {
         };
         let sig = compute_image_signature(&post_frame, &self.active_mask_rects);
         let mut flipped_during_render = false;
-        if style == OverlayStyle::Inplace {
+        if true {
             for s in sticky {
                 let border_rect = self.effective_border_rect(s.src_rect);
                 let post_border =
@@ -645,12 +617,11 @@ impl SelfCaptureGuard {
 }
 
 fn intrusion_signature(
-    style: OverlayStyle,
     sticky: &[StickySubtitle],
     raw_blocks: &[DialogueBlock],
     active_masks: &[Rect],
 ) -> String {
-    if style != OverlayStyle::Inplace || sticky.is_empty() || raw_blocks.is_empty() {
+    if false || sticky.is_empty() || raw_blocks.is_empty() {
         return String::new();
     }
     let mut hits = Vec::new();
@@ -707,7 +678,7 @@ fn push_dialogue_history(
 ) {
     let metas = detect_block_roles_and_speakers(context_blocks, viewport_height);
     for (meta, tr) in metas.iter().zip(all_translated.iter()) {
-        if meta.role == "speaker" || meta.text.chars().count() < 4 || tr.trim().is_empty() {
+        if meta.role == "speaker" || meta.text.trim().is_empty() || tr.trim().is_empty() {
             continue;
         }
         let already_last = dialogue_history
@@ -773,6 +744,7 @@ fn build_overlay_item(
         }),
         bg_gradient: s.bg_gradient,
         text_style,
+        mask_mode: s.mask_mode,
     }
 }
 
@@ -781,8 +753,7 @@ pub struct LiveSessionConfig {
     pub source_lang: String,
     pub target_lang: String,
     pub psm: i32,
-    pub style: OverlayStyle,
-    pub base_interval: Duration,
+        pub base_interval: Duration,
     pub min_confidence: f32,
     pub min_line_confidence: f32,
     pub pixel_settle_frames: u32,
@@ -795,15 +766,13 @@ impl LiveSessionConfig {
         source_lang: impl Into<String>,
         target_lang: impl Into<String>,
         psm: i32,
-        style: OverlayStyle,
         base_interval: Duration,
     ) -> Self {
         Self {
             source_lang: source_lang.into(),
             target_lang: target_lang.into(),
             psm,
-            style,
-            base_interval,
+                        base_interval,
             min_confidence: 30.0,
             min_line_confidence: 62.0,
             pixel_settle_frames: 0,
@@ -876,7 +845,7 @@ where
         let self_capture_guard = capture
             .captures_own_overlay()
             .then(|| SelfCaptureGuard::new(now));
-        let state = LiveLoopState::new(config.style);
+        let state = LiveLoopState::new();
         let use_pixel_settle = self_capture_guard.is_none() && config.pixel_settle_frames > 0;
         let settle_gate = PixelSettleGate::new(config.pixel_settle_frames.max(1), 12, 6, 24);
         let tracker_required = if use_pixel_settle { 1 } else { 2 };
@@ -928,21 +897,6 @@ where
         false
     }
 
-    pub fn set_style(&mut self, style: OverlayStyle) -> bool {
-        if self.state.set_style(style) {
-            self.worker.cancel_below(self.state.scene_gen);
-            self.sticky_subtitles.clear();
-            self.last_raw_blocks.clear();
-            self.settle_gate.reset();
-            self.vn_layout.reset();
-            self.hud_filter.reset();
-            if let Some(ref mut guard) = self.self_capture_guard {
-                guard.clear();
-            }
-            return true;
-        }
-        false
-    }
 
     fn read_and_process_blocks(
         &mut self,
@@ -1020,12 +974,11 @@ where
             return Duration::from_millis(100);
         }
 
-        let style = self.state.active_style;
         let mut applied_async_translation = false;
         let frame_opt = self.capture.capture().ok();
 
         if let Some(resp) = self.worker.try_recv_latest() {
-            if resp.scene_gen == self.state.scene_gen && resp.style == style {
+            if resp.scene_gen == self.state.scene_gen {
                 push_dialogue_history(
                     &mut self.dialogue_history,
                     &resp.context_blocks,
@@ -1078,7 +1031,7 @@ where
                         if !occluded {
                             let live_patch_sig = region_patch_signature(live_frame, block_rect);
                             let live_border_sig = self.self_capture_guard.as_ref().and_then(|g| {
-                                g.border_sig_for_block(live_frame, block_rect, style)
+                                g.border_sig_for_block(live_frame, block_rect)
                             });
                             let patch_changed = match (&patch_sig, &live_patch_sig) {
                                 (Some(prev), Some(curr)) => {
@@ -1122,8 +1075,7 @@ where
                         self.mon_w as i32,
                         self.mon_h as i32,
                         self.scan_offset,
-                        style,
-                    );
+                                            );
                     self.sticky_subtitles.retain(|s| {
                         !significant_overlap(s.src_rect, block_rect, 0.3)
                             && !same_row_superset(
@@ -1151,6 +1103,7 @@ where
                         surface_palette: palette,
                         underlay_sig: None,
                         right_tail_sig: None,
+                        mask_mode: pending.mask_mode,
                         miss_count: 0,
                     });
                 }
@@ -1172,7 +1125,7 @@ where
         let deferred_peek_due = self
             .self_capture_guard
             .as_ref()
-            .map(|g| g.is_deferred_peek_due(style, !self.sticky_subtitles.is_empty(), now))
+            .map(|g| g.is_deferred_peek_due( !self.sticky_subtitles.is_empty(), now))
             .unwrap_or(false);
         if frame_opt.is_none() && !applied_async_translation {
             return self.state.next_poll_delay(self.config.base_interval);
@@ -1219,7 +1172,7 @@ where
                     .as_ref()
                     .map(|prev| has_significant_change(prev, &img_sig, 450, 12, 8))
                     .unwrap_or(true);
-                underlay_changed = style == OverlayStyle::Inplace
+                underlay_changed = true
                     && !self.sticky_subtitles.is_empty()
                     && self
                         .self_capture_guard
@@ -1257,10 +1210,10 @@ where
             let mut dirty_rects: Vec<Rect> = Vec::new();
             if let Some(ref mut guard) = self.self_capture_guard {
                 if (frame_changed || deferred_peek_due)
-                    && style == OverlayStyle::Inplace
+                    && true
                     && !self.sticky_subtitles.is_empty()
                 {
-                    let eviction_peek_due = guard.is_eviction_peek_due(style, true, now);
+                    let eviction_peek_due = guard.is_eviction_peek_due( true, now);
                     let dirty_indices = guard.dirty_subtitle_indices(&frame, &self.sticky_subtitles);
                     let mut has_pos_flip = false;
                     let mut has_neg_flip = false;
@@ -1322,7 +1275,7 @@ where
                     {
                         if underlay_changed
                             || high_confidence_flip
-                            || guard.should_peek_inplace(style, true, now)
+                            || guard.should_peek_inplace( true, now)
                         {
                             guard.pending_border_peek = false;
                             guard.pending_eviction_peek = false;
@@ -1343,8 +1296,7 @@ where
                                         &mut self.overlay,
                                         &self.sticky_subtitles,
                                         &dirty_indices,
-                                        style,
-                                        self.scan_offset,
+                                                                                self.scan_offset,
                                     );
                                 selective_peek_active = true;
                                 for (idx, s) in self.sticky_subtitles.iter().enumerate() {
@@ -1398,7 +1350,7 @@ where
             } else {
                 self.self_capture_guard
                     .as_ref()
-                    .map(|g| g.ocr_masks(style, &self.sticky_subtitles, hid_for_inplace))
+                    .map(|g| g.ocr_masks( &self.sticky_subtitles, hid_for_inplace))
                     .unwrap_or_default()
             };
 
@@ -1409,7 +1361,7 @@ where
                         let _ = self.overlay.set_visible(true);
                     } else if selective_peek_active {
                         let underlay_self_capture =
-                            self.self_capture_guard.is_some() && style == OverlayStyle::Inplace;
+                            self.self_capture_guard.is_some() && true;
                         let mut restore_items: Vec<OverlayItem> = self
                             .sticky_subtitles
                             .iter()
@@ -1418,8 +1370,7 @@ where
                         let _ = self.overlay.update_subtitles(
                             &mut restore_items,
                             &[],
-                            style,
-                            self.scan_offset,
+                                                        self.scan_offset,
                         );
                     }
                     warn!("OCR failed: {e}");
@@ -1446,7 +1397,7 @@ where
             let mut rec = {
                 let guard_ref = self.self_capture_guard.as_ref();
                 let inplace_covered =
-                    guard_ref.is_some() && !hid_for_inplace && style == OverlayStyle::Inplace;
+                    guard_ref.is_some() && !hid_for_inplace && true;
                 let dirty_rects_ref = &dirty_rects;
                 self.reconciler.reconcile(
                     &self.sticky_subtitles,
@@ -1501,7 +1452,7 @@ where
                     .self_capture_guard
                     .as_mut()
                     .map(|g| {
-                        g.should_peek_for_intrusion(style, &self.sticky_subtitles, &raw_blocks, now)
+                        g.should_peek_for_intrusion(&self.sticky_subtitles, &raw_blocks, now)
                     })
                     .unwrap_or(false);
                 if should_peek_intrusion {
@@ -1589,8 +1540,7 @@ where
                                 self.mon_w as i32,
                                 self.mon_h as i32,
                                 self.scan_offset,
-                                style,
-                            );
+                                                            );
                             sub.pos_x = pos_x;
                             sub.pos_y = pos_y;
                             sub.font_size = font_size;
@@ -1601,7 +1551,7 @@ where
                         if let Some(border_sig) = self
                             .self_capture_guard
                             .as_ref()
-                            .and_then(|g| g.border_sig_for_block(&frame, sub.src_rect, style))
+                            .and_then(|g| g.border_sig_for_block(&frame, sub.src_rect))
                         {
                             sub.surface_palette.insert(SurfaceSample {
                                 polarity: SurfacePolarity::from_bg_rgba(sub.bg_rgba),
@@ -1644,21 +1594,50 @@ where
                     } else {
                         rec.new_blocks.clone()
                     };
+                    let metas =
+                        detect_block_roles_and_speakers(&context_blocks, self.scan_h as i32);
                     let pending_blocks: Vec<PendingTranslationBlock> = rec
                         .new_blocks
                         .iter()
                         .map(|block| {
-                            let sampled_style = sample_text_block_style(&frame, block.rect());
+                            let role = metas
+                                .iter()
+                                .find(|m| {
+                                    m.text == block.combined_text
+                                        || significant_overlap(
+                                            Rect::from_xywh(
+                                                block.left,
+                                                block.top,
+                                                block.width(),
+                                                block.height(),
+                                            ),
+                                            block.rect(),
+                                            0.5,
+                                        )
+                                })
+                                .map(|m| m.role)
+                                .unwrap_or("dialogue");
+                            let mask_mode = MaskMode::from_role(role);
+                            let mut sampled_style = sample_text_block_style(&frame, block.rect());
+                            if mask_mode == MaskMode::OpaqueFill {
+                                if let Some(ref mut st) = sampled_style {
+                                    st.centered_in_surface = true;
+                                }
+                            }
                             PendingTranslationBlock {
-                                bg_patch: sample_background_patch(&frame, block.rect())
-                                    .map(Arc::new),
+                                bg_patch: if mask_mode == MaskMode::InkPatch {
+                                    sample_background_patch(&frame, block.rect()).map(Arc::new)
+                                } else {
+                                    None
+                                },
                                 patch_sig: region_patch_signature(&frame, block.rect()),
                                 border_sig: self.self_capture_guard.as_ref().and_then(|g| {
-                                    g.border_sig_for_block(&frame, block.rect(), style)
+                                    g.border_sig_for_block(&frame, block.rect())
                                 }),
                                 bg_rgba: sampled_style.map(|s| s.bg_rgba),
                                 bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
                                 text_style: sampled_style,
+                                mask_mode,
                                 block: block.clone(),
                             }
                         })
@@ -1671,8 +1650,7 @@ where
                         dialogue_history: self.dialogue_history.clone(),
                         source_lang: self.config.source_lang.clone(),
                         target_lang: self.config.target_lang.clone(),
-                        style,
-                    });
+                                            });
                 }
             }
 
@@ -1714,7 +1692,7 @@ where
             && self
                 .self_capture_guard
                 .as_ref()
-                .map(|g| g.mask_hits_source(style, &raw_blocks))
+                .map(|g| g.mask_hits_source( &raw_blocks))
                 .unwrap_or(false);
 
         let text_sig: String = self
@@ -1744,8 +1722,7 @@ where
                 if let Some(ref mut guard) = self.self_capture_guard {
                     let (sig_opt, flipped) = guard.settle_after_render(
                         &mut self.capture,
-                        style,
-                        &mut self.sticky_subtitles,
+                                                &mut self.sticky_subtitles,
                         now,
                     );
                     if let Some(sig) = sig_opt {
@@ -1766,11 +1743,11 @@ where
         }
         self.state.last_text_hash = text_sig;
         if let Some(ref mut guard) = self.self_capture_guard {
-            guard.record_render_committed(style, !self.sticky_subtitles.is_empty(), now);
+            guard.record_render_committed(!self.sticky_subtitles.is_empty(), now);
         }
 
         let underlay_self_capture =
-            self.self_capture_guard.is_some() && style == OverlayStyle::Inplace;
+            self.self_capture_guard.is_some() && true;
         let mut items_to_render: Vec<OverlayItem> = self
             .sticky_subtitles
             .iter()
@@ -1789,8 +1766,7 @@ where
         let update_res = self.overlay.update_subtitles(
             &mut items_to_render,
             &source_obstacles,
-            style,
-            self.scan_offset,
+                        self.scan_offset,
         );
         if deferred_restore_visible {
             let _ = self.overlay.set_visible(true);
@@ -1800,8 +1776,7 @@ where
                 let mask_shrunk = guard.update_masks(new_masks, prev_mask_count);
                 let (sig_opt, flipped) = guard.settle_after_render(
                     &mut self.capture,
-                    style,
-                    &mut self.sticky_subtitles,
+                                        &mut self.sticky_subtitles,
                     now,
                 );
                 if let Some(sig) = sig_opt {
@@ -1829,7 +1804,6 @@ pub struct TextPipeSession<R> {
     normalizer: TextPipeNormalizer,
     source_lang: String,
     target_lang: String,
-    style: OverlayStyle,
     mon_w: u32,
     mon_h: u32,
     calibrated_box: Option<Rect>,
@@ -1845,7 +1819,6 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
         translator: Arc<TranslatorService>,
         source_lang: impl Into<String>,
         target_lang: impl Into<String>,
-        style: OverlayStyle,
         mon_w: u32,
         mon_h: u32,
         calibrated_box: Option<Rect>,
@@ -1857,8 +1830,7 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
             Some(translator),
             source_lang,
             target_lang,
-            style,
-            mon_w,
+                        mon_w,
             mon_h,
             calibrated_box,
         )
@@ -1870,7 +1842,6 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
         translator: Option<Arc<TranslatorService>>,
         source_lang: impl Into<String>,
         target_lang: impl Into<String>,
-        style: OverlayStyle,
         mon_w: u32,
         mon_h: u32,
         calibrated_box: Option<Rect>,
@@ -1884,8 +1855,7 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
             normalizer: TextPipeNormalizer::new(require_cjk),
             source_lang: src,
             target_lang: target_lang.into(),
-            style,
-            mon_w,
+                        mon_w,
             mon_h,
             calibrated_box,
             scene_gen: 0,
@@ -1905,7 +1875,7 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
             self.worker.cancel_below(self.scene_gen);
             let _ = self
                 .overlay
-                .update_subtitles(&mut [], &[], self.style, (0, 0));
+                .update_subtitles(&mut [], &[], (0, 0));
         } else if let Some(ref resp) = self.last_resp {
             let resp = resp.clone();
             self.render_response(&resp);
@@ -1913,19 +1883,6 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
         true
     }
 
-    pub fn set_style(&mut self, style: OverlayStyle) {
-        if self.style == style {
-            return;
-        }
-        self.style = style;
-        if self.paused {
-            return;
-        }
-        if let Some(ref resp) = self.last_resp {
-            let resp = resp.clone();
-            self.render_response(&resp);
-        }
-    }
 
     pub fn ingest_raw(&mut self, raw_payload: &str) -> bool {
         if self.paused {
@@ -1953,6 +1910,7 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
                 bg_rgba: Some([14, 15, 22, 238]),
                 bg_gradient: None,
                 text_style: None,
+                mask_mode: MaskMode::OpaqueFill,
             })
             .collect();
         self.worker.submit(TranslationRequest {
@@ -1963,7 +1921,6 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
             dialogue_history: self.dialogue_history.clone(),
             source_lang: self.source_lang.clone(),
             target_lang: self.target_lang.clone(),
-            style: self.style,
         });
         true
     }
@@ -1992,6 +1949,15 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
         rendered
     }
 
+    pub fn dismiss(&mut self) {
+        self.scene_gen += 1;
+        self.worker.cancel_below(self.scene_gen);
+        self.last_resp = None;
+        let _ = self
+            .overlay
+            .update_subtitles(&mut [], &[], (0, 0));
+    }
+
     fn render_response(&mut self, resp: &TranslationResponse) -> bool {
         let mut items = Vec::with_capacity(resp.new_blocks.len());
         let mut obstacles = Vec::with_capacity(resp.new_blocks.len());
@@ -2006,9 +1972,17 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
                 self.mon_w as i32,
                 self.mon_h as i32,
                 (0, 0),
-                self.style,
             );
             obstacles.push(pending.block.rect());
+            let solid_style = pending.text_style.unwrap_or(TextBlockStyle {
+                bg_rgba: pending.bg_rgba.unwrap_or([14, 15, 22, 238]),
+                bg_gradient: None,
+                fg_rgb: Some([245, 246, 250]),
+                outline_rgba: None,
+                surface_rect: Some(pending.block.rect()),
+                centered_in_surface: false,
+                busy_background: false,
+            });
             items.push(OverlayItem {
                 bg_patch: None,
                 pos_x,
@@ -2022,14 +1996,15 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
                 src_w: pending.block.width(),
                 src_top_mon: pending.block.top,
                 src_bottom_mon: pending.block.bottom,
-                bg_rgba: pending.bg_rgba,
-                bg_gradient: pending.bg_gradient,
-                text_style: pending.text_style,
+                bg_rgba: Some(solid_style.bg_rgba),
+                bg_gradient: None,
+                text_style: Some(solid_style),
+                mask_mode: MaskMode::OpaqueFill,
             });
         }
         let _ = self
             .overlay
-            .update_subtitles(&mut items, &obstacles, self.style, (0, 0));
+            .update_subtitles(&mut items, &obstacles, (0, 0));
         !items.is_empty()
     }
 
@@ -2048,6 +2023,7 @@ pub struct PendingTranslationBlock {
     pub bg_rgba: Option<[u8; 4]>,
     pub bg_gradient: Option<crate::types::BackgroundGradient>,
     pub text_style: Option<TextBlockStyle>,
+    pub mask_mode: MaskMode,
 }
 
 #[derive(Debug, Clone)]
@@ -2059,8 +2035,7 @@ pub struct TranslationRequest {
     pub dialogue_history: Vec<DialogueTurn>,
     pub source_lang: String,
     pub target_lang: String,
-    pub style: OverlayStyle,
-}
+    }
 
 #[derive(Debug, Clone)]
 pub struct TranslationResponse {
@@ -2069,8 +2044,7 @@ pub struct TranslationResponse {
     pub new_blocks: Vec<PendingTranslationBlock>,
     pub translations: Vec<String>,
     pub viewport_height: i32,
-    pub style: OverlayStyle,
-}
+    }
 
 struct WorkerSlot {
     pending: Option<TranslationRequest>,
@@ -2141,7 +2115,6 @@ impl TranslationWorker {
                 new_blocks: req.new_blocks,
                 translations,
                 viewport_height: req.viewport_height,
-                style: req.style,
             };
             if response_tx.send(resp).is_err() {
                 return;
@@ -2286,8 +2259,7 @@ mod tests {
             &mut self,
             items: &mut [OverlayItem],
             _source_obstacles: &[Rect],
-            _style: OverlayStyle,
-            _scan_offset: (i32, i32),
+                        _scan_offset: (i32, i32),
         ) -> CoreResult<Vec<Rect>> {
             let texts: Vec<String> = items.iter().map(|i| i.trans.clone()).collect();
             self.renders.lock().unwrap().push(texts);
@@ -2341,13 +2313,13 @@ mod tests {
                 bg_rgba: None,
                 bg_gradient: None,
                 text_style: None,
+                mask_mode: MaskMode::InkPatch,
             }],
             viewport_height: 360,
             dialogue_history: Vec::new(),
             source_lang: "ja".to_string(),
             target_lang: "en".to_string(),
-            style: OverlayStyle::Inplace,
-        }
+                    }
     }
 
     #[test]
@@ -2401,8 +2373,7 @@ mod tests {
                 "ja",
                 "en",
                 6,
-                OverlayStyle::Inplace,
-                Duration::from_millis(150),
+                                Duration::from_millis(150),
             ),
             now,
         );
@@ -2517,8 +2488,7 @@ mod tests {
                     "ja",
                     "en",
                     6,
-                    OverlayStyle::Inplace,
-                    Duration::from_millis(150),
+                                        Duration::from_millis(150),
                 ),
                 t0,
             );
@@ -2609,8 +2579,7 @@ mod tests {
                 "ja",
                 "en",
                 6,
-                OverlayStyle::Inplace,
-                Duration::from_millis(150),
+                                Duration::from_millis(150),
             ),
             t0,
         );
@@ -2625,16 +2594,13 @@ mod tests {
         assert_eq!(session.state().phase, LivePhase::Idle);
         assert_eq!(*visibility.lock().unwrap(), vec![false, true]);
 
-        assert!(session.set_style(OverlayStyle::Above));
-        assert!(!session.set_style(OverlayStyle::Above));
-        assert_eq!(session.state().active_style, OverlayStyle::Above);
-        session.shutdown();
+                                session.shutdown();
     }
 
     #[test]
     fn drops_stale_generation_translation_after_scene_clear() {
         let now = Instant::now();
-        let mut state = LiveLoopState::new(OverlayStyle::Inplace);
+        let mut state = LiveLoopState::new();
         let gen1 = state.begin_translation("line-1".to_string()).unwrap();
         assert_eq!(gen1, 1);
         assert_eq!(state.phase, LivePhase::Translating { scene_gen: 1 });
@@ -2660,7 +2626,7 @@ mod tests {
     #[test]
     fn transitions_live_loop_state_without_stuck_flags() {
         let now = Instant::now();
-        let mut state = LiveLoopState::new(OverlayStyle::Inplace);
+        let mut state = LiveLoopState::new();
         assert_eq!(state.phase, LivePhase::Idle);
 
         state.update_after_reconcile(true, false, false);
@@ -2687,9 +2653,7 @@ mod tests {
         assert!(state.resume());
         assert_eq!(state.phase, LivePhase::Idle);
 
-        assert!(state.set_style(OverlayStyle::Above));
-        assert_eq!(state.active_style, OverlayStyle::Above);
-        assert!(!state.pending_scan);
+                        assert!(!state.pending_scan);
         assert!(!state.needs_followup_scan);
         assert!(state.next_retry_at.is_none());
         assert!(state.in_flight_key.is_none());

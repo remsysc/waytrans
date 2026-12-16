@@ -454,6 +454,10 @@ fn text_pipe_repeated_short_lines_are_not_dropped() {
         normalizer.ingest("「……っ」"),
         TextPipeEvent::Dialogue(_)
     ));
+    assert!(matches!(
+        normalizer.ingest("……"),
+        TextPipeEvent::Dialogue(_)
+    ));
     assert!(
         matches!(
             normalizer.ingest("「はい」"),
@@ -465,6 +469,77 @@ fn text_pipe_repeated_short_lines_are_not_dropped() {
         normalizer.ingest("「はい」"),
         TextPipeEvent::IgnoredDuplicate
     ));
+}
+
+#[test]
+fn vn_layout_resets_adv_anchor_between_scenes_and_follows_large_jump() {
+    let mut tracker = VnLayoutTracker::new(12);
+
+    let scene_a = tracker.classify(
+        vec![make_block("最初の台詞です", 140, 500, 500, 40)],
+        1280,
+        720,
+    );
+    assert!(matches!(
+        scene_a,
+        VnSceneArchetype::AdvDialogue { anchor_rect, .. } if anchor_rect.top == 500
+    ));
+
+    assert_eq!(tracker.classify(vec![], 1280, 720), VnSceneArchetype::Empty);
+
+    let scene_b = tracker.classify(
+        vec![make_block("次のシーンの台詞", 140, 120, 500, 40)],
+        1280,
+        720,
+    );
+    match scene_b {
+        VnSceneArchetype::AdvDialogue { anchor_rect, .. } => {
+            assert_eq!(anchor_rect.top, 120, "anchor must reset after Empty scene");
+        }
+        other => panic!("expected AdvDialogue, got {:?}", other),
+    }
+
+    let scene_jump = tracker.classify(
+        vec![make_block("大きく移動した台詞", 140, 480, 500, 40)],
+        1280,
+        720,
+    );
+    match scene_jump {
+        VnSceneArchetype::AdvDialogue { anchor_rect, .. } => {
+            assert_eq!(anchor_rect.top, 480, "anchor must follow jumps beyond deadband");
+        }
+        other => panic!("expected AdvDialogue, got {:?}", other),
+    }
+}
+
+#[test]
+fn vn_layout_separates_merged_horizontal_choices() {
+    let mut tracker = VnLayoutTracker::new(12);
+    let merged = make_block("はい\u{3000}いいえ", 300, 500, 620, 44);
+    match tracker.classify(vec![merged], 1280, 720) {
+        VnSceneArchetype::ChoiceMenu { choices, .. } => {
+            assert_eq!(choices.len(), 2);
+            assert_eq!(choices[0].combined_text, "はい");
+            assert_eq!(choices[1].combined_text, "いいえ");
+        }
+        other => panic!("expected ChoiceMenu, got {:?}", other),
+    }
+}
+
+#[test]
+fn static_hud_filter_preserves_short_dialogue_lines() {
+    let mut filter = StaticHudFilter::new(3);
+    for _ in 0..5 {
+        let scene = vec![
+            make_block("え？", 140, 920, 90, 38),
+            make_block("明日は日曜だし、集合な", 140, 860, 760, 44),
+        ];
+        let out = filter.filter_scene(scene, 1920, 1080, (0, 0));
+        assert!(
+            out.iter().any(|b| b.combined_text == "え？"),
+            "short dialogue interjection in dialogue box must survive StaticHudFilter"
+        );
+    }
 }
 
 #[test]
@@ -524,7 +599,7 @@ fn text_pipe_session_renders_without_ocr_or_blinking() {
     use std::thread;
     use std::time::Duration;
     use waytrans_core::live::{TextPipeSession, TranslationWorker};
-    use waytrans_core::types::{OverlayItem, OverlayRenderer, OverlayStyle, Result};
+    use waytrans_core::types::{OverlayItem, OverlayRenderer, Result};
 
     #[derive(Default)]
     struct MockOverlay {
@@ -537,7 +612,6 @@ fn text_pipe_session_renders_without_ocr_or_blinking() {
             &mut self,
             items: &mut [OverlayItem],
             _source_obstacles: &[Rect],
-            _style: OverlayStyle,
             _scan_offset: (i32, i32),
         ) -> Result<Vec<Rect>> {
             let texts = items.iter().map(|i| i.trans.clone()).collect();
@@ -572,7 +646,6 @@ fn text_pipe_session_renders_without_ocr_or_blinking() {
         None,
         "ja",
         "en",
-        OverlayStyle::Inplace,
         1920,
         1080,
         None,
@@ -599,30 +672,30 @@ fn text_pipe_session_renders_without_ocr_or_blinking() {
 }
 
 #[test]
-fn text_pipe_session_redraws_on_style_change() {
+fn text_pipe_session_solid_bar_speaker_above_body_and_dismiss() {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
     use waytrans_core::live::{TextPipeSession, TranslationWorker};
-    use waytrans_core::types::{OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result};
+    use waytrans_core::types::{MaskMode, OverlayItem, OverlayRenderer, Result};
 
     #[derive(Default)]
-    struct MockOverlay {
-        renders: Arc<Mutex<Vec<Vec<String>>>>,
-        styles: Arc<Mutex<Vec<OverlayStyle>>>,
+    struct CaptureOverlay {
+        batches: Arc<Mutex<Vec<Vec<(String, i32, MaskMode)>>>>,
     }
 
-    impl OverlayRenderer for MockOverlay {
+    impl OverlayRenderer for CaptureOverlay {
         fn update_subtitles(
             &mut self,
             items: &mut [OverlayItem],
             _source_obstacles: &[Rect],
-            style: OverlayStyle,
             _scan_offset: (i32, i32),
         ) -> Result<Vec<Rect>> {
-            let texts = items.iter().map(|i| i.trans.clone()).collect();
-            self.renders.lock().unwrap().push(texts);
-            self.styles.lock().unwrap().push(style);
+            let batch = items
+                .iter()
+                .map(|i| (i.trans.clone(), i.pos_y, i.mask_mode))
+                .collect();
+            self.batches.lock().unwrap().push(batch);
             Ok(Vec::new())
         }
 
@@ -633,11 +706,9 @@ fn text_pipe_session_redraws_on_style_change() {
         fn shutdown(&mut self) {}
     }
 
-    let renders = Arc::new(Mutex::new(Vec::new()));
-    let styles = Arc::new(Mutex::new(Vec::new()));
-    let overlay = MockOverlay {
-        renders: Arc::clone(&renders),
-        styles: Arc::clone(&styles),
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let overlay = CaptureOverlay {
+        batches: Arc::clone(&batches),
     };
     let worker = TranslationWorker::spawn_with_fn(|req| {
         req.context_blocks
@@ -652,13 +723,13 @@ fn text_pipe_session_redraws_on_style_change() {
         None,
         "ja",
         "en",
-        OverlayStyle::Inplace,
         1920,
         1080,
         None,
     );
 
-    assert!(session.ingest_raw(r#"{"sentence":"雪子「こんにちは」"}"#));
+    assert!(session.ingest_raw("【雪子】こんにちは"));
+    assert!(!session.ingest_raw("【雪子】こんにちは"));
     for _ in 0..40 {
         if session.poll_render() {
             break;
@@ -666,13 +737,32 @@ fn text_pipe_session_redraws_on_style_change() {
         thread::sleep(Duration::from_millis(5));
     }
 
-    let before = renders.lock().unwrap().len();
-    session.set_style(OverlayStyle::Above);
-    let after = renders.lock().unwrap().len();
-    assert!(
-        after > before,
-        "set_style must re-render the last subtitle in the new style"
-    );
-    assert_eq!(*styles.lock().unwrap().last().unwrap(), OverlayStyle::Above);
+    assert!(session.ingest_raw("【陽介】おはよう"));
+    for _ in 0..40 {
+        if session.poll_render() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    session.dismiss();
+
+    let recorded = batches.lock().unwrap();
+    assert_eq!(recorded.len(), 3, "two lines + dismiss");
+    assert_eq!(recorded[0].len(), 2);
+    assert!(recorded[0][0].1 < recorded[0][1].1, "speaker must render above body");
+    assert_eq!(recorded[0][0].2, MaskMode::OpaqueFill);
+    assert_eq!(recorded[0][1].2, MaskMode::OpaqueFill);
+    assert!(recorded[2].is_empty(), "dismiss must clear the bar");
     session.shutdown();
+}
+
+#[test]
+fn mask_mode_matches_zone_archetype() {
+    use waytrans_core::types::MaskMode;
+    assert_eq!(MaskMode::from_role("choice"), MaskMode::OpaqueFill);
+    assert_eq!(MaskMode::from_role("dialogue"), MaskMode::InkPatch);
+    assert_eq!(MaskMode::from_role("prompt"), MaskMode::InkPatch);
+    assert_eq!(MaskMode::from_role("speaker"), MaskMode::Ignore);
+    assert_eq!(MaskMode::from_role("hud"), MaskMode::Ignore);
 }

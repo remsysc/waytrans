@@ -1390,10 +1390,10 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
             d = d.max(delta.unsigned_abs());
         }
         if covered[i] == 0 {
-            if d >= 40 {
+            if d >= 12 {
                 transparent_strong += 1
             }
-        } else if d >= 12 {
+        } else if d >= 1 {
             opaque_strong += 1
         }
     }
