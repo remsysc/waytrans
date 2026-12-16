@@ -259,18 +259,31 @@ impl SubtitleReconciler {
                 }
             }
 
-            let matched_raw = raw_blocks.iter().any(|rb| {
+            let matched_rb = raw_blocks.iter().find(|rb| {
                 significant_overlap(sub.src_rect, rb.rect(), 0.35)
                     && is_same_source_text(&sub.source_text, &rb.combined_text, 0.75)
                     && !is_grown_sentence(&sub.source_text, &rb.combined_text)
             });
-            if matched_raw {
+            if let Some(rb) = matched_rb {
                 sub.miss_count = 0;
                 let mut refreshed = false;
+                let new_rect = rb.rect();
+                let rect_shifted = (new_rect.left - sub.src_rect.left).abs() > 3
+                    || (new_rect.top - sub.src_rect.top).abs() > 3
+                    || (new_rect.right - sub.src_rect.right).abs() > 3
+                    || (new_rect.bottom - sub.src_rect.bottom).abs() > 3;
+                let rect_grew = new_rect.left < sub.src_rect.left - 1
+                    || new_rect.right > sub.src_rect.right + 1
+                    || new_rect.top < sub.src_rect.top - 1
+                    || new_rect.bottom > sub.src_rect.bottom + 1;
+                if rect_shifted || rect_grew {
+                    sub.src_rect = new_rect;
+                    refreshed = true;
+                }
                 if let (Some(ref f_src), Some(ref f_refresh)) =
                     (&source_unchanged_fn, &refresh_patch_fn)
                 {
-                    if !f_src(&sub) {
+                    if refreshed || !f_src(&sub) {
                         if let Some(sig) = f_refresh(&sub) {
                             sub.src_patch_sig = Some(sig);
                             refreshed = true;

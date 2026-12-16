@@ -576,7 +576,10 @@ pub fn compute_inplace_wrap_width(
     if let Some(room) = surface_room {
         limit = limit.min(room);
     } else if src_w > 0 {
-        limit = limit.min(tight_cap.max(40));
+        let fallback_room = ((src_w as f64 * 1.85).round() as i32)
+            .max(src_w + 180)
+            .max(tight_cap);
+        limit = limit.min(fallback_room.max(40));
     }
 
     let right_edge_min = if src_w > 0 {

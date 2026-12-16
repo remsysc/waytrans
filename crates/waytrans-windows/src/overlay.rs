@@ -635,36 +635,41 @@ pub fn prepare_layout_items(
 
             let mut wrap_w = base_w;
             let (mut wrapped_text, mut measured_h) = fit_at(font_system, font_px, inner_base);
-            if let Some(text_style) = item.text_style {
-                if text_style.centered_in_surface {
-                    let (_, natural_w, _, lines) =
-                        measure_text(font_system, &item.trans, font_px, None, font_family);
-                    let natural_w = natural_w as i32;
-                    if lines <= 1 && natural_w <= inner_grow {
-                        wrapped_text = item.trans.clone();
-                        measured_h = measure_text(
-                            font_system,
-                            &wrapped_text,
-                            font_px,
-                            Some(inner_grow as f32),
-                            font_family,
-                        )
-                        .2 as i32
-                            + pad_y * 2;
-                        wrap_w = (natural_w + pad_x * 2).max(base_w).min(max_room);
-                    }
-                } else if src_h as f32 <= font_px * 2.4 && inner_grow > inner_base {
-                    let (_, natural_w, natural_h, lines) =
-                        measure_text(font_system, &item.trans, font_px, None, font_family);
-                    let candidate_h = natural_h as i32 + pad_y * 2;
-                    if lines <= 1
-                        && natural_w as i32 <= inner_grow
-                        && (base_h == 0 || candidate_h <= base_h)
-                    {
-                        wrapped_text = item.trans.clone();
-                        measured_h = candidate_h;
-                        wrap_w = (natural_w as i32 + pad_x * 2).max(base_w).min(col_limit);
-                    }
+            let is_centered = item
+                .text_style
+                .map(|s| s.centered_in_surface)
+                .unwrap_or(false);
+            if is_centered {
+                let (_, natural_w, _, lines) =
+                    measure_text(font_system, &item.trans, font_px, None, font_family);
+                let natural_w = natural_w as i32;
+                if lines <= 1 && natural_w <= inner_grow {
+                    wrapped_text = item.trans.clone();
+                    measured_h = measure_text(
+                        font_system,
+                        &wrapped_text,
+                        font_px,
+                        Some(inner_grow as f32),
+                        font_family,
+                    )
+                    .2 as i32
+                        + pad_y * 2;
+                    wrap_w = (natural_w + pad_x * 2).max(base_w).min(max_room);
+                }
+            } else if src_h as f32 <= font_px * 2.4 && inner_grow > inner_base {
+                let (_, natural_w, natural_h, lines) =
+                    measure_text(font_system, &item.trans, font_px, None, font_family);
+                let candidate_h = natural_h as i32 + pad_y * 2;
+                let single_line_h_slack = (font_px * 0.25).ceil() as i32;
+                let fits_max_h = max_allowed_h.map(|mh| candidate_h <= mh).unwrap_or(true);
+                if lines <= 1
+                    && natural_w as i32 <= inner_grow
+                    && fits_max_h
+                    && (base_h == 0 || candidate_h <= base_h + single_line_h_slack)
+                {
+                    wrapped_text = item.trans.clone();
+                    measured_h = candidate_h;
+                    wrap_w = (natural_w as i32 + pad_x * 2).max(base_w).min(col_limit);
                 }
             }
             if base_h > 0 && wrap_w == base_w {
