@@ -284,12 +284,63 @@ impl SelfCaptureGuard {
         })
     }
 
+    fn effective_border_rect(&self, src_rect: Rect) -> Rect {
+        let mut out = src_rect;
+        for &m in &self.active_mask_rects {
+            if boxes_overlap(src_rect, m, 8) {
+                out.left = out.left.min(m.left);
+                out.top = out.top.min(m.top);
+                out.right = out.right.max(m.right);
+                out.bottom = out.bottom.max(m.bottom);
+            }
+        }
+        out
+    }
+
+    fn right_tail_rect(&self, src_rect: Rect, frame_w: i32) -> Option<Rect> {
+        let eff = self.effective_border_rect(src_rect);
+        let left = eff.right + 2;
+        let right = (left + 160).min(frame_w);
+        if right - left < 16 || src_rect.height() < 8 {
+            return None;
+        }
+        Some(Rect {
+            left,
+            top: src_rect.top,
+            right,
+            bottom: src_rect.bottom,
+        })
+    }
+
+    pub fn right_tail_changed(&self, frame: &Frame, sticky: &[StickySubtitle]) -> bool {
+        sticky.iter().any(|sub| {
+            let Some(ref prev) = sub.right_tail_sig else {
+                return false;
+            };
+            let Some(tail_rect) = self.right_tail_rect(sub.src_rect, frame.width as i32) else {
+                return false;
+            };
+            if self
+                .active_mask_rects
+                .iter()
+                .any(|&m| !boxes_overlap(sub.src_rect, m, 8) && boxes_overlap(tail_rect, m, 0))
+            {
+                return false;
+            }
+            let Some(curr) = region_patch_signature(frame, tail_rect) else {
+                return false;
+            };
+            has_significant_change(prev, &curr, 320, 18, 8)
+        })
+    }
+
     pub fn border_unchanged(&self, frame: &Frame, sub: &StickySubtitle) -> bool {
         let Some(ref prev_sig) = sub.border_sig else {
             return false;
         };
+        let border_rect = self.effective_border_rect(sub.src_rect);
         let Some(curr_sig) =
-            border_ring_signature(frame, sub.src_rect, 20, &self.active_mask_rects)
+            border_ring_signature(frame, border_rect, 20, &self.active_mask_rects)
         else {
             return false;
         };
@@ -316,7 +367,7 @@ impl SelfCaptureGuard {
         raw_blocks: &[DialogueBlock],
         now: Instant,
     ) -> bool {
-        let sig = intrusion_signature(style, sticky, raw_blocks);
+        let sig = intrusion_signature(style, sticky, raw_blocks, &self.active_mask_rects);
         if sig.is_empty() {
             return false;
         }
@@ -424,9 +475,13 @@ impl SelfCaptureGuard {
         let sig = compute_image_signature(&post_frame, &self.active_mask_rects);
         if style == OverlayStyle::Inplace {
             for s in sticky {
+                let border_rect = self.effective_border_rect(s.src_rect);
                 s.border_sig =
-                    border_ring_signature(&post_frame, s.src_rect, 20, &self.active_mask_rects);
+                    border_ring_signature(&post_frame, border_rect, 20, &self.active_mask_rects);
                 s.underlay_sig = underlay_signature(&post_frame, s.src_rect);
+                s.right_tail_sig = self
+                    .right_tail_rect(s.src_rect, post_frame.width as i32)
+                    .and_then(|r| region_patch_signature(&post_frame, r));
             }
         }
         Some(sig)
@@ -437,6 +492,7 @@ fn intrusion_signature(
     style: OverlayStyle,
     sticky: &[StickySubtitle],
     raw_blocks: &[DialogueBlock],
+    active_masks: &[Rect],
 ) -> String {
     if style != OverlayStyle::Inplace || sticky.is_empty() || raw_blocks.is_empty() {
         return String::new();
@@ -450,11 +506,19 @@ fn intrusion_signature(
             continue;
         }
         for s in sticky {
+            let mut eff_right = s.src_rect.right;
+            let mut eff_left = s.src_rect.left;
+            for &m in active_masks {
+                if boxes_overlap(s.src_rect, m, 8) {
+                    eff_left = eff_left.min(m.left);
+                    eff_right = eff_right.max(m.right);
+                }
+            }
             let horiz_reach = (s.src_rect.height() * 4).clamp(120, 260);
             if rb.top < s.src_rect.bottom + 12
                 && rb.bottom > s.src_rect.top - 12
-                && rb.left <= s.src_rect.right + horiz_reach
-                && rb.right >= s.src_rect.left - 48
+                && rb.left <= eff_right + horiz_reach
+                && rb.right >= eff_left - 48
             {
                 hits.push(format!(
                     "{}@{},{}",
@@ -720,6 +784,7 @@ where
                         bg_gradient: pending.bg_gradient,
                         text_style: pending.text_style,
                         underlay_sig: None,
+                        right_tail_sig: None,
                         miss_count: 0,
                     });
                 }
@@ -802,7 +867,8 @@ where
                     let all_borders_unchanged = self
                         .sticky_subtitles
                         .iter()
-                        .all(|s| guard.border_unchanged(&frame, s));
+                        .all(|s| guard.border_unchanged(&frame, s))
+                        && !guard.right_tail_changed(&frame, &self.sticky_subtitles);
                     if underlay_changed || !all_borders_unchanged {
                         if underlay_changed || guard.should_peek_inplace(style, true, now) {
                             guard.pending_border_peek = false;
