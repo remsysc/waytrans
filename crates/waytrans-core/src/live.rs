@@ -13,12 +13,15 @@ use crate::diff::{
 };
 use crate::layout::compute_smart_placement;
 use crate::ocr::read_blocks_from_frame;
+use crate::settle::{PixelSettleGate, SettleDecision, StaticHudFilter};
+use crate::text_pipe::{dialogue_to_anchored_blocks, TextPipeEvent, TextPipeNormalizer};
 use crate::tracking::{same_row_superset, StableReadTracker, StickySubtitle, SubtitleReconciler};
 use crate::translator::{detect_block_roles_and_speakers, TranslatorService};
 use crate::types::{
     boxes_overlap, significant_overlap, BackgroundPatch, DialogueBlock, DialogueTurn, Frame,
     OcrEngine, OverlayItem, OverlayRenderer, OverlayStyle, Rect, ScreenCapture, TextBlockStyle,
 };
+use crate::vn_layout::{VnLayoutTracker, VnSceneArchetype};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LivePhase {
@@ -609,6 +612,9 @@ pub struct LiveSessionConfig {
     pub base_interval: Duration,
     pub min_confidence: f32,
     pub min_line_confidence: f32,
+    pub pixel_settle_frames: u32,
+    pub enable_static_hud_filter: bool,
+    pub enable_vn_archetype_layout: bool,
 }
 
 impl LiveSessionConfig {
@@ -627,7 +633,17 @@ impl LiveSessionConfig {
             base_interval,
             min_confidence: 30.0,
             min_line_confidence: 62.0,
+            pixel_settle_frames: 0,
+            enable_static_hud_filter: true,
+            enable_vn_archetype_layout: false,
         }
+    }
+
+    pub fn with_smart_vn_pipeline(mut self, settle_frames: u32) -> Self {
+        self.pixel_settle_frames = settle_frames;
+        self.enable_static_hud_filter = true;
+        self.enable_vn_archetype_layout = true;
+        self
     }
 }
 
@@ -644,6 +660,9 @@ pub struct LiveSession<C, O, R> {
     scan_offset: (i32, i32),
     state: LiveLoopState,
     self_capture_guard: Option<SelfCaptureGuard>,
+    settle_gate: PixelSettleGate,
+    hud_filter: StaticHudFilter,
+    vn_layout: VnLayoutTracker,
     tracker: StableReadTracker,
     reconciler: SubtitleReconciler,
     sticky_subtitles: Vec<StickySubtitle>,
@@ -685,6 +704,9 @@ where
             .captures_own_overlay()
             .then(|| SelfCaptureGuard::new(now));
         let state = LiveLoopState::new(config.style);
+        let use_pixel_settle = self_capture_guard.is_none() && config.pixel_settle_frames > 0;
+        let settle_gate = PixelSettleGate::new(config.pixel_settle_frames.max(1), 12, 6, 24);
+        let tracker_required = if use_pixel_settle { 1 } else { 2 };
 
         Self {
             capture,
@@ -699,7 +721,10 @@ where
             scan_offset,
             state,
             self_capture_guard,
-            tracker: StableReadTracker::new(2, 0.85),
+            settle_gate,
+            hud_filter: StaticHudFilter::default(),
+            vn_layout: VnLayoutTracker::default(),
+            tracker: StableReadTracker::new(tracker_required, 0.85),
             reconciler: SubtitleReconciler::new(2),
             sticky_subtitles: Vec::new(),
             dialogue_history: Vec::new(),
@@ -847,30 +872,54 @@ where
                 .map(|g| g.active_masks())
                 .unwrap_or(&[]);
             let img_sig = compute_image_signature(frame, masks);
-            frame_changed = self
-                .state
-                .last_img_sig
-                .as_ref()
-                .map(|prev| has_significant_change(prev, &img_sig, 450, 12, 8))
-                .unwrap_or(true);
-            underlay_changed = style == OverlayStyle::Inplace
-                && !self.sticky_subtitles.is_empty()
-                && self
-                    .self_capture_guard
+            if self.self_capture_guard.is_none() && self.config.pixel_settle_frames > 0 {
+                match self
+                    .settle_gate
+                    .observe(img_sig.clone(), frame.width, frame.height)
+                {
+                    SettleDecision::Mutating { .. } => {
+                        self.state.last_img_sig = Some(img_sig);
+                        if !applied_async_translation {
+                            return Duration::from_millis(30).min(self.config.base_interval);
+                        }
+                    }
+                    SettleDecision::RunOcr { .. } => {
+                        frame_changed = true;
+                        self.state.last_img_sig = Some(img_sig);
+                    }
+                    SettleDecision::Idle => {
+                        self.state.last_img_sig = Some(img_sig);
+                        if !self.state.must_scan(now) && !applied_async_translation {
+                            return self.state.next_poll_delay(self.config.base_interval);
+                        }
+                    }
+                }
+            } else {
+                frame_changed = self
+                    .state
+                    .last_img_sig
                     .as_ref()
-                    .map(|g| g.underlay_changed(frame, &self.sticky_subtitles))
-                    .unwrap_or(false);
-            if underlay_changed {
-                frame_changed = true;
+                    .map(|prev| has_significant_change(prev, &img_sig, 450, 12, 8))
+                    .unwrap_or(true);
+                underlay_changed = style == OverlayStyle::Inplace
+                    && !self.sticky_subtitles.is_empty()
+                    && self
+                        .self_capture_guard
+                        .as_ref()
+                        .map(|g| g.underlay_changed(frame, &self.sticky_subtitles))
+                        .unwrap_or(false);
+                if underlay_changed {
+                    frame_changed = true;
+                }
+                if !frame_changed
+                    && !self.state.must_scan(now)
+                    && !deferred_peek_due
+                    && !applied_async_translation
+                {
+                    return self.state.next_poll_delay(self.config.base_interval);
+                }
+                self.state.last_img_sig = Some(img_sig);
             }
-            if !frame_changed
-                && !self.state.must_scan(now)
-                && !deferred_peek_due
-                && !applied_async_translation
-            {
-                return self.state.next_poll_delay(self.config.base_interval);
-            }
-            self.state.last_img_sig = Some(img_sig);
         }
 
         let mut attempted_inplace_peek = false;
@@ -949,6 +998,54 @@ where
                     return self.state.next_poll_delay(self.config.base_interval);
                 }
             };
+            if self.config.enable_static_hud_filter {
+                raw_blocks = self.hud_filter.filter_scene(
+                    raw_blocks,
+                    frame.width as i32,
+                    frame.height as i32,
+                );
+            }
+            if self.config.enable_vn_archetype_layout {
+                raw_blocks = match self.vn_layout.classify(
+                    raw_blocks,
+                    frame.width as i32,
+                    frame.height as i32,
+                ) {
+                    VnSceneArchetype::Empty => Vec::new(),
+                    VnSceneArchetype::AdvDialogue {
+                        speaker,
+                        mut body,
+                        anchor_rect,
+                    } => {
+                        body.left = anchor_rect.left;
+                        body.top = anchor_rect.top;
+                        body.right = anchor_rect.right;
+                        body.bottom = anchor_rect.bottom;
+                        let mut out = Vec::with_capacity(2);
+                        if let Some(sp) = speaker {
+                            out.push(sp);
+                        }
+                        out.push(body);
+                        out
+                    }
+                    VnSceneArchetype::ChoiceMenu {
+                        mut choices,
+                        prompt,
+                    } => {
+                        if let Some(p) = prompt {
+                            choices.push(p);
+                        }
+                        choices
+                    }
+                    VnSceneArchetype::NvlPage {
+                        mut pinned_blocks,
+                        new_blocks,
+                    } => {
+                        pinned_blocks.extend(new_blocks);
+                        pinned_blocks
+                    }
+                };
+            }
 
             let (mut stable_blocks, mut p_scan) = self.tracker.update(&raw_blocks, |b| {
                 let txt = b.combined_text.trim();
@@ -1308,6 +1405,191 @@ where
         }
 
         self.state.next_poll_delay(self.config.base_interval)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.worker.signal_shutdown();
+        self.overlay.shutdown();
+    }
+}
+
+pub struct TextPipeSession<R> {
+    overlay: R,
+    worker: TranslationWorker,
+    normalizer: TextPipeNormalizer,
+    source_lang: String,
+    target_lang: String,
+    style: OverlayStyle,
+    mon_w: u32,
+    mon_h: u32,
+    calibrated_box: Option<Rect>,
+    scene_gen: u64,
+    dialogue_history: Vec<DialogueTurn>,
+    paused: bool,
+}
+
+impl<R: OverlayRenderer> TextPipeSession<R> {
+    pub fn new(
+        overlay: R,
+        translator: Arc<TranslatorService>,
+        source_lang: impl Into<String>,
+        target_lang: impl Into<String>,
+        style: OverlayStyle,
+        mon_w: u32,
+        mon_h: u32,
+        calibrated_box: Option<Rect>,
+    ) -> Self {
+        let worker = TranslationWorker::spawn(translator);
+        Self::with_worker(
+            overlay,
+            worker,
+            source_lang,
+            target_lang,
+            style,
+            mon_w,
+            mon_h,
+            calibrated_box,
+        )
+    }
+
+    pub fn with_worker(
+        overlay: R,
+        worker: TranslationWorker,
+        source_lang: impl Into<String>,
+        target_lang: impl Into<String>,
+        style: OverlayStyle,
+        mon_w: u32,
+        mon_h: u32,
+        calibrated_box: Option<Rect>,
+    ) -> Self {
+        let src = source_lang.into();
+        let require_cjk = matches!(src.to_ascii_lowercase().as_str(), "ja" | "jp" | "jpn");
+        Self {
+            overlay,
+            worker,
+            normalizer: TextPipeNormalizer::new(16, require_cjk),
+            source_lang: src,
+            target_lang: target_lang.into(),
+            style,
+            mon_w,
+            mon_h,
+            calibrated_box,
+            scene_gen: 0,
+            dialogue_history: Vec::new(),
+            paused: false,
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        if self.paused == paused {
+            return false;
+        }
+        self.paused = paused;
+        if paused {
+            self.scene_gen += 1;
+            let _ = self
+                .overlay
+                .update_subtitles(&mut [], &[], self.style, (0, 0));
+        }
+        true
+    }
+
+    pub fn set_style(&mut self, style: OverlayStyle) {
+        self.style = style;
+    }
+
+    pub fn ingest_raw(&mut self, raw_payload: &str) -> bool {
+        if self.paused {
+            return false;
+        }
+        let incoming = match self.normalizer.ingest(raw_payload) {
+            TextPipeEvent::Dialogue(d) => d,
+            TextPipeEvent::IgnoredDuplicate | TextPipeEvent::IgnoredNoise => return false,
+        };
+        let blocks = dialogue_to_anchored_blocks(
+            &incoming,
+            self.mon_w as i32,
+            self.mon_h as i32,
+            self.calibrated_box,
+        );
+        self.scene_gen += 1;
+        let pending: Vec<PendingTranslationBlock> = blocks
+            .iter()
+            .cloned()
+            .map(|block| PendingTranslationBlock {
+                bg_patch: None,
+                block,
+                patch_sig: None,
+                border_sig: None,
+                bg_rgba: Some([14, 15, 22, 238]),
+                bg_gradient: None,
+                text_style: None,
+            })
+            .collect();
+        self.worker.submit(TranslationRequest {
+            scene_gen: self.scene_gen,
+            context_blocks: blocks,
+            new_blocks: pending,
+            viewport_height: self.mon_h as i32,
+            dialogue_history: self.dialogue_history.clone(),
+            source_lang: self.source_lang.clone(),
+            target_lang: self.target_lang.clone(),
+            style: self.style,
+        });
+        true
+    }
+
+    pub fn poll_render(&mut self) -> bool {
+        let Some(resp) = self.worker.try_recv_latest() else {
+            return false;
+        };
+        if resp.scene_gen != self.scene_gen || self.paused {
+            return false;
+        }
+        push_dialogue_history(
+            &mut self.dialogue_history,
+            &resp.context_blocks,
+            &resp.translations,
+            self.mon_h as i32,
+        );
+        let mut items = Vec::with_capacity(resp.new_blocks.len());
+        let mut obstacles = Vec::with_capacity(resp.new_blocks.len());
+        for (pending, tr) in resp.new_blocks.iter().zip(resp.translations.iter()) {
+            let trimmed = tr.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
+                &pending.block,
+                trimmed,
+                self.mon_w as i32,
+                self.mon_h as i32,
+                (0, 0),
+                resp.style,
+            );
+            obstacles.push(pending.block.rect());
+            items.push(OverlayItem {
+                bg_patch: None,
+                pos_x,
+                pos_y,
+                font_size,
+                max_width,
+                est_height,
+                actual_w: max_width,
+                trans: trimmed.to_string(),
+                src_left_mon: pending.block.left,
+                src_w: pending.block.width(),
+                src_top_mon: pending.block.top,
+                src_bottom_mon: pending.block.bottom,
+                bg_rgba: pending.bg_rgba,
+                bg_gradient: pending.bg_gradient,
+                text_style: pending.text_style,
+            });
+        }
+        let _ = self
+            .overlay
+            .update_subtitles(&mut items, &obstacles, resp.style, (0, 0));
+        true
     }
 
     pub fn shutdown(&mut self) {

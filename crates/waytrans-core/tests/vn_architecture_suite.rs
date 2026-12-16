@@ -264,3 +264,82 @@ fn zero_ocr_text_pipe_ingests_agent_textractor_and_renpy_under_1ms() {
         "text pipe normalization + anchoring must stay sub-millisecond/near-instant"
     );
 }
+
+#[test]
+fn text_pipe_session_renders_without_ocr_or_blinking() {
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+    use waytrans_core::live::{TextPipeSession, TranslationWorker};
+    use waytrans_core::types::{OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result};
+
+    #[derive(Default)]
+    struct MockOverlay {
+        renders: Arc<Mutex<Vec<Vec<String>>>>,
+        visibility_changes: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl OverlayRenderer for MockOverlay {
+        fn update_subtitles(
+            &mut self,
+            items: &mut [OverlayItem],
+            _source_obstacles: &[Rect],
+            _style: OverlayStyle,
+            _scan_offset: (i32, i32),
+        ) -> Result<Vec<Rect>> {
+            let texts = items.iter().map(|i| i.trans.clone()).collect();
+            self.renders.lock().unwrap().push(texts);
+            Ok(Vec::new())
+        }
+
+        fn set_visible(&mut self, visible: bool) -> Result<()> {
+            self.visibility_changes.lock().unwrap().push(visible);
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    let renders = Arc::new(Mutex::new(Vec::new()));
+    let vis = Arc::new(Mutex::new(Vec::new()));
+    let overlay = MockOverlay {
+        renders: Arc::clone(&renders),
+        visibility_changes: Arc::clone(&vis),
+    };
+    let worker = TranslationWorker::spawn_with_fn(|req| {
+        req.context_blocks
+            .iter()
+            .map(|b| format!("EN:{}", b.combined_text))
+            .collect()
+    });
+
+    let mut session = TextPipeSession::with_worker(
+        overlay,
+        worker,
+        "ja",
+        "en",
+        OverlayStyle::Inplace,
+        1920,
+        1080,
+        None,
+    );
+
+    assert!(session.ingest_raw(r#"{"sentence":"花村陽介「明日は日曜だし、集合な」▼"}"#));
+    assert!(!session.ingest_raw("FPS: 60"));
+
+    let mut rendered = false;
+    for _ in 0..40 {
+        if session.poll_render() {
+            rendered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(rendered, "TextPipeSession must render translated dialogue asynchronously");
+    let snapshots = renders.lock().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0], vec!["EN:花村陽介", "EN:「明日は日曜だし、集合な」"]);
+    assert!(vis.lock().unwrap().is_empty(), "TextPipeSession must never blink visibility");
+    session.shutdown();
+}

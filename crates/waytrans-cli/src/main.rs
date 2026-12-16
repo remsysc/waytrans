@@ -12,7 +12,7 @@ use clap::{Parser, ValueEnum};
 use tracing::info;
 use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
 use waytrans_core::layout::compute_smart_placement;
-use waytrans_core::live::{LiveSession, LiveSessionConfig};
+use waytrans_core::live::{LiveSession, LiveSessionConfig, TextPipeSession};
 use waytrans_core::translator::{
     detect_local_ollama_model, find_profile_for_window, unload_local_ollama_model,
     TranslatorService,
@@ -63,6 +63,13 @@ enum CliCaptureBackend {
     Auto,
     Portal,
     Grim,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliInputMode {
+    Vision,
+    Clipboard,
+    Stdin,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -281,6 +288,22 @@ struct Args {
 
     #[arg(
         long,
+        env = "WAYTRANS_INPUT",
+        value_enum,
+        default_value_t = CliInputMode::Vision,
+        help = "Live input source ('vision', 'clipboard' for Ren'Py/hookers, or 'stdin' pipe)"
+    )]
+    input: CliInputMode,
+
+    #[arg(
+        long,
+        default_value_t = 2,
+        help = "Quiet frames required before OCR runs on overlay-excluded vision capture (0 disables)"
+    )]
+    settle_frames: u32,
+
+    #[arg(
+        long,
         env = "WAYTRANS_OCR_ENGINE",
         value_enum,
         default_value_t = CliOcrEngine::Tesseract,
@@ -408,6 +431,169 @@ fn stop_live() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
+    let appearance = match resolve_overlay_appearance(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Appearance config error: {e}");
+            notify_fallback("Config Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(pid_path);
+            return 1;
+        }
+    };
+
+    let (_mon_x, _mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+    let style: OverlayStyle = args.style.into();
+    let (engine, resolved_api_url, resolved_model) =
+        resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
+    let engine_desc = match (&engine, &resolved_model) {
+        (Engine::OpenAi, Some(m)) => format!("ollama:{m}"),
+        _ => engine.as_str().to_string(),
+    };
+    let input_desc = match args.input {
+        CliInputMode::Clipboard => "clipboard (zero-OCR)",
+        CliInputMode::Stdin => "stdin pipe (zero-OCR)",
+        CliInputMode::Vision => "vision",
+    };
+
+    let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
+        Ok(o) => o,
+        Err(e) => {
+            notify_fallback("Overlay Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(pid_path);
+            return 1;
+        }
+    };
+
+    notify_fallback(
+        "Game HUD Mode Active",
+        &format!("Zero-OCR text pipe [{input_desc} | {engine_desc}].\nPress Super+Alt+L to stop."),
+        &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
+    );
+
+    let resolved_profile = args.profile.clone().or_else(|| {
+        get_active_window_identity()
+            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
+    });
+    let translator = Arc::new(
+        TranslatorService::new(
+            engine,
+            resolved_api_url.clone(),
+            resolved_model.clone(),
+            None,
+        )
+        .with_profile(resolved_profile),
+    );
+    translator.load_persistent_cache();
+
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let r = Arc::clone(&running);
+        let _ = ctrlc::set_handler(move || {
+            r.store(false, Ordering::SeqCst);
+        });
+    }
+
+    let tray_state = tray::TrayState {
+        enabled: Arc::new(AtomicBool::new(true)),
+        running: Arc::clone(&running),
+        style: Arc::new(Mutex::new(style)),
+    };
+    let tray_guard = if !args.no_tray {
+        tray::start_tray(tray_state.clone())
+    } else {
+        None
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader_running = Arc::clone(&running);
+    match args.input {
+        CliInputMode::Clipboard => {
+            thread::spawn(move || {
+                let mut last = String::new();
+                while reader_running.load(Ordering::SeqCst) {
+                    if let Ok(output) = std::process::Command::new("wl-paste")
+                        .args(["--no-newline", "--type", "text/plain"])
+                        .output()
+                    {
+                        if output.status.success() {
+                            if let Ok(text) = String::from_utf8(output.stdout) {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() && trimmed != last {
+                                    last = trimmed.to_string();
+                                    let _ = tx.send(last.clone());
+                                }
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                }
+            });
+        }
+        CliInputMode::Stdin => {
+            thread::spawn(move || {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    if !reader_running.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(text) = line {
+                        if !text.trim().is_empty() {
+                            let _ = tx.send(text);
+                        }
+                    }
+                }
+            });
+        }
+        CliInputMode::Vision => {}
+    }
+
+    let mut session = TextPipeSession::new(
+        overlay,
+        Arc::clone(&translator),
+        args.source.clone(),
+        args.target.clone(),
+        style,
+        mon_w,
+        mon_h,
+        None,
+    );
+
+    while running.load(Ordering::SeqCst) {
+        let is_enabled = tray_state.enabled.load(Ordering::Relaxed);
+        if session.set_paused(!is_enabled) {
+            if let Some(ref tg) = tray_guard {
+                tg.refresh();
+            }
+        }
+        if !is_enabled {
+            while rx.try_recv().is_ok() {}
+            thread::sleep(Duration::from_millis(80));
+            continue;
+        }
+
+        let current_style = *tray_state.style.lock().unwrap();
+        session.set_style(current_style);
+
+        while let Ok(payload) = rx.try_recv() {
+            session.ingest_raw(&payload);
+        }
+        session.poll_render();
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    session.shutdown();
+    translator.save_persistent_cache();
+    if engine == Engine::OpenAi {
+        unload_local_ollama_model(resolved_api_url.as_deref(), resolved_model.as_deref());
+    }
+    let _ = fs::remove_file(pid_path);
+    info!("Text-pipe live translation stopped cleanly");
+    0
+}
+
+#[cfg(target_os = "linux")]
 fn run_live_loop(args: &Args) -> i32 {
     let Some(_lock) = acquire_live_lock() else {
         stop_live();
@@ -423,6 +609,10 @@ fn run_live_loop(args: &Args) -> i32 {
 
     let pid_path = pid_file_path();
     let _ = fs::write(&pid_path, std::process::id().to_string());
+
+    if !matches!(args.input, CliInputMode::Vision) {
+        return run_text_pipe_loop(args, &pid_path);
+    }
 
     let use_fullscreen = !args.region;
     if !use_fullscreen {
@@ -595,7 +785,8 @@ fn run_live_loop(args: &Args) -> i32 {
         effective_psm,
         style,
         base_interval,
-    );
+    )
+    .with_smart_vn_pipeline(args.settle_frames);
     let mut session = LiveSession::new(
         capture,
         ocr,
