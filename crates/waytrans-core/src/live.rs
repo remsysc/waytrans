@@ -7,8 +7,9 @@ use tracing::warn;
 
 use crate::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
 use crate::diff::{
-    border_ring_signature, compute_image_signature, has_significant_change, region_patch_signature,
-    sample_background_patch, sample_text_block_style, underlay_cell_coverage, underlay_signature,
+    border_ring_polarity_delta, border_ring_signature, compute_image_signature,
+    has_significant_change, region_patch_signature, sample_background_patch,
+    sample_text_block_style, underlay_cell_coverage, underlay_signature,
     underlay_signature_changed_masked,
 };
 use crate::layout::compute_smart_placement;
@@ -290,17 +291,19 @@ impl SelfCaptureGuard {
         out
     }
 
+    pub fn underlay_changed_one(&self, frame: &Frame, sub: &StickySubtitle) -> bool {
+        let Some(ref prev) = sub.underlay_sig else {
+            return false;
+        };
+        let Some(curr) = underlay_signature(frame, sub.src_rect) else {
+            return false;
+        };
+        let covered = underlay_cell_coverage(sub.src_rect, sub.bg_patch.as_deref());
+        underlay_signature_changed_masked(prev, &curr, &covered)
+    }
+
     pub fn underlay_changed(&self, frame: &Frame, sticky: &[StickySubtitle]) -> bool {
-        sticky.iter().any(|sub| {
-            let Some(ref prev) = sub.underlay_sig else {
-                return false;
-            };
-            let Some(curr) = underlay_signature(frame, sub.src_rect) else {
-                return false;
-            };
-            let covered = underlay_cell_coverage(sub.src_rect, sub.bg_patch.as_deref());
-            underlay_signature_changed_masked(prev, &curr, &covered)
-        })
+        sticky.iter().any(|sub| self.underlay_changed_one(frame, sub))
     }
 
     fn effective_border_rect(&self, src_rect: Rect) -> Rect {
@@ -331,26 +334,30 @@ impl SelfCaptureGuard {
         })
     }
 
+    pub fn right_tail_changed_one(&self, frame: &Frame, sub: &StickySubtitle) -> bool {
+        let Some(ref prev) = sub.right_tail_sig else {
+            return false;
+        };
+        let Some(tail_rect) = self.right_tail_rect(sub.src_rect, frame.width as i32) else {
+            return false;
+        };
+        if self
+            .active_mask_rects
+            .iter()
+            .any(|&m| !boxes_overlap(sub.src_rect, m, 8) && boxes_overlap(tail_rect, m, 0))
+        {
+            return false;
+        }
+        let Some(curr) = region_patch_signature(frame, tail_rect) else {
+            return false;
+        };
+        has_significant_change(prev, &curr, 320, 18, 8)
+    }
+
     pub fn right_tail_changed(&self, frame: &Frame, sticky: &[StickySubtitle]) -> bool {
-        sticky.iter().any(|sub| {
-            let Some(ref prev) = sub.right_tail_sig else {
-                return false;
-            };
-            let Some(tail_rect) = self.right_tail_rect(sub.src_rect, frame.width as i32) else {
-                return false;
-            };
-            if self
-                .active_mask_rects
-                .iter()
-                .any(|&m| !boxes_overlap(sub.src_rect, m, 8) && boxes_overlap(tail_rect, m, 0))
-            {
-                return false;
-            }
-            let Some(curr) = region_patch_signature(frame, tail_rect) else {
-                return false;
-            };
-            has_significant_change(prev, &curr, 320, 18, 8)
-        })
+        sticky
+            .iter()
+            .any(|sub| self.right_tail_changed_one(frame, sub))
     }
 
     pub fn border_unchanged(&self, frame: &Frame, sub: &StickySubtitle) -> bool {
@@ -364,6 +371,36 @@ impl SelfCaptureGuard {
             return false;
         };
         !has_significant_change(prev_sig, &curr_sig, 2400, 24, 28)
+    }
+
+    pub fn border_polarity_delta(&self, frame: &Frame, sub: &StickySubtitle) -> i8 {
+        let Some(ref prev_sig) = sub.border_sig else {
+            return 0;
+        };
+        let border_rect = self.effective_border_rect(sub.src_rect);
+        let Some(curr_sig) =
+            border_ring_signature(frame, border_rect, 20, &self.active_mask_rects)
+        else {
+            return 0;
+        };
+        border_ring_polarity_delta(prev_sig, &curr_sig)
+    }
+
+    pub fn dirty_subtitle_indices(&self, frame: &Frame, sticky: &[StickySubtitle]) -> Vec<usize> {
+        sticky
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, sub)| {
+                if self.underlay_changed_one(frame, sub)
+                    || !self.border_unchanged(frame, sub)
+                    || self.right_tail_changed_one(frame, sub)
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn border_sig_for_block(
@@ -398,6 +435,32 @@ impl SelfCaptureGuard {
         }
     }
 
+    fn wait_for_revealed_frame(
+        &self,
+        capture: &mut dyn ScreenCapture,
+        pre_sigs: &[(&StickySubtitle, Vec<u8>)],
+    ) -> Option<Frame> {
+        let mut revealed_frame: Option<Frame> = None;
+        let mut last_candidate: Option<Frame> = None;
+        for _ in 0..3 {
+            let Ok(candidate) = capture.capture_fresh(Duration::from_millis(45)) else {
+                continue;
+            };
+            let all_revealed = pre_sigs.is_empty()
+                || pre_sigs.iter().all(|(s, pre_sig)| {
+                    region_patch_signature(&candidate, s.src_rect)
+                        .map(|curr| has_significant_change(pre_sig, &curr, 120, 8, 3))
+                        .unwrap_or(false)
+                });
+            if all_revealed {
+                revealed_frame = Some(candidate);
+                break;
+            }
+            last_candidate = Some(candidate);
+        }
+        revealed_frame.or(last_candidate)
+    }
+
     pub fn capture_unmasked_inplace_frame(
         &self,
         capture: &mut dyn ScreenCapture,
@@ -416,36 +479,58 @@ impl SelfCaptureGuard {
             .collect();
 
         let _ = overlay.set_visible(false);
-        let mut revealed_frame: Option<Frame> = None;
-        let mut last_candidate: Option<Frame> = None;
-        for _ in 0..2 {
-            let Ok(candidate) = capture.capture_fresh(Duration::from_millis(45)) else {
-                continue;
-            };
-            if pre_sigs.is_empty()
-                || pre_sigs.iter().any(|(s, pre_sig)| {
-                    region_patch_signature(&candidate, s.src_rect)
-                        .map(|curr| has_significant_change(pre_sig, &curr, 120, 8, 3))
-                        .unwrap_or(false)
-                })
-            {
-                revealed_frame = Some(candidate);
-                break;
-            }
-            last_candidate = Some(candidate);
+        let clean = self.wait_for_revealed_frame(capture, &pre_sigs);
+        (clean, true)
+    }
+
+    pub fn capture_selective_unmasked_frame(
+        &self,
+        capture: &mut dyn ScreenCapture,
+        overlay: &mut dyn OverlayRenderer,
+        sticky: &[StickySubtitle],
+        dirty_indices: &[usize],
+        style: OverlayStyle,
+        scan_offset: (i32, i32),
+    ) -> (Option<Frame>, Vec<Rect>) {
+        if dirty_indices.is_empty() {
+            return (capture.capture().ok(), Vec::new());
         }
-        let clean = revealed_frame.or(last_candidate);
-        let all_sources_changed = clean.as_ref().is_some_and(|f| {
-            sticky
-                .iter()
-                .all(|s| s.src_patch_sig.is_some() && !source_patch_unchanged(f, s))
-        });
-        if all_sources_changed {
-            (clean, true)
-        } else {
-            let _ = overlay.set_visible(true);
-            (clean, false)
-        }
+        let Ok(frame_before) = capture.capture() else {
+            return (None, Vec::new());
+        };
+        let pre_sigs: Vec<(&StickySubtitle, Vec<u8>)> = dirty_indices
+            .iter()
+            .filter_map(|&idx| {
+                let s = sticky.get(idx)?;
+                region_patch_signature(&frame_before, s.src_rect).map(|sig| (s, sig))
+            })
+            .collect();
+
+        let mut clean_items: Vec<OverlayItem> = sticky
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !dirty_indices.contains(idx))
+            .map(|(_, s)| build_overlay_item(s, scan_offset, true))
+            .collect();
+        let clean_obstacles: Vec<Rect> = sticky
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !dirty_indices.contains(idx))
+            .map(|(_, s)| {
+                Rect::from_xywh(
+                    scan_offset.0 + s.src_rect.left,
+                    scan_offset.1 + s.src_rect.top,
+                    s.src_rect.width(),
+                    s.src_rect.height(),
+                )
+            })
+            .collect();
+
+        let clean_masks = overlay
+            .update_subtitles(&mut clean_items, &clean_obstacles, style, scan_offset)
+            .unwrap_or_default();
+        let clean = self.wait_for_revealed_frame(capture, &pre_sigs);
+        (clean, clean_masks)
     }
 
     pub fn mask_hits_source(&self, style: OverlayStyle, raw_blocks: &[DialogueBlock]) -> bool {
@@ -597,6 +682,49 @@ fn push_dialogue_history(
     if dialogue_history.len() > 10 {
         let drop_n = dialogue_history.len() - 10;
         dialogue_history.drain(0..drop_n);
+    }
+}
+
+fn build_overlay_item(
+    s: &StickySubtitle,
+    scan_offset: (i32, i32),
+    underlay_self_capture: bool,
+) -> OverlayItem {
+    let text_style = s.text_style.map(|mut st| {
+        if let Some(ref mut surf) = st.surface_rect {
+            surf.left += scan_offset.0;
+            surf.right += scan_offset.0;
+            surf.top += scan_offset.1;
+            surf.bottom += scan_offset.1;
+        }
+        st
+    });
+    OverlayItem {
+        bg_patch: s
+            .bg_patch
+            .as_ref()
+            .map(|p| Arc::new(p.translated(scan_offset.0, scan_offset.1))),
+        pos_x: s.pos_x,
+        pos_y: s.pos_y,
+        font_size: s.font_size,
+        max_width: s.max_width,
+        est_height: s.est_height,
+        actual_w: s.max_width,
+        trans: s.trans.clone(),
+        src_left_mon: scan_offset.0 + s.src_rect.left,
+        src_w: s.src_rect.width(),
+        src_top_mon: scan_offset.1 + s.src_rect.top,
+        src_bottom_mon: scan_offset.1 + s.src_rect.bottom,
+        bg_rgba: s.bg_rgba.map(|mut c| {
+            c[3] = if underlay_self_capture {
+                SELF_CAPTURE_UNDERLAY_ALPHA
+            } else {
+                255
+            };
+            c
+        }),
+        bg_gradient: s.bg_gradient,
+        text_style,
     }
 }
 
@@ -876,6 +1004,7 @@ where
         let mut attempted_inplace_peek = false;
         let mut unmasked_scan = false;
         let mut deferred_restore_visible = false;
+        let mut selective_peek_active = false;
         let mut style_refreshed = false;
 
         let raw_blocks = if let Some(mut frame) = maybe_frame
@@ -884,32 +1013,78 @@ where
         {
             let mut hid_for_inplace = false;
             let mut cleared_transient_border_peek = false;
+            let mut selective_clean_masks: Vec<Rect> = Vec::new();
+            let mut dirty_rects: Vec<Rect> = Vec::new();
             if let Some(ref mut guard) = self.self_capture_guard {
                 if (frame_changed || deferred_peek_due)
                     && style == OverlayStyle::Inplace
                     && !self.sticky_subtitles.is_empty()
                 {
                     let eviction_peek_due = guard.is_eviction_peek_due(style, true, now);
-                    let all_borders_unchanged = self
-                        .sticky_subtitles
-                        .iter()
-                        .all(|s| guard.border_unchanged(&frame, s))
-                        && !guard.right_tail_changed(&frame, &self.sticky_subtitles);
-                    if underlay_changed || !all_borders_unchanged || eviction_peek_due {
-                        if underlay_changed || guard.should_peek_inplace(style, true, now) {
+                    let dirty_indices = guard.dirty_subtitle_indices(&frame, &self.sticky_subtitles);
+                    let mut has_pos_flip = false;
+                    let mut has_neg_flip = false;
+                    for &idx in &dirty_indices {
+                        if let Some(s) = self.sticky_subtitles.get(idx) {
+                            match guard.border_polarity_delta(&frame, s) {
+                                1 => has_pos_flip = true,
+                                -1 => has_neg_flip = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let high_confidence_flip = has_pos_flip && has_neg_flip;
+                    if underlay_changed || !dirty_indices.is_empty() || eviction_peek_due {
+                        if underlay_changed
+                            || high_confidence_flip
+                            || guard.should_peek_inplace(style, true, now)
+                        {
                             guard.pending_border_peek = false;
                             guard.pending_eviction_peek = false;
                             attempted_inplace_peek = true;
-                            let (clean_opt, kept_hidden) = guard.capture_unmasked_inplace_frame(
-                                &mut self.capture,
-                                &mut self.overlay,
-                                &self.sticky_subtitles,
-                            );
-                            deferred_restore_visible |= kept_hidden;
-                            if let Some(clean_frame) = clean_opt {
-                                frame = clean_frame;
-                                hid_for_inplace = true;
-                                unmasked_scan = true;
+                            let use_selective = !dirty_indices.is_empty()
+                                && dirty_indices.len() < self.sticky_subtitles.len()
+                                && !eviction_peek_due;
+                            if use_selective {
+                                dirty_rects = dirty_indices
+                                    .iter()
+                                    .filter_map(|&idx| {
+                                        self.sticky_subtitles.get(idx).map(|s| s.src_rect)
+                                    })
+                                    .collect();
+                                let (clean_opt, mut clean_masks) = guard
+                                    .capture_selective_unmasked_frame(
+                                        &mut self.capture,
+                                        &mut self.overlay,
+                                        &self.sticky_subtitles,
+                                        &dirty_indices,
+                                        style,
+                                        self.scan_offset,
+                                    );
+                                selective_peek_active = true;
+                                for (idx, s) in self.sticky_subtitles.iter().enumerate() {
+                                    if !dirty_indices.contains(&idx) {
+                                        clean_masks.push(s.src_rect);
+                                    }
+                                }
+                                selective_clean_masks = clean_masks;
+                                if let Some(clean_frame) = clean_opt {
+                                    frame = clean_frame;
+                                    hid_for_inplace = true;
+                                    unmasked_scan = true;
+                                }
+                            } else {
+                                let (clean_opt, kept_hidden) = guard.capture_unmasked_inplace_frame(
+                                    &mut self.capture,
+                                    &mut self.overlay,
+                                    &self.sticky_subtitles,
+                                );
+                                deferred_restore_visible |= kept_hidden;
+                                if let Some(clean_frame) = clean_opt {
+                                    frame = clean_frame;
+                                    hid_for_inplace = true;
+                                    unmasked_scan = true;
+                                }
                             }
                         } else {
                             guard.mark_border_changed();
@@ -925,11 +1100,14 @@ where
                 return self.state.next_poll_delay(self.config.base_interval);
             }
 
-            let ocr_masks = self
-                .self_capture_guard
-                .as_ref()
-                .map(|g| g.ocr_masks(style, &self.sticky_subtitles, hid_for_inplace))
-                .unwrap_or_default();
+            let ocr_masks = if selective_peek_active {
+                selective_clean_masks
+            } else {
+                self.self_capture_guard
+                    .as_ref()
+                    .map(|g| g.ocr_masks(style, &self.sticky_subtitles, hid_for_inplace))
+                    .unwrap_or_default()
+            };
 
             let mut raw_blocks = match read_blocks_from_frame(
                 &self.ocr,
@@ -944,6 +1122,20 @@ where
                 Err(e) => {
                     if deferred_restore_visible {
                         let _ = self.overlay.set_visible(true);
+                    } else if selective_peek_active {
+                        let underlay_self_capture =
+                            self.self_capture_guard.is_some() && style == OverlayStyle::Inplace;
+                        let mut restore_items: Vec<OverlayItem> = self
+                            .sticky_subtitles
+                            .iter()
+                            .map(|s| build_overlay_item(s, self.scan_offset, underlay_self_capture))
+                            .collect();
+                        let _ = self.overlay.update_subtitles(
+                            &mut restore_items,
+                            &[],
+                            style,
+                            self.scan_offset,
+                        );
                     }
                     warn!("OCR failed: {e}");
                     return self.state.next_poll_delay(self.config.base_interval);
@@ -970,28 +1162,51 @@ where
                 let guard_ref = self.self_capture_guard.as_ref();
                 let inplace_covered =
                     guard_ref.is_some() && !hid_for_inplace && style == OverlayStyle::Inplace;
+                let dirty_rects_ref = &dirty_rects;
                 self.reconciler.reconcile(
                     &self.sticky_subtitles,
                     &raw_blocks,
                     &stable_blocks,
                     if inplace_covered {
-                        Some(|s: &StickySubtitle| {
+                        Some(Box::new(|s: &StickySubtitle| {
                             guard_ref
                                 .map(|g| g.border_unchanged(&frame, s))
                                 .unwrap_or(false)
+                        }) as Box<dyn Fn(&StickySubtitle) -> bool>)
+                    } else if selective_peek_active {
+                        Some(Box::new(|s: &StickySubtitle| {
+                            !dirty_rects_ref.iter().any(|&r| r == s.src_rect)
+                        }) as Box<dyn Fn(&StickySubtitle) -> bool>)
+                    } else {
+                        None
+                    },
+                    if inplace_covered {
+                        None
+                    } else if selective_peek_active {
+                        Some(Box::new(|s: &StickySubtitle| {
+                            !dirty_rects_ref.iter().any(|&r| r == s.src_rect)
+                                || source_patch_unchanged(&frame, s)
+                        }) as Box<dyn Fn(&StickySubtitle) -> bool>)
+                    } else {
+                        Some(Box::new(|s: &StickySubtitle| source_patch_unchanged(&frame, s))
+                            as Box<dyn Fn(&StickySubtitle) -> bool>)
+                    },
+                    if inplace_covered {
+                        None
+                    } else if selective_peek_active {
+                        Some(Box::new(|s: &StickySubtitle| {
+                            if dirty_rects_ref.iter().any(|&r| r == s.src_rect) {
+                                region_patch_signature(&frame, s.src_rect)
+                            } else {
+                                s.src_patch_sig.clone()
+                            }
                         })
+                            as Box<dyn Fn(&StickySubtitle) -> Option<Vec<u8>>>)
                     } else {
-                        None
-                    },
-                    if inplace_covered {
-                        None
-                    } else {
-                        Some(|s: &StickySubtitle| source_patch_unchanged(&frame, s))
-                    },
-                    if inplace_covered {
-                        None
-                    } else {
-                        Some(|s: &StickySubtitle| region_patch_signature(&frame, s.src_rect))
+                        Some(Box::new(|s: &StickySubtitle| {
+                            region_patch_signature(&frame, s.src_rect)
+                        })
+                            as Box<dyn Fn(&StickySubtitle) -> Option<Vec<u8>>>)
                     },
                 )
             };
@@ -1071,14 +1286,39 @@ where
             if unmasked_scan && !rec.refreshed_indices.is_empty() {
                 for &idx in &rec.refreshed_indices {
                     if let Some(sub) = self.sticky_subtitles.get_mut(idx) {
-                        if let Some(patch) = sample_background_patch(&frame, sub.src_rect) {
-                            sub.bg_patch = Some(Arc::new(patch));
+                        let new_patch = sample_background_patch(&frame, sub.src_rect).map(Arc::new);
+                        if new_patch.is_some() || sub.bg_patch.is_some() {
+                            sub.bg_patch = new_patch;
                             style_refreshed = true;
                         }
                         if let Some(sampled_style) = sample_text_block_style(&frame, sub.src_rect) {
                             sub.bg_rgba = Some(sampled_style.bg_rgba);
                             sub.bg_gradient = sampled_style.bg_gradient;
                             sub.text_style = Some(sampled_style);
+                            style_refreshed = true;
+                        }
+                        if let Some(rb) = raw_blocks.iter().find(|rb| {
+                            significant_overlap(rb.rect(), sub.src_rect, 0.3)
+                                || same_row_superset(
+                                    rb.rect(),
+                                    sub.src_rect,
+                                    &rb.combined_text,
+                                    &sub.source_text,
+                                )
+                        }) {
+                            let (pos_x, pos_y, font_size, max_w, est_h) = compute_smart_placement(
+                                rb,
+                                &sub.trans,
+                                self.mon_w as i32,
+                                self.mon_h as i32,
+                                self.scan_offset,
+                                style,
+                            );
+                            sub.pos_x = pos_x;
+                            sub.pos_y = pos_y;
+                            sub.font_size = font_size;
+                            sub.max_width = max_w;
+                            sub.est_height = est_h;
                             style_refreshed = true;
                         }
                         if let Some(border_sig) = self
@@ -1204,7 +1444,11 @@ where
             .collect::<Vec<_>>()
             .join("|");
 
-        if text_sig == self.state.last_text_hash && !mask_hits_source && !style_refreshed {
+        if text_sig == self.state.last_text_hash
+            && !mask_hits_source
+            && !style_refreshed
+            && !selective_peek_active
+        {
             if deferred_restore_visible {
                 let _ = self.overlay.set_visible(true);
             }
@@ -1233,47 +1477,11 @@ where
 
         let underlay_self_capture =
             self.self_capture_guard.is_some() && style == OverlayStyle::Inplace;
-        let mut items_to_render: Vec<OverlayItem> =
-            self.sticky_subtitles
-                .iter()
-                .map(|s| {
-                    let text_style = s.text_style.map(|mut st| {
-                        if let Some(ref mut surf) = st.surface_rect {
-                            surf.left += self.scan_offset.0;
-                            surf.right += self.scan_offset.0;
-                            surf.top += self.scan_offset.1;
-                            surf.bottom += self.scan_offset.1;
-                        }
-                        st
-                    });
-                    OverlayItem {
-                        bg_patch: s.bg_patch.as_ref().map(|p| {
-                            Arc::new(p.translated(self.scan_offset.0, self.scan_offset.1))
-                        }),
-                        pos_x: s.pos_x,
-                        pos_y: s.pos_y,
-                        font_size: s.font_size,
-                        max_width: s.max_width,
-                        est_height: s.est_height,
-                        actual_w: s.max_width,
-                        trans: s.trans.clone(),
-                        src_left_mon: self.scan_offset.0 + s.src_rect.left,
-                        src_w: s.src_rect.width(),
-                        src_top_mon: self.scan_offset.1 + s.src_rect.top,
-                        src_bottom_mon: self.scan_offset.1 + s.src_rect.bottom,
-                        bg_rgba: s.bg_rgba.map(|mut c| {
-                            c[3] = if underlay_self_capture {
-                                SELF_CAPTURE_UNDERLAY_ALPHA
-                            } else {
-                                255
-                            };
-                            c
-                        }),
-                        bg_gradient: s.bg_gradient,
-                        text_style,
-                    }
-                })
-                .collect();
+        let mut items_to_render: Vec<OverlayItem> = self
+            .sticky_subtitles
+            .iter()
+            .map(|s| build_overlay_item(s, self.scan_offset, underlay_self_capture))
+            .collect();
 
         let prev_mask_count = if unmasked_scan {
             0

@@ -22,10 +22,13 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
+    let core_h = (y1 - y0).max(1);
+    let sweep_left_pad = ((core_h as f32 * 0.45).round() as usize).clamp(10, 26);
+    let sweep_right_pad = ((core_h as f32 * 1.15).round() as usize).clamp(16, 52);
     let (wx0, wy0, wx1, wy1) = (
-        x0.saturating_sub(10),
+        x0.saturating_sub(sweep_left_pad + 8),
         y0.saturating_sub(10),
-        (x1 + 10).min(fw),
+        (x1 + sweep_right_pad + 8).min(fw),
         (y1 + 10).min(fh),
     );
     let (cw, ch) = (wx1 - wx0, wy1 - wy0);
@@ -127,7 +130,17 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
             } else {
                 (cy0, cy1 - 1)
             };
-            let (sample_x0, sample_x1) = (cx.saturating_sub(20), (cx + 20).min(cw - 1));
+            let (sample_x0, sample_x1) = if coherent {
+                let sx0 = cx.saturating_sub(20).max(cx0);
+                let sx1 = (cx + 20).min(cx1 - 1);
+                if sx0 <= sx1 {
+                    (sx0, sx1)
+                } else {
+                    (cx0, cx1 - 1)
+                }
+            } else {
+                (cx.saturating_sub(20), (cx + 20).min(cw - 1))
+            };
             let mut all_r = Vec::new();
             let mut all_g = Vec::new();
             let mut all_b = Vec::new();
@@ -228,7 +241,7 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
         }
         out
     }
-    let (ex0, ey0, ex1, ey1) = (
+    let (mut ex0, ey0, mut ex1, ey1) = (
         cx0.saturating_sub(3),
         cy0.saturating_sub(3),
         (cx1 + 3).min(cw),
@@ -239,6 +252,69 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
     if coherent {
         let non_bg: Vec<bool> = bg_min_dist2.iter().map(|&d2| d2 > 26 * 26).collect();
         let core_w = (cx1 - cx0).max(1);
+        let band_h = (cy1 - cy0).max(1);
+        let max_gap = ((band_h as f32 * 0.35).round() as usize).clamp(6, 16);
+        let left_limit = cx0.saturating_sub(sweep_left_pad);
+        let right_limit = (cx1 + sweep_right_pad).min(cw);
+        let col_ink_kind = |x: usize| -> i8 {
+            let touches_top_foreign =
+                cy0 > 0 && non_bg[(cy0 - 1) * cw + x] && non_bg[cy0 * cw + x];
+            let touches_bot_foreign =
+                cy1 < ch && non_bg[cy1 * cw + x] && non_bg[(cy1 - 1) * cw + x];
+            if touches_top_foreign || touches_bot_foreign {
+                return -1;
+            }
+            let mut count = 0usize;
+            for y in cy0..cy1 {
+                if bg_min_dist2[y * cw + x] > 22 * 22 {
+                    count += 1;
+                }
+            }
+            if count * 100 >= band_h * 82 {
+                -1
+            } else if count >= 2 {
+                1
+            } else {
+                0
+            }
+        };
+        let mut swept_left = cx0;
+        let mut gap = 0usize;
+        for x in (left_limit..cx0).rev() {
+            match col_ink_kind(x) {
+                -1 => break,
+                1 => {
+                    swept_left = x;
+                    gap = 0;
+                }
+                _ => {
+                    gap += 1;
+                    if gap > max_gap {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut swept_right = cx1;
+        gap = 0;
+        for x in cx1..right_limit {
+            match col_ink_kind(x) {
+                -1 => break,
+                1 => {
+                    swept_right = x + 1;
+                    gap = 0;
+                }
+                _ => {
+                    gap += 1;
+                    if gap > max_gap {
+                        break;
+                    }
+                }
+            }
+        }
+        ex0 = swept_left.saturating_sub(3);
+        ex1 = (swept_right + 3).min(cw);
+
         for y in 0..ch {
             if y < cy0 || y >= cy1 {
                 for x in 0..cw {
@@ -661,6 +737,43 @@ pub fn has_significant_change(
         }
     }
     diff_sum > threshold
+}
+
+/// Detect a high-confidence background polarity flip (e.g. choice highlight bar moving)
+/// from two 48x24 border ring signatures where masked cells are encoded as 128.
+/// Returns +1 for dark->light, -1 for light->dark, or 0 for no polarity flip.
+pub fn border_ring_polarity_delta(prev: &[u8], curr: &[u8]) -> i8 {
+    if prev.len() != curr.len() || prev.is_empty() {
+        return 0;
+    }
+    let mut active = 0usize;
+    let mut pos_strong = 0usize;
+    let mut neg_strong = 0usize;
+    let mut signed_sum = 0i64;
+    for (&a, &b) in prev.iter().zip(curr.iter()) {
+        if a == 128 && b == 128 {
+            continue;
+        }
+        active += 1;
+        let delta = b as i16 - a as i16;
+        signed_sum += delta as i64;
+        if delta >= 42 {
+            pos_strong += 1;
+        } else if delta <= -42 {
+            neg_strong += 1;
+        }
+    }
+    if active < 24 {
+        return 0;
+    }
+    let mean = signed_sum / active as i64;
+    if (pos_strong * 100 >= active * 28 || mean >= 38) && pos_strong > neg_strong {
+        1
+    } else if (neg_strong * 100 >= active * 28 || mean <= -38) && neg_strong > pos_strong {
+        -1
+    } else {
+        0
+    }
 }
 
 fn median_rgb(mut samples: Vec<[u8; 3]>) -> Option<[u8; 3]> {
@@ -1715,4 +1828,84 @@ mod tests {
             &prev, &new_text, &[0; 24]
         ));
     }
+
+    #[test]
+    fn background_patch_sweeps_clipped_leading_and_trailing_jp_without_crossing_ui_border() {
+        // Coherent white choice pill (x=14..260, y=10..54) inside dark scene, with a solid dark UI border at x=260..280.
+        // Tight OCR rect is x=48..180, y=18..46:
+        // - Clipped leading stroke at x=42..45 (6px left of OCR box)
+        // - Extra trailing JP strokes at x=186..208 (28px right of OCR box)
+        let mut frame = test_frame(280, 64, |x, y| {
+            if (14..260).contains(&x) && (10..54).contains(&y) {
+                [242, 240, 236]
+            } else {
+                [18, 22, 30]
+            }
+        });
+        let draw_glyph = |f: &mut Frame, gx: usize| {
+            for y in 22..42 {
+                for x in gx..(gx + 4) {
+                    let i = (y * 280 + x) * 3;
+                    f.rgb[i..i + 3].copy_from_slice(&[24, 24, 28]);
+                }
+            }
+        };
+        // Clipped leading stroke just left of OCR rect
+        draw_glyph(&mut frame, 42);
+        // Core strokes inside OCR rect
+        for gx in (54..176).step_by(14) {
+            draw_glyph(&mut frame, gx);
+        }
+        // Extra trailing JP strokes to the right of tight OCR rect
+        draw_glyph(&mut frame, 186);
+        draw_glyph(&mut frame, 198);
+
+        let patch = sample_background_patch(&frame, Rect::from_xywh(48, 18, 132, 28))
+            .expect("coherent pill patch");
+
+        // Clipped leading stroke must be masked and reconstructed as white pill
+        let (lead_rgb, lead_mask) = patch_pixel(&patch, 43, 30).expect("leading stroke in patch");
+        assert!(
+            lead_mask >= 200,
+            "clipped leading stroke must be masked; got mask={lead_mask}"
+        );
+        assert!(
+            lead_rgb[0] >= 235 && lead_rgb[1] >= 233 && lead_rgb[2] >= 229,
+            "leading stroke must reconstruct as pill bg; got {lead_rgb:?}"
+        );
+
+        // Extra trailing JP stroke must be masked and reconstructed as white pill
+        let (trail_rgb, trail_mask) =
+            patch_pixel(&patch, 199, 30).expect("trailing stroke in patch");
+        assert!(
+            trail_mask >= 200,
+            "extra trailing JP stroke must be masked; got mask={trail_mask}"
+        );
+        assert!(
+            trail_rgb[0] >= 235 && trail_rgb[1] >= 233 && trail_rgb[2] >= 229,
+            "trailing stroke must reconstruct as pill bg; got {trail_rgb:?}"
+        );
+
+        // Blank area well past the trailing JP must stay transparent
+        if let Some((_, blank_mask)) = patch_pixel(&patch, 224, 30) {
+            assert_eq!(blank_mask, 0, "blank pill tail must stay transparent");
+        }
+        // Solid dark UI border outside the pill must never be masked
+        if let Some((_, border_mask)) = patch_pixel(&patch, 262, 30) {
+            assert_eq!(border_mask, 0, "solid UI border must not be masked");
+        }
+    }
+
+    #[test]
+    fn border_ring_polarity_delta_detects_opposite_highlight_flips() {
+        let dark = vec![28u8; 48 * 24];
+        let light = vec![232u8; 48 * 24];
+        assert_eq!(border_ring_polarity_delta(&dark, &light), 1);
+        assert_eq!(border_ring_polarity_delta(&light, &dark), -1);
+        assert_eq!(border_ring_polarity_delta(&dark, &dark), 0);
+        // Subtle 10-luma shimmer must not register as a polarity flip
+        let shimmer = vec![38u8; 48 * 24];
+        assert_eq!(border_ring_polarity_delta(&dark, &shimmer), 0);
+    }
 }
+
