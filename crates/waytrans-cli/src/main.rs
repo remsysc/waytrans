@@ -199,7 +199,7 @@ struct Args {
     live: bool,
 
     /// Polling interval in seconds for live translation (min 0.05)
-    #[arg(long, default_value_t = 0.15)]
+    #[arg(long, default_value_t = 0.05)]
     interval: f64,
 
     /// Enable full-screen HUD mode without region selection

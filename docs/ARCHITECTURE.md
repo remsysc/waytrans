@@ -14,52 +14,52 @@ Core data moves across those boundaries through `Frame`, `Rect`, `OcrLine`, `Dia
 
 ```mermaid
 flowchart LR
-	CLI["waytrans-cli\n(CLI, live loop, tray)"] --> CORE["waytrans-core\n(diff, preprocess, layout, tracking, translator)"]
-	CLI --> OCR["waytrans-ocr\n(libloading FFI, TSV parser)"]
-	CLI --> WL["waytrans-wayland\n(Linux capture, layer-shell, desktop)"]
-	CLI -. "Windows target stub" .-> WIN["waytrans-windows\n(WGC and overlay stubs)"]
+	CLI["waytrans-cli\n(CLI, live loop, tray)"] --> CORE["waytrans-core\n(diff, palette, layout, tracking, async translator)"]
+	CLI --> OCR["waytrans-ocr\n(ONNX scene OCR + libtesseract FFI)"]
+	CLI --> WL["waytrans-wayland\n(PipeWire portal, OutputHandler, layer-shell)"]
+	CLI -. "Windows target" .-> WIN["waytrans-windows\n(WGC + WDA_EXCLUDEFROMCAPTURE overlay)"]
 
 	OCR --> CORE
 	WL --> CORE
 	WIN --> CORE
 
+	OCR --> ORT["ONNX Runtime (ort) + DBNet/CRNN models"]
 	OCR --> TESS["libtesseract.so.5 / tesseract*.dll"]
-	OCR --> TESSDATA["Local tessdata / GitHub tessdata_*"]
-	WL --> SYSBIN["grim, slurp, hyprctl, wl-copy, notify-send"]
+	WL --> PORTAL["xdg-desktop-portal + PipeWire (120Hz preferred)"]
+	WL --> SYSBIN["grim (fallback), slurp, wl-copy, notify-send"]
 	WL --> WAYLAND["Wayland compositor\n(zwlr_layer_shell_v1, wl_shm)"]
 	CLI --> DBUS["StatusNotifierItem D-Bus (ksni)"]
 	CORE --> APIS["Google Translate, OpenAI/Ollama, Gemini HTTP"]
-	CORE --> DISK["translations.json, glossary.json, live.pid*"]
+	CORE --> DISK["translations.json, glossary/profiles, live.pid*"]
 ```
 
 ## Live HUD frame pipeline
 
-In live mode (`run_live_loop` in [crates/waytrans-cli/src/main.rs](../crates/waytrans-cli/src/main.rs#L348-L879)), each iteration polls on `--interval` (default `0.15` seconds) and short-circuits early unless the frame changed or a follow-up scan is pending.
+In live mode (`LiveSession::tick` in [crates/waytrans-core/src/live.rs](../crates/waytrans-core/src/live.rs)), each iteration polls on `--interval` (default `0.05` seconds; `8` ms fast-poll, `16` ms while `Inplace` subtitles are active) and short-circuits early unless the frame changed or a follow-up scan is pending.
+
+- **Self-capture gating.** When the capture backend reports `captures_own_overlay() == false` (Windows WGC or Wayland portal `SourceType::WINDOW`), overlay masking, border-ring peeks, and post-render settle delays are skipped.
+- **Zero-hide cached highlight swaps.** When `captures_own_overlay() == true` (Wayland monitor capture or `grim`), each `StickySubtitle` keeps a 2-slot `SurfacePalette` (`Dark` / `Light`). Once both choice highlight polarities are observed, subsequent toggles swap `bg_patch`, `bg_rgba`, and `text_style` directly from cache with zero hides and zero OCR calls.
+- **Async translation and commit-time verification.** Translation runs off-thread via `TranslationWorker` keyed by a monotonic `scene_gen: u64` so scene clears drop stale replies immediately. On response arrival, `LiveSession` checks the live frame and re-samples `bg_patch` and `text_style` if the surface polarity flipped mid-flight.
+- **Non-poisoning settle.** `settle_after_render` waits `32` ms after commit and verifies same-geometry border polarity before recording new signatures; if the screen flipped mid-render, it aborts without poisoning `border_sig` or arming cooldown and schedules an immediate retry.
 
 ```mermaid
 flowchart TD
-	CAP["GrimCapture::capture\n(grim PPM stdout)"] --> DIFF["compute_image_signature\n(160x90 masked luma)"]
+	CAP["ScreenCapture::capture\n(PipeWire portal, WGC, or grim)"] --> DIFF["compute_image_signature\n(160x90 masked luma)"]
 	DIFF --> GATE{"has_significant_change\n(450, 12, 8) or must_scan?"}
-	GATE -- "No" --> SLEEP["Sleep base_interval"]
-	GATE -- "Yes" --> PEEK{"Inplace border changed\nand peek cooldown elapsed?"}
-	PEEK -- "Yes" --> UNMASK["capture_unmasked_inplace_frame\n(hide overlay, poll 2x, restore)"]
-	PEEK -- "No" --> PRE["preprocess_frame\n(downscale, dual-polarity, mask_rects)"]
-	UNMASK --> PRE
-	PRE --> TESS["TesseractOcr::read_lines\n(crop foreground, TSV, CJK gutter split)"]
-	TESS --> CLUST["cluster_text_lines\n(row cluster + paragraph merge)"]
+	GATE -- "No" --> SLEEP["Sleep next_poll_delay"]
+	GATE -- "Yes" --> PAL{"Inplace polarity flip\nand SurfacePalette hit?"}
+	PAL -- "Yes" --> RENDER["OverlayRenderer::update_subtitles\n(zero-hide, zero-OCR swap)"]
+	PAL -- "No" --> PEEK{"captures_own_overlay\nand dirty border?"}
+	PEEK -- "Yes" --> UNMASK["Selective or full reveal\n(strict Option<Frame>)"]
+	PEEK -- "No" --> OCR["OcrEngine::read_lines\n(ONNX scene OCR or Tesseract)"]
+	UNMASK --> OCR
+	OCR --> CLUST["cluster_text_lines\n(row cluster + paragraph merge)"]
 	CLUST --> TRACK["StableReadTracker::update\n+ SubtitleReconciler::reconcile"]
-	TRACK --> INTRUDE{"Inplace intrusion\ndetected?"}
-	INTRUDE -- "Yes" --> UNMASK2["Hide overlay, recapture,\nre-OCR, re-reconcile"]
-	INTRUDE -- "No" --> NEWCHECK{"rec.new_blocks\nnon-empty?"}
-	UNMASK2 --> NEWCHECK
-	NEWCHECK -- "Yes" --> TRANS["TranslatorService::translate_contextual_blocks\n(cache, role detect, glossary, LLM or Google)"]
-	NEWCHECK -- "No" --> OBST["Collect source_obstacles\nand text_sig"]
-	TRANS --> PLACE["compute_smart_placement\n+ create StickySubtitles"]
-	PLACE --> OBST
-	OBST --> SKIP{"text_sig unchanged\nand no mask hit?"}
-	SKIP -- "Yes" --> BACKOFF["Optional post-peek recapture\nand backoff update"]
-	SKIP -- "No" --> RENDER["WaylandLayerOverlay::update_subtitles\n(wrap, resolve_subtitle_collisions, tiny-skia)"]
-	RENDER --> SNAP["Sleep 85ms, recapture post_frame,\nrefresh border_sig and mask"]
+	TRACK --> NEWCHECK{"rec.new_blocks\nnon-empty?"}
+	NEWCHECK -- "Yes" --> TRANS["TranslationWorker::submit\n(async, keyed by scene_gen)"]
+	NEWCHECK -- "No" --> RENDER
+	TRANS --> RENDER
+	RENDER --> SNAP["settle_after_render (32ms)\nnon-poisoning polarity check"]
 ```
 
 ### Frame diffing and change gating

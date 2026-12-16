@@ -11,7 +11,7 @@ Version strings follow Semantic Versioning (`MAJOR.MINOR.PATCH` or `MAJOR.MINOR.
 - `MAJOR` increments for breaking CLI flag removals, config or profile format breaks, or platform support drops.
 - `MINOR` increments for backward-compatible features such as new capture backends, OCR engines, HUD styles, or CLI options.
 - `PATCH` increments for bug fixes, OCR accuracy tuning, and documentation updates.
-- Prerelease (`-alpha.N`, `-beta.N`, `-rc.N`) increments while major architectural milestones in `docs/UPGRADE_PLAN.md` are still landing.
+- Prerelease (`-alpha.N`, `-beta.N`, `-rc.N`) increments while major architectural milestones are still landing.
 
 ## Build stamp (`WAYTRANS_BUILD_ID`)
 
@@ -26,7 +26,7 @@ Version strings follow Semantic Versioning (`MAJOR.MINOR.PATCH` or `MAJOR.MINOR.
 python3 scripts/bump-version.py prerelease --dry-run
 ```
 
-3. Apply the bump (`prerelease`, `release`, `patch`, `minor`, `major`, or an explicit SemVer string). Pass `--tag` to create an annotated `v<version>` Git tag after updating `Cargo.toml`, `CHANGELOG.md`, and `docs/PRD.md`:
+3. Apply the bump (`prerelease`, `release`, `patch`, `minor`, `major`, or an explicit SemVer string). Pass `--tag` to create an annotated `v<version>` Git tag after updating `Cargo.toml` and `CHANGELOG.md`:
 
 ```bash
 python3 scripts/bump-version.py prerelease --tag

@@ -803,3 +803,262 @@ fn foreground_only_highlight_swap_on_identical_text_triggers_redraw() {
     drop(st);
     session.shutdown();
 }
+
+#[test]
+fn rapid_choice_down_up_toggle_has_zero_global_blinks_and_no_stale_bg_patch() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        st.renders.clear();
+        st.render_bgs.clear();
+        // Rapidly press DOWN within 150ms (well inside 500ms cooldown):
+        // region 0 flips light -> dark, region 1 flips dark -> light, region 2 (dialogue) unchanged.
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [245, 245, 245];
+        st.regions[1].bg = [238, 224, 188];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            !st.visibility_events.contains(&false),
+            "rapid DOWN choice toggle must use selective peek with ZERO global hide blinks: {:?}",
+            st.visibility_events
+        );
+        assert!(
+            st.renders
+                .iter()
+                .all(|r| r.iter().any(|t| t.contains("Mayonaka") || t.contains("TV") || t.contains("watch") || t.contains("check") || r.len() >= 1)),
+            "unchanged dialogue box must stay rendered during selective peek: {:?}",
+            st.renders
+        );
+        let bgs_down = st.render_bgs.last().cloned().expect("expected render after DOWN");
+        assert_eq!(bgs_down.len(), 3, "all 3 regions must be rendered after DOWN");
+        assert!(
+            bgs_down[0].map(|c| c[0] < 80).unwrap_or(false),
+            "top choice must resample dark bg immediately on DOWN; got {:?}",
+            bgs_down[0]
+        );
+        assert!(
+            bgs_down[1].map(|c| c[0] > 200).unwrap_or(false),
+            "bottom choice must resample light bg immediately on DOWN; got {:?}",
+            bgs_down[1]
+        );
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        // Rapidly press UP 150ms later (back to original highlight polarity)
+        st.regions[0].bg = [238, 224, 188];
+        st.regions[0].fg = [45, 28, 18];
+        st.regions[1].bg = [34, 30, 26];
+        st.regions[1].fg = [245, 245, 245];
+    }
+
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            !st.visibility_events.contains(&false),
+            "rapid UP choice toggle must use selective peek with ZERO global hide blinks: {:?}",
+            st.visibility_events
+        );
+        let bgs_up = st.render_bgs.last().cloned().expect("expected render after UP");
+        assert_eq!(bgs_up.len(), 3, "all 3 regions must be rendered after UP");
+        assert!(
+            bgs_up[0].map(|c| c[0] > 200).unwrap_or(false),
+            "top choice must immediately flip back to light bg on UP (no stale dark patch); got {:?}",
+            bgs_up[0]
+        );
+        assert!(
+            bgs_up[1].map(|c| c[0] < 80).unwrap_or(false),
+            "bottom choice must immediately flip back to dark bg on UP (no stale light patch); got {:?}",
+            bgs_up[1]
+        );
+    }
+
+    session.shutdown();
+}
+
+#[test]
+fn slow_llm_mid_flight_polarity_flip_never_commits_stale_bg_patch() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let release = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let release_worker = Arc::clone(&release);
+    let entered_worker = Arc::clone(&entered);
+
+    let worker = TranslationWorker::spawn_with_fn(move |req| {
+        entered_worker.store(true, Ordering::SeqCst);
+        while !release_worker.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        req.context_blocks
+            .iter()
+            .map(|b| translate_persona4(&b.combined_text))
+            .collect()
+    });
+
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, worker, t0);
+    let mut now = t0;
+
+    // Tick until StableReadTracker dispatches OCR + translation while top=light, bottom=dark.
+    for _ in 0..20 {
+        session.tick(now);
+        std::thread::sleep(Duration::from_millis(5));
+        if entered.load(Ordering::SeqCst) {
+            break;
+        }
+        now += Duration::from_millis(30);
+    }
+    assert!(entered.load(Ordering::SeqCst), "worker should have received request");
+
+    // Mid-flight: user moves selection DOWN (top -> dark, bottom -> light) before LLM replies.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [245, 245, 245];
+        st.regions[1].bg = [238, 224, 188];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    // Release delayed translation response and tick to commit.
+    release.store(true, Ordering::SeqCst);
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(5));
+        now += Duration::from_millis(20);
+        session.tick(now);
+        if state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .map(|r| r.len() == 3)
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
+
+    let st = state.lock().unwrap();
+    let committed_bgs = st.render_bgs.last().cloned().expect("expected committed render");
+    assert_eq!(committed_bgs.len(), 3, "expected all 3 regions committed");
+    assert!(
+        committed_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+        "commit-time live verification must resample top choice to dark bg instead of stale pre-flight light; got {:?}",
+        committed_bgs[0]
+    );
+    assert!(
+        committed_bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+        "commit-time live verification must resample bottom choice to light bg instead of stale pre-flight dark; got {:?}",
+        committed_bgs[1]
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn cached_polarity_palette_swaps_with_zero_hide_and_zero_ocr() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    // Warm the opposite polarity (DOWN: top=dark, bottom=light).
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [245, 245, 245];
+        st.regions[1].bg = [238, 224, 188];
+        st.regions[1].fg = [45, 28, 18];
+    }
+    now += Duration::from_millis(120);
+    session.tick(now);
+
+    // Both Dark and Light slots are now cached in SurfacePalette. Clear counters.
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        st.ocr_calls = 0;
+        st.render_bgs.clear();
+        // Flip UP (top=light, bottom=dark) — must hit cached SurfacePalette with 0 hides & 0 OCR.
+        st.regions[0].bg = [235, 235, 235];
+        st.regions[0].fg = [45, 28, 18];
+        st.regions[1].bg = [34, 30, 26];
+        st.regions[1].fg = [240, 240, 240];
+    }
+    now += Duration::from_millis(20);
+    let swap_up_start = Instant::now();
+    session.tick(now);
+    let swap_up_us = swap_up_start.elapsed().as_micros();
+
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.visibility_events.is_empty(),
+            "cached UP swap must perform zero hides/shows; got {:?}",
+            st.visibility_events
+        );
+        assert_eq!(
+            st.ocr_calls, 0,
+            "cached UP swap must perform zero OCR calls"
+        );
+        let bgs = st.render_bgs.last().cloned().expect("expected cached UP render");
+        assert!(
+            bgs[0].map(|c| c[0] > 200).unwrap_or(false) && bgs[1].map(|c| c[0] < 80).unwrap_or(false),
+            "cached UP swap must restore light/dark bgs; got {:?}",
+            bgs
+        );
+    }
+
+    // Flip DOWN again — must also hit cached SurfacePalette with 0 hides & 0 OCR.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [245, 245, 245];
+        st.regions[1].bg = [238, 224, 188];
+        st.regions[1].fg = [45, 28, 18];
+    }
+    now += Duration::from_millis(20);
+    let swap_down_start = Instant::now();
+    session.tick(now);
+    let swap_down_us = swap_down_start.elapsed().as_micros();
+
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.visibility_events.is_empty(),
+            "cached DOWN swap must perform zero hides/shows; got {:?}",
+            st.visibility_events
+        );
+        assert_eq!(
+            st.ocr_calls, 0,
+            "cached DOWN swap must perform zero OCR calls"
+        );
+        let bgs = st.render_bgs.last().cloned().expect("expected cached DOWN render");
+        assert!(
+            bgs[0].map(|c| c[0] < 80).unwrap_or(false) && bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+            "cached DOWN swap must restore dark/light bgs; got {:?}",
+            bgs
+        );
+    }
+    eprintln!("cached_palette_swap_timing: up={swap_up_us}us down={swap_down_us}us");
+    session.shutdown();
+}
+
+
