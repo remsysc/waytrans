@@ -3,9 +3,10 @@ use std::time::Instant;
 use waytrans_core::diff::compute_image_signature;
 use waytrans_core::settle::{PixelSettleGate, SettleDecision, StaticHudFilter};
 use waytrans_core::text_pipe::{
-    dialogue_to_anchored_blocks, TextPipeEvent, TextPipeNormalizer,
+    dialogue_to_anchored_blocks, parse_pipe_payload, split_speaker_and_dialogue, TextPipeEvent,
+    TextPipeNormalizer,
 };
-use waytrans_core::types::{DialogueBlock, Frame, OcrLine};
+use waytrans_core::types::{DialogueBlock, Frame, OcrLine, Rect};
 use waytrans_core::vn_layout::{VnLayoutTracker, VnSceneArchetype};
 
 fn make_block(text: &str, left: i32, top: i32, width: i32, height: i32) -> DialogueBlock {
@@ -92,6 +93,31 @@ fn adv_typewriter_settle_gate_runs_ocr_once_per_line_with_tight_dirty_rect() {
 }
 
 #[test]
+fn settle_gate_forces_ocr_when_animation_never_settles() {
+    let mut gate = PixelSettleGate::new(2, 12, 4, 24).with_max_mutating_frames(8);
+    let w = 1280;
+    let h = 720;
+
+    let mut first = true;
+    let mut run_ocr_count = 0usize;
+    for i in 0..40u32 {
+        let frame = render_vn_frame(w, h, (i % 5 + 1) as usize);
+        let sig = compute_image_signature(&frame, &[]);
+        let decision = gate.observe(sig, w, h);
+        if matches!(decision, SettleDecision::RunOcr { .. }) {
+            if !first {
+                run_ocr_count += 1;
+            }
+            first = false;
+        }
+    }
+    assert!(
+        run_ocr_count >= 1,
+        "continuous animation must still trigger OCR via the max_mutating_frames cap"
+    );
+}
+
+#[test]
 fn static_hud_filter_suppresses_persistent_corner_ui_across_vn_scenes() {
     let mut filter = StaticHudFilter::new(3);
     let vw = 1280;
@@ -111,11 +137,41 @@ fn static_hud_filter_suppresses_persistent_corner_ui_across_vn_scenes() {
             make_block("AUTO SKIP LOG", 980, 670, 260, 26),
             make_block(line, 140, 560, 760, 44),
         ];
-        final_blocks = filter.filter_scene(scene, vw, vh);
+        final_blocks = filter.filter_scene(scene, vw, vh, (0, 0));
     }
 
     assert_eq!(final_blocks.len(), 1, "persistent HUD corner badges and toolbar must be suppressed");
     assert_eq!(final_blocks[0].combined_text, "気をつけて帰れよ");
+}
+
+#[test]
+fn static_hud_filter_never_suppresses_speaker_nameplate() {
+    let mut filter = StaticHudFilter::new(3);
+    let vw = 1920;
+    let vh = 1080;
+
+    for _ in 0..6 {
+        let scene = vec![
+            make_block("牧瀬紅莉栖", 140, 690, 220, 40),
+            make_block("明日は日曜だし、集合な", 140, 750, 900, 60),
+        ];
+        let out = filter.filter_scene(scene, vw, vh, (0, 0));
+        assert!(
+            out.iter().any(|b| b.combined_text == "牧瀬紅莉栖"),
+            "speaker nameplate above a dialogue body must never be suppressed"
+        );
+    }
+}
+
+#[test]
+fn static_hud_filter_uses_full_monitor_geometry_for_cropped_scan() {
+    let mut filter = StaticHudFilter::new(3);
+    let vw = 1920;
+    let vh = 1080;
+
+    let scene = vec![make_block("はい", 140, 40, 220, 40)];
+    let out = filter.filter_scene(scene, vw, vh, (0, 702));
+    assert_eq!(out.len(), 1, "middle-of-screen dialogue in a bottom-zone crop must be preserved");
 }
 
 #[test]
@@ -136,9 +192,11 @@ fn vn_layout_stabilizes_adv_anchor_and_splits_speaker_nameplate() {
             speaker,
             body,
             anchor_rect,
+            extra_blocks,
         } => {
             assert_eq!(speaker.expect("speaker").combined_text, "花村陽介");
             assert_eq!(body.combined_text, "明日は日曜だし、集合な");
+            assert!(extra_blocks.is_empty());
             anchor_rect
         }
         other => panic!("expected AdvDialogue, got {:?}", other),
@@ -158,6 +216,43 @@ fn vn_layout_stabilizes_adv_anchor_and_splits_speaker_nameplate() {
             assert_eq!(anchor_rect.left, first_anchor.left, "deadband must prevent horizontal jitter");
             assert_eq!(anchor_rect.top, first_anchor.top, "deadband must prevent vertical jump");
             assert!(anchor_rect.bottom >= 628, "anchor must expand smoothly for taller 2-line dialogue");
+        }
+        other => panic!("expected AdvDialogue, got {:?}", other),
+    }
+}
+
+#[test]
+fn vn_layout_anchor_shrinks_back_for_short_reply() {
+    let mut tracker = VnLayoutTracker::new(12);
+
+    match tracker.classify(
+        vec![
+            make_block("牧瀬紅莉栖", 140, 690, 220, 40),
+            make_block("ええ、理論上は間違いないわ。\nでも過去の観測結果を変えれば、\n現在の世界線にも影響が出るはずよ。", 140, 750, 1400, 150),
+        ],
+        1920,
+        1080,
+    ) {
+        VnSceneArchetype::AdvDialogue { anchor_rect, .. } => {
+            assert!(anchor_rect.bottom >= 900, "3-line dialogue body should be tall");
+        }
+        other => panic!("expected AdvDialogue, got {:?}", other),
+    }
+
+    match tracker.classify(
+        vec![
+            make_block("牧瀬紅莉栖", 140, 690, 220, 40),
+            make_block("「はい」", 140, 750, 500, 40),
+        ],
+        1920,
+        1080,
+    ) {
+        VnSceneArchetype::AdvDialogue { anchor_rect, .. } => {
+            assert!(
+                anchor_rect.bottom <= 800,
+                "anchor must shrink back to the short reply bounds, got {:?}",
+                anchor_rect
+            );
         }
         other => panic!("expected AdvDialogue, got {:?}", other),
     }
@@ -226,6 +321,88 @@ fn vn_layout_detects_choice_menu_and_nvl_incremental_paragraphs() {
 }
 
 #[test]
+fn vn_layout_slanted_stacked_choices_form_a_menu_not_a_giant_box() {
+    let mut tracker = VnLayoutTracker::new(12);
+
+    let scene = tracker.classify(
+        vec![
+            make_block("部屋で見てみる", 262, 108, 400, 30),
+            make_block("まだ戻らない", 180, 190, 340, 30),
+            make_block("マヨナカテレビを見てみようか", 200, 360, 720, 34),
+        ],
+        1920,
+        1080,
+    );
+
+    match scene {
+        VnSceneArchetype::ChoiceMenu { choices, .. } => {
+            assert_eq!(choices.len(), 3, "slanted/stepped Persona 4 choices must not be merged");
+        }
+        other => panic!("expected ChoiceMenu, got {:?}", other),
+    }
+}
+
+#[test]
+fn vn_layout_horizontal_choices_are_detected() {
+    let mut tracker = VnLayoutTracker::new(12);
+
+    let scene = tracker.classify(
+        vec![
+            make_block("はい", 300, 500, 220, 60),
+            make_block("いいえ", 800, 505, 220, 60),
+        ],
+        1280,
+        720,
+    );
+
+    match scene {
+        VnSceneArchetype::ChoiceMenu { choices, .. } => {
+            assert_eq!(choices.len(), 2);
+        }
+        other => panic!("expected ChoiceMenu for horizontal choices, got {:?}", other),
+    }
+}
+
+#[test]
+fn vn_layout_rejects_speaker_body_regardless_of_viewport_band() {
+    let mut tracker = VnLayoutTracker::new(12);
+
+    let scene = tracker.classify(
+        vec![
+            make_block("花村陽介", 140, 60, 140, 32),
+            make_block("明日は日曜だし、集合な", 140, 110, 520, 38),
+        ],
+        1280,
+        720,
+    );
+
+    match scene {
+        VnSceneArchetype::AdvDialogue { .. } => {}
+        other => panic!("speaker+body header must not be misread as a choice menu, got {:?}", other),
+    }
+}
+
+#[test]
+fn vn_layout_nvl_requires_substantial_paragraphs() {
+    let mut tracker = VnLayoutTracker::new(12);
+
+    let corner_hud = tracker.classify(
+        vec![
+            make_block("4/15 晴", 24, 18, 120, 28),
+            make_block("明日は日曜だし、集合な", 140, 780, 900, 60),
+        ],
+        1920,
+        1080,
+    );
+    match corner_hud {
+        VnSceneArchetype::NvlPage { .. } => {
+            panic!("tiny corner HUD badge + bottom ADV box must not trigger NVL")
+        }
+        _ => {}
+    }
+}
+
+#[test]
 fn zero_ocr_text_pipe_ingests_agent_textractor_and_renpy_under_1ms() {
     let mut normalizer = TextPipeNormalizer::default();
     let start = Instant::now();
@@ -266,12 +443,88 @@ fn zero_ocr_text_pipe_ingests_agent_textractor_and_renpy_under_1ms() {
 }
 
 #[test]
+fn text_pipe_repeated_short_lines_are_not_dropped() {
+    let mut normalizer = TextPipeNormalizer::new(true);
+
+    assert!(matches!(
+        normalizer.ingest("「はい」"),
+        TextPipeEvent::Dialogue(_)
+    ));
+    assert!(matches!(
+        normalizer.ingest("「……っ」"),
+        TextPipeEvent::Dialogue(_)
+    ));
+    assert!(
+        matches!(
+            normalizer.ingest("「はい」"),
+            TextPipeEvent::Dialogue(_)
+        ),
+        "a repeated line separated by another line must never be deduped away"
+    );
+    assert!(matches!(
+        normalizer.ingest("「はい」"),
+        TextPipeEvent::IgnoredDuplicate
+    ));
+}
+
+#[test]
+fn text_pipe_does_not_split_narration_quotes_or_timestamps() {
+    assert_eq!(
+        split_speaker_and_dialogue("彼女は小さく「わかった」と言った。"),
+        (None, "彼女は小さく「わかった」と言った。".to_string())
+    );
+    assert_eq!(
+        split_speaker_and_dialogue("花村陽介「明日は日曜だし、集合な」"),
+        (Some("花村陽介".to_string()), "「明日は日曜だし、集合な」".to_string())
+    );
+    assert_eq!(
+        split_speaker_and_dialogue("時刻は12:30になった。"),
+        (None, "時刻は12:30になった。".to_string())
+    );
+    assert_eq!(
+        split_speaker_and_dialogue("http://example.comを見た"),
+        (None, "http://example.comを見た".to_string())
+    );
+}
+
+#[test]
+fn text_pipe_parse_payload_accepts_integer_id_and_extra_keys() {
+    let (speaker, text, id) = parse_pipe_payload(r#"{"id":42,"name":"花村陽介","message":"こんにちは"}"#);
+    assert_eq!(speaker.as_deref(), Some("花村陽介"));
+    assert_eq!(text, "こんにちは");
+    assert_eq!(id.as_deref(), Some("42"));
+
+    let (speaker, text, id) = parse_pipe_payload(r#"{"character":"雪子","original":"よろしく"}"#);
+    assert_eq!(speaker.as_deref(), Some("雪子"));
+    assert_eq!(text, "よろしく");
+    assert_eq!(id, None);
+}
+
+#[test]
+fn text_pipe_narrow_calibrated_box_does_not_panic() {
+    let incoming = waytrans_core::text_pipe::IncomingDialogue {
+        speaker: Some("花村陽介".to_string()),
+        text: "明日は日曜だし、集合な".to_string(),
+        raw: String::new(),
+        source_id: None,
+    };
+    let narrow = Rect::from_xywh(0, 0, 100, 40);
+    let blocks = dialogue_to_anchored_blocks(&incoming, 1920, 1080, Some(narrow));
+    assert_eq!(blocks.len(), 2);
+    assert!(
+        blocks[1].height() <= narrow.height(),
+        "body block must respect the calibrated box height, got {}",
+        blocks[1].height()
+    );
+}
+
+#[test]
 fn text_pipe_session_renders_without_ocr_or_blinking() {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
     use waytrans_core::live::{TextPipeSession, TranslationWorker};
-    use waytrans_core::types::{OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result};
+    use waytrans_core::types::{OverlayItem, OverlayRenderer, OverlayStyle, Result};
 
     #[derive(Default)]
     struct MockOverlay {
@@ -316,6 +569,7 @@ fn text_pipe_session_renders_without_ocr_or_blinking() {
     let mut session = TextPipeSession::with_worker(
         overlay,
         worker,
+        None,
         "ja",
         "en",
         OverlayStyle::Inplace,
@@ -341,5 +595,84 @@ fn text_pipe_session_renders_without_ocr_or_blinking() {
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0], vec!["EN:花村陽介", "EN:「明日は日曜だし、集合な」"]);
     assert!(vis.lock().unwrap().is_empty(), "TextPipeSession must never blink visibility");
+    session.shutdown();
+}
+
+#[test]
+fn text_pipe_session_redraws_on_style_change() {
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+    use waytrans_core::live::{TextPipeSession, TranslationWorker};
+    use waytrans_core::types::{OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result};
+
+    #[derive(Default)]
+    struct MockOverlay {
+        renders: Arc<Mutex<Vec<Vec<String>>>>,
+        styles: Arc<Mutex<Vec<OverlayStyle>>>,
+    }
+
+    impl OverlayRenderer for MockOverlay {
+        fn update_subtitles(
+            &mut self,
+            items: &mut [OverlayItem],
+            _source_obstacles: &[Rect],
+            style: OverlayStyle,
+            _scan_offset: (i32, i32),
+        ) -> Result<Vec<Rect>> {
+            let texts = items.iter().map(|i| i.trans.clone()).collect();
+            self.renders.lock().unwrap().push(texts);
+            self.styles.lock().unwrap().push(style);
+            Ok(Vec::new())
+        }
+
+        fn set_visible(&mut self, _visible: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    let renders = Arc::new(Mutex::new(Vec::new()));
+    let styles = Arc::new(Mutex::new(Vec::new()));
+    let overlay = MockOverlay {
+        renders: Arc::clone(&renders),
+        styles: Arc::clone(&styles),
+    };
+    let worker = TranslationWorker::spawn_with_fn(|req| {
+        req.context_blocks
+            .iter()
+            .map(|b| format!("EN:{}", b.combined_text))
+            .collect()
+    });
+
+    let mut session = TextPipeSession::with_worker(
+        overlay,
+        worker,
+        None,
+        "ja",
+        "en",
+        OverlayStyle::Inplace,
+        1920,
+        1080,
+        None,
+    );
+
+    assert!(session.ingest_raw(r#"{"sentence":"雪子「こんにちは」"}"#));
+    for _ in 0..40 {
+        if session.poll_render() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let before = renders.lock().unwrap().len();
+    session.set_style(OverlayStyle::Above);
+    let after = renders.lock().unwrap().len();
+    assert!(
+        after > before,
+        "set_style must re-render the last subtitle in the new style"
+    );
+    assert_eq!(*styles.lock().unwrap().last().unwrap(), OverlayStyle::Above);
     session.shutdown();
 }

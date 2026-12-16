@@ -431,6 +431,13 @@ fn stop_live() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn tool_available(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file()))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
 fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
     let appearance = match resolve_overlay_appearance(args) {
         Ok(a) => a,
@@ -454,6 +461,45 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
         CliInputMode::Clipboard => "clipboard (zero-OCR)",
         CliInputMode::Stdin => "stdin pipe (zero-OCR)",
         CliInputMode::Vision => "vision",
+    };
+    info!("Live capture backend: text-pipe ({input_desc}, captures_own_overlay=false)");
+
+    let calibrated_box: Option<waytrans_core::Rect> = if args.region {
+        if let Err(e) = check_slurp_dependency() {
+            notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(pid_path);
+            return 1;
+        }
+        notify_fallback("Live Mode", "Select region to watch...", "waytrans");
+        match select_region_slurp("#a6e3a1", "#1e1e2e66") {
+            Ok(Some((rx, ry, rw, rh))) => {
+                if rw < 25 || rh < 15 {
+                    notify_fallback("Live Mode", "Selected region was too small.", "waytrans");
+                    let _ = fs::remove_file(pid_path);
+                    return 0;
+                }
+                let local_x = rx - _mon_x;
+                let local_y = ry - _mon_y;
+                Some(waytrans_core::Rect::from_xywh(
+                    local_x,
+                    local_y,
+                    rw as i32,
+                    rh as i32,
+                ))
+            }
+            Ok(None) => {
+                println!("Selection cancelled.");
+                let _ = fs::remove_file(pid_path);
+                return 0;
+            }
+            Err(e) => {
+                notify_fallback("Capture Error", &e.to_string(), "waytrans");
+                let _ = fs::remove_file(pid_path);
+                return 1;
+            }
+        }
+    } else {
+        None
     };
 
     let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
@@ -507,13 +553,23 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let reader_running = Arc::clone(&running);
+    let stdin_eof = Arc::new(AtomicBool::new(false));
     match args.input {
         CliInputMode::Clipboard => {
+            if !tool_available("wl-paste") {
+                notify_fallback(
+                    "Live Mode Error",
+                    "Missing required clipboard tool: wl-paste. Install it via your package manager.",
+                    "waytrans",
+                );
+                let _ = fs::remove_file(pid_path);
+                return 1;
+            }
             thread::spawn(move || {
                 let mut last = String::new();
                 while reader_running.load(Ordering::SeqCst) {
                     if let Ok(output) = std::process::Command::new("wl-paste")
-                        .args(["--no-newline", "--type", "text/plain"])
+                        .args(["--no-newline", "--type", "text"])
                         .output()
                     {
                         if output.status.success() {
@@ -531,6 +587,7 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
             });
         }
         CliInputMode::Stdin => {
+            let eof_flag = Arc::clone(&stdin_eof);
             thread::spawn(move || {
                 use std::io::BufRead;
                 let stdin = std::io::stdin();
@@ -544,6 +601,7 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
                         }
                     }
                 }
+                eof_flag.store(true, Ordering::SeqCst);
             });
         }
         CliInputMode::Vision => {}
@@ -557,7 +615,7 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
         style,
         mon_w,
         mon_h,
-        None,
+        calibrated_box,
     );
 
     while running.load(Ordering::SeqCst) {
@@ -578,6 +636,11 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
 
         while let Ok(payload) = rx.try_recv() {
             session.ingest_raw(&payload);
+        }
+        if matches!(args.input, CliInputMode::Stdin)
+            && stdin_eof.swap(false, Ordering::SeqCst)
+        {
+            info!("Text-pipe stdin reached EOF; keeping final subtitle until stopped");
         }
         session.poll_render();
         thread::sleep(Duration::from_millis(20));

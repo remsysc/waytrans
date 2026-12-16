@@ -19,7 +19,8 @@ use crate::tracking::{same_row_superset, StableReadTracker, StickySubtitle, Subt
 use crate::translator::{detect_block_roles_and_speakers, TranslatorService};
 use crate::types::{
     boxes_overlap, significant_overlap, BackgroundPatch, DialogueBlock, DialogueTurn, Frame,
-    OcrEngine, OverlayItem, OverlayRenderer, OverlayStyle, Rect, ScreenCapture, TextBlockStyle,
+    OcrEngine, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result as CoreResult,
+    ScreenCapture, TextBlockStyle,
 };
 use crate::vn_layout::{VnLayoutTracker, VnSceneArchetype};
 
@@ -352,7 +353,7 @@ impl SelfCaptureGuard {
             let Some(curr) = region_patch_signature(frame, tail_rect) else {
                 return false;
             };
-            has_significant_change(prev, &curr, 320, 18, 8)
+            has_significant_change(prev, &curr, 2000, 30, 12)
         })
     }
 
@@ -748,6 +749,7 @@ where
                 return true;
             }
         } else if self.state.resume() {
+            self.settle_gate.reset();
             let _ = self.overlay.set_visible(true);
             return true;
         }
@@ -759,12 +761,86 @@ where
             self.worker.cancel_below(self.state.scene_gen);
             self.sticky_subtitles.clear();
             self.last_raw_blocks.clear();
+            self.settle_gate.reset();
+            self.vn_layout.reset();
+            self.hud_filter.reset();
             if let Some(ref mut guard) = self.self_capture_guard {
                 guard.clear();
             }
             return true;
         }
         false
+    }
+
+    fn read_and_process_blocks(
+        &mut self,
+        frame: &Frame,
+        ocr_masks: &[Rect],
+    ) -> CoreResult<Vec<DialogueBlock>> {
+        let raw = read_blocks_from_frame(
+            &self.ocr,
+            frame,
+            &self.config.source_lang,
+            self.config.psm,
+            ocr_masks,
+            self.config.min_confidence,
+            self.config.min_line_confidence,
+        )?;
+        Ok(self.apply_scene_pipeline(raw, frame.width as i32, frame.height as i32))
+    }
+
+    fn apply_scene_pipeline(
+        &mut self,
+        raw_blocks: Vec<DialogueBlock>,
+        viewport_w: i32,
+        viewport_h: i32,
+    ) -> Vec<DialogueBlock> {
+        let mut blocks = raw_blocks;
+        if self.config.enable_static_hud_filter {
+            blocks = self.hud_filter.filter_scene(
+                blocks,
+                self.mon_w as i32,
+                self.mon_h as i32,
+                self.scan_offset,
+            );
+        }
+        if self.config.enable_vn_archetype_layout {
+            blocks = match self.vn_layout.classify(blocks, viewport_w, viewport_h) {
+                VnSceneArchetype::Empty => Vec::new(),
+                VnSceneArchetype::AdvDialogue {
+                    speaker,
+                    mut body,
+                    extra_blocks,
+                    anchor_rect,
+                } => {
+                    body.left = anchor_rect.left;
+                    body.top = anchor_rect.top;
+                    body.right = anchor_rect.right;
+                    body.bottom = anchor_rect.bottom;
+                    let mut out = Vec::with_capacity(2 + extra_blocks.len());
+                    if let Some(sp) = speaker {
+                        out.push(sp);
+                    }
+                    out.push(body);
+                    out.extend(extra_blocks);
+                    out
+                }
+                VnSceneArchetype::ChoiceMenu { mut choices, prompt } => {
+                    if let Some(p) = prompt {
+                        choices.push(p);
+                    }
+                    choices
+                }
+                VnSceneArchetype::NvlPage {
+                    mut pinned_blocks,
+                    new_blocks,
+                } => {
+                    pinned_blocks.extend(new_blocks);
+                    pinned_blocks
+                }
+            };
+        }
+        blocks
     }
 
     pub fn tick(&mut self, now: Instant) -> Duration {
@@ -879,7 +955,9 @@ where
                 {
                     SettleDecision::Mutating { .. } => {
                         self.state.last_img_sig = Some(img_sig);
-                        if !applied_async_translation {
+                        if self.state.must_scan(now) {
+                            frame_changed = true;
+                        } else if !applied_async_translation {
                             return Duration::from_millis(30).min(self.config.base_interval);
                         }
                     }
@@ -939,12 +1017,19 @@ where
                     && !self.sticky_subtitles.is_empty()
                 {
                     let eviction_peek_due = guard.is_eviction_peek_due(style, true, now);
-                    let all_borders_unchanged = self
+                    let borders_unchanged = self
                         .sticky_subtitles
                         .iter()
-                        .all(|s| guard.border_unchanged(&frame, s))
-                        && !guard.right_tail_changed(&frame, &self.sticky_subtitles);
+                        .all(|s| guard.border_unchanged(&frame, s));
+                    let tail_changed = guard.right_tail_changed(&frame, &self.sticky_subtitles);
+                    let all_borders_unchanged = borders_unchanged && !tail_changed;
                     if underlay_changed || !all_borders_unchanged || eviction_peek_due {
+                        eprintln!(
+                            "DEBUG-PEEK frame_changed={} underlay={} border_unchanged={} tail_changed={} eviction={} peek_due={}",
+                            frame_changed, underlay_changed, borders_unchanged, tail_changed,
+                            eviction_peek_due,
+                            guard.should_peek_inplace(style, true, now)
+                        );
                         if underlay_changed || guard.should_peek_inplace(style, true, now) {
                             guard.pending_border_peek = false;
                             guard.pending_eviction_peek = false;
@@ -980,15 +1065,7 @@ where
                 .map(|g| g.ocr_masks(style, &self.sticky_subtitles, hid_for_inplace))
                 .unwrap_or_default();
 
-            let mut raw_blocks = match read_blocks_from_frame(
-                &self.ocr,
-                &frame,
-                &self.config.source_lang,
-                self.config.psm,
-                &ocr_masks,
-                self.config.min_confidence,
-                self.config.min_line_confidence,
-            ) {
+            let mut raw_blocks = match self.read_and_process_blocks(&frame, &ocr_masks) {
                 Ok(b) => b,
                 Err(e) => {
                     if deferred_restore_visible {
@@ -998,54 +1075,6 @@ where
                     return self.state.next_poll_delay(self.config.base_interval);
                 }
             };
-            if self.config.enable_static_hud_filter {
-                raw_blocks = self.hud_filter.filter_scene(
-                    raw_blocks,
-                    frame.width as i32,
-                    frame.height as i32,
-                );
-            }
-            if self.config.enable_vn_archetype_layout {
-                raw_blocks = match self.vn_layout.classify(
-                    raw_blocks,
-                    frame.width as i32,
-                    frame.height as i32,
-                ) {
-                    VnSceneArchetype::Empty => Vec::new(),
-                    VnSceneArchetype::AdvDialogue {
-                        speaker,
-                        mut body,
-                        anchor_rect,
-                    } => {
-                        body.left = anchor_rect.left;
-                        body.top = anchor_rect.top;
-                        body.right = anchor_rect.right;
-                        body.bottom = anchor_rect.bottom;
-                        let mut out = Vec::with_capacity(2);
-                        if let Some(sp) = speaker {
-                            out.push(sp);
-                        }
-                        out.push(body);
-                        out
-                    }
-                    VnSceneArchetype::ChoiceMenu {
-                        mut choices,
-                        prompt,
-                    } => {
-                        if let Some(p) = prompt {
-                            choices.push(p);
-                        }
-                        choices
-                    }
-                    VnSceneArchetype::NvlPage {
-                        mut pinned_blocks,
-                        new_blocks,
-                    } => {
-                        pinned_blocks.extend(new_blocks);
-                        pinned_blocks
-                    }
-                };
-            }
 
             let (mut stable_blocks, mut p_scan) = self.tracker.update(&raw_blocks, |b| {
                 let txt = b.combined_text.trim();
@@ -1122,15 +1151,7 @@ where
                     if let Some(clean_frame) = clean_frame {
                         frame = clean_frame;
                         unmasked_scan = true;
-                        if let Ok(rb) = read_blocks_from_frame(
-                            &self.ocr,
-                            &frame,
-                            &self.config.source_lang,
-                            self.config.psm,
-                            &[],
-                            self.config.min_confidence,
-                            self.config.min_line_confidence,
-                        ) {
+                        if let Ok(rb) = self.read_and_process_blocks(&frame, &[]) {
                             raw_blocks = rb;
                             let (sb, p2) = self.tracker.update(&raw_blocks, |b| {
                                 let txt = b.combined_text.trim();
@@ -1416,6 +1437,7 @@ where
 pub struct TextPipeSession<R> {
     overlay: R,
     worker: TranslationWorker,
+    translator: Option<Arc<TranslatorService>>,
     normalizer: TextPipeNormalizer,
     source_lang: String,
     target_lang: String,
@@ -1426,6 +1448,7 @@ pub struct TextPipeSession<R> {
     scene_gen: u64,
     dialogue_history: Vec<DialogueTurn>,
     paused: bool,
+    last_resp: Option<TranslationResponse>,
 }
 
 impl<R: OverlayRenderer> TextPipeSession<R> {
@@ -1439,10 +1462,11 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
         mon_h: u32,
         calibrated_box: Option<Rect>,
     ) -> Self {
-        let worker = TranslationWorker::spawn(translator);
+        let worker = TranslationWorker::spawn(Arc::clone(&translator));
         Self::with_worker(
             overlay,
             worker,
+            Some(translator),
             source_lang,
             target_lang,
             style,
@@ -1455,6 +1479,7 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
     pub fn with_worker(
         overlay: R,
         worker: TranslationWorker,
+        translator: Option<Arc<TranslatorService>>,
         source_lang: impl Into<String>,
         target_lang: impl Into<String>,
         style: OverlayStyle,
@@ -1467,7 +1492,8 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
         Self {
             overlay,
             worker,
-            normalizer: TextPipeNormalizer::new(16, require_cjk),
+            translator,
+            normalizer: TextPipeNormalizer::new(require_cjk),
             source_lang: src,
             target_lang: target_lang.into(),
             style,
@@ -1477,6 +1503,7 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
             scene_gen: 0,
             dialogue_history: Vec::new(),
             paused: false,
+            last_resp: None,
         }
     }
 
@@ -1487,15 +1514,29 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
         self.paused = paused;
         if paused {
             self.scene_gen += 1;
+            self.worker.cancel_below(self.scene_gen);
             let _ = self
                 .overlay
                 .update_subtitles(&mut [], &[], self.style, (0, 0));
+        } else if let Some(ref resp) = self.last_resp {
+            let resp = resp.clone();
+            self.render_response(&resp);
         }
         true
     }
 
     pub fn set_style(&mut self, style: OverlayStyle) {
+        if self.style == style {
+            return;
+        }
         self.style = style;
+        if self.paused {
+            return;
+        }
+        if let Some(ref resp) = self.last_resp {
+            let resp = resp.clone();
+            self.render_response(&resp);
+        }
     }
 
     pub fn ingest_raw(&mut self, raw_payload: &str) -> bool {
@@ -1552,6 +1593,18 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
             &resp.translations,
             self.mon_h as i32,
         );
+        let any_failed = resp.translations.iter().any(|t| t.trim().is_empty());
+        let rendered = self.render_response(&resp);
+        self.last_resp = Some(resp);
+        if rendered && !any_failed {
+            if let Some(ref translator) = self.translator {
+                translator.save_persistent_cache();
+            }
+        }
+        rendered
+    }
+
+    fn render_response(&mut self, resp: &TranslationResponse) -> bool {
         let mut items = Vec::with_capacity(resp.new_blocks.len());
         let mut obstacles = Vec::with_capacity(resp.new_blocks.len());
         for (pending, tr) in resp.new_blocks.iter().zip(resp.translations.iter()) {
@@ -1565,7 +1618,7 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
                 self.mon_w as i32,
                 self.mon_h as i32,
                 (0, 0),
-                resp.style,
+                self.style,
             );
             obstacles.push(pending.block.rect());
             items.push(OverlayItem {
@@ -1588,8 +1641,8 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
         }
         let _ = self
             .overlay
-            .update_subtitles(&mut items, &obstacles, resp.style, (0, 0));
-        true
+            .update_subtitles(&mut items, &obstacles, self.style, (0, 0));
+        !items.is_empty()
     }
 
     pub fn shutdown(&mut self) {

@@ -196,40 +196,36 @@ fn find_horizontal_runs(
         if bright_total < min_cols {
             continue;
         }
-        let mut best_start = 0usize;
-        let mut best_end: isize = -1;
-        let mut cur_start: Option<usize> = None;
+        let mut seg_start: Option<usize> = None;
+        let mut seg_end: usize = 0;
         let mut gap = 0usize;
+
+        let finish = |start: usize, end: usize, runs: &mut Vec<(usize, usize, usize)>| {
+            let bright_cols = (start..=end).filter(|&gx| row[gx] > pixel_threshold).count();
+            if bright_cols >= min_cols {
+                runs.push((gy, start, end));
+            }
+        };
 
         for (gx, &val) in row.iter().enumerate() {
             if val > pixel_threshold {
-                if cur_start.is_none() {
-                    cur_start = Some(gx);
+                if seg_start.is_none() {
+                    seg_start = Some(gx);
                 }
-                let cur_end = gx as isize;
+                seg_end = gx;
                 gap = 0;
-                if let Some(cs) = cur_start {
-                    if (cur_end - cs as isize) > (best_end - best_start as isize) {
-                        best_start = cs;
-                        best_end = cur_end;
-                    }
-                }
-            } else if cur_start.is_some() {
+            } else if seg_start.is_some() {
                 gap += 1;
                 if gap > max_gap {
-                    cur_start = None;
+                    if let Some(start) = seg_start.take() {
+                        finish(start, seg_end, &mut runs);
+                    }
                     gap = 0;
                 }
             }
         }
-        if best_end >= best_start as isize {
-            let be = best_end as usize;
-            let bright_cols = (best_start..=be)
-                .filter(|&gx| row[gx] > pixel_threshold)
-                .count();
-            if bright_cols >= min_cols {
-                runs.push((gy, best_start, be));
-            }
+        if let Some(start) = seg_start {
+            finish(start, seg_end, &mut runs);
         }
     }
     runs
@@ -416,16 +412,18 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
     if !pill_rows.is_empty() {
         let mut bands: Vec<Vec<(usize, usize, usize)>> = Vec::new();
         for row in pill_rows {
-            if bands
-                .last()
-                .and_then(|band| band.last())
-                .map(|prev| row.0 > prev.0 + 2)
-                .unwrap_or(true)
-            {
-                bands.push(Vec::new());
+            let mut placed = false;
+            for band in bands.iter_mut() {
+                if let Some(prev) = band.last() {
+                    if row.0 <= prev.0 + 2 && row.1 <= prev.2 && prev.1 <= row.2 {
+                        band.push(row);
+                        placed = true;
+                        break;
+                    }
+                }
             }
-            if let Some(band) = bands.last_mut() {
-                band.push(row);
+            if !placed {
+                bands.push(vec![row]);
             }
         }
         for band in bands {

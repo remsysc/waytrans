@@ -717,9 +717,11 @@ pub fn detect_block_roles_and_speakers(
                 continue;
             }
             let gap = blocks[j].top - blocks[i].bottom;
+            let speaker_narrow = (blocks[i].width() as f64) < (blocks[j].width() as f64) * 0.55;
             if blocks[j].top > blocks[i].top
                 && (0..=max_vert_gap).contains(&gap)
                 && (blocks[j].left - blocks[i].left).abs() <= 120
+                && speaker_narrow
                 && (metas[j].text.chars().count() > char_len
                     || (blocks[j].width() as f64) > (blocks[i].width() as f64) * 1.3)
             {

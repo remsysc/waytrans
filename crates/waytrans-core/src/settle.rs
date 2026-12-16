@@ -14,6 +14,7 @@ pub enum SettleDecision {
 enum GateState {
     Idle,
     Mutating {
+        mutating_frames: u32,
         quiet_frames: u32,
         dirty_rect: Rect,
     },
@@ -24,6 +25,7 @@ pub struct PixelSettleGate {
     state: GateState,
     last_sig: Option<Vec<u8>>,
     required_quiet_frames: u32,
+    max_mutating_frames: u32,
     cell_delta: u8,
     min_changed_cells: usize,
     pad_px: i32,
@@ -46,10 +48,16 @@ impl PixelSettleGate {
             state: GateState::Idle,
             last_sig: None,
             required_quiet_frames: required_quiet_frames.max(1),
+            max_mutating_frames: 8,
             cell_delta,
             min_changed_cells: min_changed_cells.max(1),
             pad_px: pad_px.max(0),
         }
+    }
+
+    pub fn with_max_mutating_frames(mut self, frames: u32) -> Self {
+        self.max_mutating_frames = frames.max(1);
+        self
     }
 
     pub fn observe(&mut self, sig: Vec<u8>, frame_w: u32, frame_h: u32) -> SettleDecision {
@@ -72,18 +80,29 @@ impl PixelSettleGate {
 
         match (self.state, dirty) {
             (_, Some(new_dirty)) => {
-                let merged = match self.state {
-                    GateState::Mutating { dirty_rect, .. } => union_rect(dirty_rect, new_dirty),
-                    GateState::Idle => new_dirty,
+                let (mutating_frames, merged) = match self.state {
+                    GateState::Mutating {
+                        mutating_frames,
+                        dirty_rect,
+                        ..
+                    } => (mutating_frames + 1, union_rect(dirty_rect, new_dirty)),
+                    GateState::Idle => (1, new_dirty),
                 };
-                self.state = GateState::Mutating {
-                    quiet_frames: 0,
-                    dirty_rect: merged,
-                };
-                SettleDecision::Mutating { dirty_rect: merged }
+                if mutating_frames >= self.max_mutating_frames {
+                    self.state = GateState::Idle;
+                    SettleDecision::RunOcr { dirty_rect: merged }
+                } else {
+                    self.state = GateState::Mutating {
+                        mutating_frames,
+                        quiet_frames: 0,
+                        dirty_rect: merged,
+                    };
+                    SettleDecision::Mutating { dirty_rect: merged }
+                }
             }
             (
                 GateState::Mutating {
+                    mutating_frames,
                     quiet_frames,
                     dirty_rect,
                 },
@@ -95,6 +114,7 @@ impl PixelSettleGate {
                     SettleDecision::RunOcr { dirty_rect }
                 } else {
                     self.state = GateState::Mutating {
+                        mutating_frames,
                         quiet_frames: next_quiet,
                         dirty_rect,
                     };
@@ -194,10 +214,19 @@ impl HudKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct HudEntry {
+    count: u32,
+    absent: u32,
+}
+
+const MAX_ABSENT_GENERATIONS: u32 = 3;
+
 #[derive(Debug, Clone)]
 pub struct StaticHudFilter {
-    persistence_counts: HashMap<HudKey, u32>,
+    persistence_counts: HashMap<HudKey, HudEntry>,
     suppress_threshold: u32,
+    prev_dialogue_sig: Option<String>,
 }
 
 impl Default for StaticHudFilter {
@@ -211,6 +240,7 @@ impl StaticHudFilter {
         Self {
             persistence_counts: HashMap::new(),
             suppress_threshold: suppress_threshold.max(2),
+            prev_dialogue_sig: None,
         }
     }
 
@@ -219,55 +249,127 @@ impl StaticHudFilter {
         blocks: Vec<DialogueBlock>,
         viewport_w: i32,
         viewport_h: i32,
+        scan_offset: (i32, i32),
     ) -> Vec<DialogueBlock> {
-        let mut present_keys = Vec::with_capacity(blocks.len());
-        let mut has_changing_dialogue = false;
+        let dialogue_sig = dialogue_signature(&blocks, viewport_w, viewport_h, scan_offset);
+        let dialogue_changed = self.prev_dialogue_sig.as_deref() != Some(dialogue_sig.as_str());
 
+        let bodies: Vec<DialogueBlock> = blocks
+            .iter()
+            .filter(|b| {
+                b.combined_text.chars().count() > 14
+                    || b.width() >= (viewport_w as f32 * 0.3) as i32
+            })
+            .cloned()
+            .collect();
+
+        let mut present_keys: Vec<HudKey> = Vec::new();
         for block in &blocks {
+            if !is_hud_candidate(block, &bodies, viewport_w, viewport_h, scan_offset) {
+                continue;
+            }
             let key = HudKey::from_block(block);
-            let count = self.persistence_counts.get(&key).copied().unwrap_or(0);
-            if count == 0 {
-                has_changing_dialogue = true;
+            if dialogue_changed {
+                let entry = self.persistence_counts.entry(key.clone()).or_default();
+                entry.count = entry.count.saturating_add(1);
             }
             present_keys.push(key);
         }
 
-        if has_changing_dialogue {
-            for (block, key) in blocks.iter().zip(present_keys.iter()) {
-                if is_hud_candidate(block, viewport_w, viewport_h) {
-                    let entry = self.persistence_counts.entry(key.clone()).or_insert(0);
-                    *entry = entry.saturating_add(1);
-                }
+        let present_set: std::collections::HashSet<&HudKey> = present_keys.iter().collect();
+        for (key, entry) in self.persistence_counts.iter_mut() {
+            if present_set.contains(key) {
+                entry.absent = 0;
+            } else {
+                entry.absent += 1;
+            }
+        }
+        self.persistence_counts
+            .retain(|_, entry| entry.absent <= MAX_ABSENT_GENERATIONS);
+
+        let mut out = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            if !is_hud_candidate(&block, &bodies, viewport_w, viewport_h, scan_offset) {
+                out.push(block);
+                continue;
+            }
+            let key = HudKey::from_block(&block);
+            if self
+                .persistence_counts
+                .get(&key)
+                .map(|e| e.count)
+                .unwrap_or(0)
+                < self.suppress_threshold
+            {
+                out.push(block);
             }
         }
 
-        self.persistence_counts
-            .retain(|k, count| *count >= self.suppress_threshold || present_keys.contains(k));
+        self.prev_dialogue_sig = Some(dialogue_sig);
+        out
+    }
 
-        blocks
-            .into_iter()
-            .zip(present_keys)
-            .filter(|(block, key)| {
-                if !is_hud_candidate(block, viewport_w, viewport_h) {
-                    return true;
-                }
-                self.persistence_counts.get(key).copied().unwrap_or(0) < self.suppress_threshold
-            })
-            .map(|(block, _)| block)
-            .collect()
+    pub fn reset(&mut self) {
+        self.persistence_counts.clear();
+        self.prev_dialogue_sig = None;
     }
 }
 
-fn is_hud_candidate(block: &DialogueBlock, viewport_w: i32, viewport_h: i32) -> bool {
+fn dialogue_signature(
+    blocks: &[DialogueBlock],
+    viewport_w: i32,
+    viewport_h: i32,
+    scan_offset: (i32, i32),
+) -> String {
+    let mut texts: Vec<&str> = blocks
+        .iter()
+        .filter(|b| !positional_hud(b, viewport_w, viewport_h, scan_offset))
+        .map(|b| b.combined_text.trim())
+        .collect();
+    texts.sort_unstable();
+    texts.join("|")
+}
+
+fn positional_hud(
+    block: &DialogueBlock,
+    viewport_w: i32,
+    viewport_h: i32,
+    scan_offset: (i32, i32),
+) -> bool {
+    let abs_left = scan_offset.0 + block.left;
+    let abs_right = scan_offset.0 + block.right;
+    let abs_top = scan_offset.1 + block.top;
+    let abs_bottom = scan_offset.1 + block.bottom;
+    let in_top_strip = abs_bottom <= (viewport_h as f32 * 0.16) as i32;
+    let in_bottom_toolbar = abs_top >= (viewport_h as f32 * 0.90) as i32;
+    let in_side_corner = (abs_right <= (viewport_w as f32 * 0.25) as i32
+        || abs_left >= (viewport_w as f32 * 0.75) as i32)
+        && (abs_top <= (viewport_h as f32 * 0.25) as i32
+            || abs_bottom >= (viewport_h as f32 * 0.85) as i32);
+    in_top_strip || in_bottom_toolbar || in_side_corner
+}
+
+fn is_hud_candidate(
+    block: &DialogueBlock,
+    bodies: &[DialogueBlock],
+    viewport_w: i32,
+    viewport_h: i32,
+    scan_offset: (i32, i32),
+) -> bool {
     let char_count = block.combined_text.chars().count();
     if char_count > 14 {
         return false;
     }
-    let in_top_strip = block.bottom <= (viewport_h as f32 * 0.16) as i32;
-    let in_bottom_toolbar = block.top >= (viewport_h as f32 * 0.90) as i32;
-    let in_side_corner = (block.right <= (viewport_w as f32 * 0.25) as i32
-        || block.left >= (viewport_w as f32 * 0.75) as i32)
-        && (block.top <= (viewport_h as f32 * 0.25) as i32
-            || block.bottom >= (viewport_h as f32 * 0.85) as i32);
-    in_top_strip || in_bottom_toolbar || in_side_corner
+    if is_speaker_nameplate(block, bodies) {
+        return false;
+    }
+    positional_hud(block, viewport_w, viewport_h, scan_offset)
+}
+
+fn is_speaker_nameplate(block: &DialogueBlock, bodies: &[DialogueBlock]) -> bool {
+    bodies.iter().any(|body| {
+        let gap = body.top - block.bottom;
+        let h_overlap = block.right > body.left && block.left < body.right;
+        gap >= -8 && gap <= 40 && h_overlap
+    })
 }

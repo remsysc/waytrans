@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
+use waytrans_core::settle::StaticHudFilter;
+use waytrans_core::vn_layout::{VnLayoutTracker, VnSceneArchetype};
 use waytrans_core::{
     Frame, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result as CoreResult, ScreenCapture,
 };
@@ -318,3 +320,78 @@ fn real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay() 
     drop(st);
     session.shutdown();
 }
+
+fn fixture_dirs() -> Vec<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    vec![
+        manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests")
+            .join("fixtures"),
+        PathBuf::from("/home/rem/project/waytrans/tests/fixtures"),
+    ]
+}
+
+#[test]
+fn smart_vn_pipeline_never_merges_persona4_choices() {
+    let ocr = TesseractOcr::new(true, true);
+    if ocr.check_available().is_err() {
+        eprintln!("Skipping smart VN pipeline fixture test: libtesseract not available");
+        return;
+    }
+
+    let mut checked_choices = false;
+    let mut visited = 0usize;
+
+    for dir in fixture_dirs() {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("png") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_string_lossy().to_string();
+            let Ok(img) = image::open(&path) else { continue };
+            let rgb = img.to_rgb8();
+            let frame = Frame::new(rgb.width(), rgb.height(), rgb.into_raw());
+            let Ok(raw) = read_blocks_from_frame(&ocr, &frame, "ja", 11, &[], 30.0, 62.0) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+
+            let mut hud = StaticHudFilter::new(3);
+            let filtered = hud.filter_scene(raw, frame.width as i32, frame.height as i32, (0, 0));
+            let mut layout = VnLayoutTracker::new(12);
+            let archetype = layout.classify(filtered, frame.width as i32, frame.height as i32);
+            visited += 1;
+
+            if name == "choices_second_selected" {
+                checked_choices = true;
+                assert!(
+                    matches!(
+                        &archetype,
+                        VnSceneArchetype::ChoiceMenu { choices, .. } if choices.len() >= 2
+                    ),
+                    "choices_second_selected must classify as a choice menu, not a merged ADV block: {:?}",
+                    archetype
+                );
+            }
+        }
+    }
+
+    assert!(visited > 0, "expected at least one fixture to run through the VN pipeline");
+    if !checked_choices {
+        eprintln!("choices_second_selected.png not found in any fixture dir; skipping its assertion");
+    }
+}
+

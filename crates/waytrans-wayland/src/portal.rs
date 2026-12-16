@@ -129,6 +129,28 @@ pub fn compute_proportional_crop(
     }
 }
 
+pub fn compute_source_crop(
+    source_type: Option<SourceType>,
+    stream_w: u32,
+    stream_h: u32,
+    scan_rect: (i32, i32, u32, u32),
+    mon_rect: (i32, i32, u32, u32),
+) -> (CropRect, Option<(u32, u32)>) {
+    let covers_full_monitor = stream_w >= mon_rect.2 && stream_h >= mon_rect.3;
+    if source_type == Some(SourceType::WINDOW) && !covers_full_monitor {
+        let crop = CropRect {
+            x: 0,
+            y: 0,
+            width: stream_w,
+            height: stream_h,
+        };
+        (crop, None)
+    } else {
+        let crop = compute_proportional_crop(stream_w, stream_h, scan_rect, mon_rect);
+        (crop, Some((scan_rect.2, scan_rect.3)))
+    }
+}
+
 /// Convert a raw PipeWire video buffer into a packed RGB24 `Frame`, cropping to `crop`
 /// and optionally scaling to `target_size` when physical stream size differs from logical size.
 pub fn convert_and_crop_to_rgb24(
@@ -302,7 +324,7 @@ fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiati
             .map_err(|e| WaytransError::Capture(format!("Failed to create portal session: {e}")))?;
 
         let mut select_opts = SelectSourcesOptions::default()
-            .set_sources(SourceType::WINDOW)
+            .set_sources(SourceType::WINDOW | SourceType::MONITOR)
             .set_multiple(false)
             .set_cursor_mode(CursorMode::HIDDEN)
             .set_persist_mode(PersistMode::ExplicitlyRevoked);
@@ -352,6 +374,7 @@ fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiati
 struct StreamCallbackData {
     format: VideoInfoRaw,
     pixel_format: Option<PixelFormat>,
+    source_type: Option<SourceType>,
     scan_rect: (i32, i32, u32, u32),
     mon_rect: (i32, i32, u32, u32),
     shared: Arc<(Mutex<StreamSlot>, Condvar)>,
@@ -360,6 +383,7 @@ struct StreamCallbackData {
 fn run_pipewire_loop(
     fd: OwnedFd,
     node_id: u32,
+    source_type: Option<SourceType>,
     scan_rect: (i32, i32, u32, u32),
     mon_rect: (i32, i32, u32, u32),
     quit_rx: pw::channel::Receiver<()>,
@@ -390,6 +414,7 @@ fn run_pipewire_loop(
         let data = StreamCallbackData {
             format: VideoInfoRaw::default(),
             pixel_format: None,
+            source_type,
             scan_rect,
             mon_rect,
             shared: Arc::clone(&shared),
@@ -480,13 +505,13 @@ fn run_pipewire_loop(
                     return;
                 }
 
-                let crop = compute_proportional_crop(
+                let (crop, target_size) = compute_source_crop(
+                    user_data.source_type,
                     size.width,
                     size.height,
                     user_data.scan_rect,
                     user_data.mon_rect,
                 );
-                let target_size = Some((user_data.scan_rect.2, user_data.scan_rect.3));
                 match convert_and_crop_to_rgb24(
                     &raw[chunk_offset..end],
                     size.width,
@@ -682,13 +707,21 @@ impl PipeWirePortalCapture {
         let worker = thread::Builder::new()
             .name("waytrans-pipewire".into())
             .spawn(move || {
-                run_pipewire_loop(fd, node_id, scan_rect, mon_rect, quit_rx, thread_shared);
+                run_pipewire_loop(
+                    fd,
+                    node_id,
+                    source_type,
+                    scan_rect,
+                    mon_rect,
+                    quit_rx,
+                    thread_shared,
+                );
             })
             .map_err(|e| {
                 WaytransError::Capture(format!("Failed to spawn PipeWire thread: {e}"))
             })?;
 
-        let capture = Self {
+        let mut capture = Self {
             scan_x,
             scan_y,
             scan_w,
@@ -705,9 +738,24 @@ impl PipeWirePortalCapture {
         };
 
         capture.wait_for_frame(FIRST_FRAME_TIMEOUT)?;
+
+        if source_type == Some(SourceType::WINDOW) {
+            let (lock, _) = &*capture.shared;
+            let native_size = lock
+                .lock()
+                .ok()
+                .and_then(|slot| slot.latest_frame.as_ref().map(|f| (f.width, f.height)));
+            if let Some((fw, fh)) = native_size {
+                if fw < capture.scan_w || fh < capture.scan_h {
+                    capture.scan_w = fw;
+                    capture.scan_h = fh;
+                }
+            }
+        }
+
         info!(
             "PipeWire portal capture connected (node={}, scan={}x{}, source_type={:?}, captures_own_overlay={})",
-            node_id, scan_w, scan_h, source_type, captures_own_overlay
+            node_id, capture.scan_w, capture.scan_h, source_type, captures_own_overlay
         );
         Ok(capture)
     }
@@ -923,6 +971,41 @@ mod tests {
         assert!(portal_stream_captures_own_overlay(Some(SourceType::MONITOR)));
         assert!(portal_stream_captures_own_overlay(Some(SourceType::VIRTUAL)));
         assert!(portal_stream_captures_own_overlay(None));
+    }
+
+    #[test]
+    fn computes_window_and_monitor_source_crop_scale() {
+        let mon = (0, 0, 1920u32, 1080u32);
+
+        let (crop, target) = compute_source_crop(
+            Some(SourceType::MONITOR),
+            3840,
+            2160,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(crop, CropRect { x: 0, y: 0, width: 3840, height: 2160 });
+        assert_eq!(target, Some((1920, 1080)));
+
+        let (crop, target) = compute_source_crop(
+            Some(SourceType::WINDOW),
+            1920,
+            1080,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(crop, CropRect { x: 0, y: 0, width: 1920, height: 1080 });
+        assert_eq!(target, Some((1920, 1080)));
+
+        let (crop, target) = compute_source_crop(
+            Some(SourceType::WINDOW),
+            960,
+            540,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(crop, CropRect { x: 0, y: 0, width: 960, height: 540 });
+        assert_eq!(target, None);
     }
 
     #[test]

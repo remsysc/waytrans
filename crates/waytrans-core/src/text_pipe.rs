@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use serde::Deserialize;
 
 use crate::types::{DialogueBlock, OcrLine, Rect};
@@ -23,28 +21,32 @@ pub enum TextPipeEvent {
 struct HookJsonPayload {
     sentence: Option<String>,
     text: Option<String>,
+    content: Option<String>,
+    message: Option<String>,
+    line: Option<String>,
+    original: Option<String>,
     speaker: Option<String>,
-    id: Option<String>,
+    name: Option<String>,
+    character: Option<String>,
+    id: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
 pub struct TextPipeNormalizer {
-    recent: VecDeque<String>,
-    history_cap: usize,
+    last_key: Option<String>,
     require_cjk: bool,
 }
 
 impl Default for TextPipeNormalizer {
     fn default() -> Self {
-        Self::new(16, true)
+        Self::new(true)
     }
 }
 
 impl TextPipeNormalizer {
-    pub fn new(history_cap: usize, require_cjk: bool) -> Self {
+    pub fn new(require_cjk: bool) -> Self {
         Self {
-            recent: VecDeque::with_capacity(history_cap.max(1)),
-            history_cap: history_cap.max(1),
+            last_key: None,
             require_cjk,
         }
     }
@@ -80,13 +82,10 @@ impl TextPipeNormalizer {
             None => body.clone(),
         };
 
-        if self.recent.iter().any(|prev| prev == &dedup_key) {
+        if self.last_key.as_deref() == Some(dedup_key.as_str()) {
             return TextPipeEvent::IgnoredDuplicate;
         }
-        if self.recent.len() == self.history_cap {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(dedup_key);
+        self.last_key = Some(dedup_key);
 
         TextPipeEvent::Dialogue(IncomingDialogue {
             speaker: inferred_speaker,
@@ -97,15 +96,27 @@ impl TextPipeNormalizer {
     }
 
     pub fn clear_history(&mut self) {
-        self.recent.clear();
+        self.last_key = None;
     }
 }
 
 pub fn parse_pipe_payload(raw: &str) -> (Option<String>, String, Option<String>) {
     if raw.starts_with('{') {
         if let Ok(parsed) = serde_json::from_str::<HookJsonPayload>(raw) {
-            if let Some(text) = parsed.sentence.or(parsed.text) {
-                return (parsed.speaker, text, parsed.id);
+            let text = parsed
+                .sentence
+                .or(parsed.text)
+                .or(parsed.content)
+                .or(parsed.message)
+                .or(parsed.line)
+                .or(parsed.original);
+            if let Some(text) = text {
+                let speaker = parsed.speaker.or(parsed.name).or(parsed.character);
+                let id = parsed.id.map(|value| match value {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                });
+                return (speaker, text, id);
             }
         }
     }
@@ -165,8 +176,9 @@ pub fn split_speaker_and_dialogue(text: &str) -> (Option<String>, String) {
             let body = text[idx..].trim();
             if !prefix.is_empty()
                 && prefix.chars().count() <= 16
-                && !prefix.contains('。')
                 && !prefix.contains('\n')
+                && !contains_speaker_particle(prefix)
+                && body_ends_cleanly(body)
                 && !body.is_empty()
             {
                 return (Some(prefix.to_string()), body.to_string());
@@ -178,10 +190,21 @@ pub fn split_speaker_and_dialogue(text: &str) -> (Option<String>, String) {
         if let Some(idx) = text.find(sep) {
             let prefix = text[..idx].trim();
             let body = text[idx + sep.len_utf8()..].trim();
+            let looks_like_time = prefix
+                .chars()
+                .last()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false);
+            let looks_like_url = text.contains("://")
+                || prefix.starts_with("http")
+                || prefix.starts_with("https")
+                || prefix.starts_with("www");
             if !prefix.is_empty()
                 && prefix.chars().count() <= 16
                 && !prefix.contains('。')
                 && !prefix.contains('\n')
+                && !looks_like_time
+                && !looks_like_url
                 && !body.is_empty()
             {
                 return (Some(prefix.to_string()), body.to_string());
@@ -190,6 +213,25 @@ pub fn split_speaker_and_dialogue(text: &str) -> (Option<String>, String) {
     }
 
     (None, text.to_string())
+}
+
+fn contains_speaker_particle(prefix: &str) -> bool {
+    prefix.chars().any(|c| {
+        matches!(
+            c,
+            'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'も' | '、' | '。' | '！' | '？' | '!'
+        )
+    })
+}
+
+fn body_ends_cleanly(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.ends_with('」') {
+        return true;
+    }
+    trimmed
+        .trim_end_matches(['。', '！', '？', '!', '?', '…'])
+        .ends_with('」')
 }
 
 pub fn dialogue_to_anchored_blocks(
@@ -211,7 +253,8 @@ pub fn dialogue_to_anchored_blocks(
 
     if let Some(speaker) = &incoming.speaker {
         let sp_h = (line_h as f32 * 0.9).round() as i32;
-        let sp_w = ((speaker.chars().count() as i32) * sp_h).clamp(80, box_rect.width() / 2);
+        let raw_w = (speaker.chars().count() as i32) * sp_h;
+        let sp_w = raw_w.clamp(1, box_rect.width().max(1)).min(box_rect.width().max(1));
         let sp_top = (box_rect.top - sp_h - 6).max(0);
         let sp_line = OcrLine {
             text: speaker.clone(),
@@ -232,6 +275,13 @@ pub fn dialogue_to_anchored_blocks(
         });
     }
 
+    let text_chars = incoming.text.chars().count().max(1) as f32;
+    let estimated_lines = ((text_chars * line_h as f32 * 0.68) / box_rect.width().max(1) as f32)
+        .ceil()
+        .max(1.0) as i32;
+    let body_h = ((line_h as f32 * 1.22) * estimated_lines as f32).round() as i32;
+    let body_h = body_h.clamp(1, box_rect.height());
+
     let body_line = OcrLine {
         text: incoming.text.clone(),
         left: box_rect.left,
@@ -244,7 +294,7 @@ pub fn dialogue_to_anchored_blocks(
         left: box_rect.left,
         top: box_rect.top,
         right: box_rect.right,
-        bottom: box_rect.bottom,
+        bottom: (box_rect.top + body_h).min(box_rect.bottom),
         combined_text: incoming.text.clone(),
         avg_line_height: line_h,
         lines: vec![body_line],
