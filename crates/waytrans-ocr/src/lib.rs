@@ -1,3 +1,4 @@
+pub mod meiki;
 pub mod onnx;
 pub mod tesseract;
 
@@ -5,6 +6,7 @@ use std::path::PathBuf;
 
 use waytrans_core::{Frame, OcrEngine, OcrLine, Rect, Result};
 
+pub use meiki::{setup_meiki_models, MeikiModelPaths, MeikiOcr};
 pub use onnx::{setup_onnx_models, OnnxModelPaths, OnnxOcr};
 pub use tesseract::{setup_japanese_models, TesseractOcr};
 pub use waytrans_core::ocr::read_blocks_from_frame;
@@ -14,12 +16,14 @@ pub enum OcrBackendKind {
     #[default]
     Tesseract,
     Onnx,
+    Meiki,
 }
 
-/// Runtime-selectable OCR engine backing `--ocr-engine tesseract|onnx`.
+/// Runtime-selectable OCR engine backing `--ocr-engine tesseract|onnx|meiki`.
 pub enum DynamicOcr {
     Tesseract(TesseractOcr),
     Onnx(OnnxOcr),
+    Meiki(MeikiOcr),
 }
 
 impl DynamicOcr {
@@ -32,6 +36,7 @@ impl DynamicOcr {
         match kind {
             OcrBackendKind::Tesseract => Self::Tesseract(TesseractOcr::new(fast_mode, horizontal_only)),
             OcrBackendKind::Onnx => Self::Onnx(OnnxOcr::new(onnx_model_dir)),
+            OcrBackendKind::Meiki => Self::Meiki(MeikiOcr::new(onnx_model_dir)),
         }
     }
 
@@ -39,6 +44,7 @@ impl DynamicOcr {
         match self {
             Self::Tesseract(_) => "tesseract",
             Self::Onnx(_) => "onnx",
+            Self::Meiki(_) => "meiki",
         }
     }
 
@@ -46,6 +52,7 @@ impl DynamicOcr {
         match self {
             Self::Tesseract(t) => t.check_available(),
             Self::Onnx(o) => o.check_available().map(|_| ()),
+            Self::Meiki(m) => m.check_available().map(|_| ()),
         }
     }
 }
@@ -66,6 +73,9 @@ impl OcrEngine for DynamicOcr {
             }
             Self::Onnx(o) => {
                 o.read_lines(frame, mask_rects, lang, psm, min_confidence, min_line_confidence)
+            }
+            Self::Meiki(m) => {
+                m.read_lines(frame, mask_rects, lang, psm, min_confidence, min_line_confidence)
             }
         }
     }

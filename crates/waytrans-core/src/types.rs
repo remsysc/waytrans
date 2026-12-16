@@ -135,10 +135,22 @@ impl DialogueBlock {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OverlayStyle {
-    Inplace,
-    Above,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MaskMode {
+    #[default]
+    InkPatch,
+    OpaqueFill,
+    Ignore,
+}
+
+impl MaskMode {
+    pub fn from_role(role: &str) -> Self {
+        match role {
+            "choice" => Self::OpaqueFill,
+            "speaker" | "hud" => Self::Ignore,
+            _ => Self::InkPatch,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +255,7 @@ pub struct OverlayItem {
     pub bg_rgba: Option<[u8; 4]>,
     pub bg_gradient: Option<BackgroundGradient>,
     pub text_style: Option<TextBlockStyle>,
+    pub mask_mode: MaskMode,
 }
 
 /// Structured rolling turn for context-aware LLM translation.
@@ -274,7 +287,6 @@ pub trait OverlayRenderer: Send {
         &mut self,
         items: &mut [OverlayItem],
         source_obstacles: &[Rect],
-        style: OverlayStyle,
         scan_offset: (i32, i32),
     ) -> Result<Vec<Rect>>;
 

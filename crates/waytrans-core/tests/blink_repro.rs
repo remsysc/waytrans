@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::types::{
-    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result,
+    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
     ScreenCapture,
 };
 
@@ -166,7 +166,6 @@ impl OverlayRenderer for CompositingOverlay {
         &mut self,
         items: &mut [OverlayItem],
         _source_obstacles: &[Rect],
-        _style: OverlayStyle,
         scan_offset: (i32, i32),
     ) -> Result<Vec<Rect>> {
         let mut st = self.state.lock().unwrap();
@@ -287,7 +286,7 @@ fn spawn_session(
         },
         worker,
         None,
-        LiveSessionConfig::new("ja", "en", 11, OverlayStyle::Inplace, Duration::from_millis(150)),
+        LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150)),
         t0,
     )
 }

@@ -1382,49 +1382,22 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
     if prev.len() != curr.len() || prev.len() % 6 != 0 || covered.len() != prev.len() / 6 {
         return true;
     }
-    let (mut opaque_strong, mut transparent_strong, mut pos, mut neg) = (0, 0, 0, 0);
-    let (mut exact_lsb_pos, mut exact_lsb_neg) = (0, 0);
+    let (mut opaque_strong, mut transparent_strong) = (0, 0);
     for (i, (a, b)) in prev.chunks_exact(6).zip(curr.chunks_exact(6)).enumerate() {
         let mut d = 0;
-        let mut p = 0;
-        let mut n = 0;
         for c in 0..6 {
             let delta = b[c] as i16 - a[c] as i16;
             d = d.max(delta.unsigned_abs());
-            if delta >= 1 {
-                p += 1
-            } else if delta <= -1 {
-                n += 1
-            }
-        }
-        if d == 1 {
-            if p >= 2 {
-                exact_lsb_pos += 1;
-            }
-            if n >= 2 {
-                exact_lsb_neg += 1;
-            }
         }
         if covered[i] == 0 {
-            if d >= 18 {
+            if d >= 12 {
                 transparent_strong += 1
             }
-        } else {
-            if d >= 3 {
-                opaque_strong += 1
-            }
-            if p >= 2 {
-                pos += 1
-            }
-            if n >= 2 {
-                neg += 1
-            }
+        } else if d >= 1 {
+            opaque_strong += 1
         }
     }
-    opaque_strong >= 4
-        || transparent_strong >= 4
-        || pos.max(neg) >= 12
-        || exact_lsb_pos.max(exact_lsb_neg) >= 64
+    opaque_strong >= 8 || transparent_strong >= 8
 }
 
 pub fn sample_local_background_rgba(frame: &Frame, rect: Rect) -> Option<[u8; 4]> {

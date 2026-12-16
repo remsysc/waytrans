@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::translator::TranslatorService;
 use waytrans_core::types::{
-    Engine, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result,
+    Engine, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
     ScreenCapture,
 };
 
@@ -58,7 +58,6 @@ impl OverlayRenderer for NoopOverlay {
         &mut self,
         _items: &mut [OverlayItem],
         _source_obstacles: &[Rect],
-        _style: OverlayStyle,
         _scan_offset: (i32, i32),
     ) -> Result<Vec<Rect>> {
         Ok(Vec::new())
@@ -149,7 +148,6 @@ fn static_frame_idle_loop_skips_redundant_ocr_and_stays_low_cpu() {
         "ja",
         "en",
         6,
-        OverlayStyle::Inplace,
         Duration::from_millis(150),
     );
     let mut session = LiveSession::with_worker(

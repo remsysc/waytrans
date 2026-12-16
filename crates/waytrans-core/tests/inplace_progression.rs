@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::types::{
-    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result,
+    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
     ScreenCapture,
 };
 
@@ -173,7 +173,6 @@ impl OverlayRenderer for AlphaOverlay {
         &mut self,
         items: &mut [OverlayItem],
         _source_obstacles: &[Rect],
-        style: OverlayStyle,
         _scan_offset: (i32, i32),
     ) -> Result<Vec<Rect>> {
         let mut st = self.state.lock().unwrap();
@@ -185,15 +184,11 @@ impl OverlayRenderer for AlphaOverlay {
                 .map(|g| g.sample(0.5, 0.5))
                 .or_else(|| item.bg_rgba.map(|c| [c[0], c[1], c[2]]))
                 .unwrap_or([24, 26, 34]);
-            let alpha = if style == OverlayStyle::Inplace {
-                item.bg_rgba.map(|c| c[3]).unwrap_or(255)
-            } else {
-                0
-            };
+            let alpha = item.bg_rgba.map(|c| c[3]).unwrap_or(255);
             st.rendered_alphas.push(alpha);
             let w = item.actual_w.max(item.src_w) + st.overlay_extra_w;
             let r = Rect::from_xywh(item.pos_x, item.pos_y, w, item.est_height);
-            if style == OverlayStyle::Inplace && alpha > 0 {
+            if alpha > 0 {
                 rects.push((r, color, alpha));
                 masks.push(r);
             }
@@ -308,7 +303,6 @@ fn spawn_progression_session(
             "ja",
             "en",
             11,
-            OverlayStyle::Inplace,
             Duration::from_millis(120),
         ),
         t0,

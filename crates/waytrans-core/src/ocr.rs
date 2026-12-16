@@ -29,6 +29,11 @@ pub fn read_blocks_from_frame(
         min_line_confidence,
     )?;
 
+    eprintln!(
+        "DEBUG-OCR raw_lines={:?}",
+        lines.iter().map(|l| (l.text.clone(), l.conf)).collect::<Vec<_>>()
+    );
+
     let sl = source_lang.to_ascii_lowercase();
     let is_ja = matches!(sl.as_str(), "ja" | "jp" | "jpn");
 
@@ -44,6 +49,10 @@ pub fn read_blocks_from_frame(
     } else {
         blocks.retain(|b| is_valid_text_line(&b.combined_text, source_lang));
     }
+    eprintln!(
+        "DEBUG-OCR blocks={:?}",
+        blocks.iter().map(|b| b.combined_text.clone()).collect::<Vec<_>>()
+    );
     Ok(blocks)
 }
 

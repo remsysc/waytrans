@@ -129,6 +129,28 @@ pub fn compute_proportional_crop(
     }
 }
 
+pub fn compute_source_crop(
+    source_type: Option<SourceType>,
+    stream_w: u32,
+    stream_h: u32,
+    scan_rect: (i32, i32, u32, u32),
+    mon_rect: (i32, i32, u32, u32),
+) -> (CropRect, Option<(u32, u32)>) {
+    let covers_full_monitor = stream_w >= mon_rect.2 && stream_h >= mon_rect.3;
+    if source_type == Some(SourceType::WINDOW) && !covers_full_monitor {
+        let crop = CropRect {
+            x: 0,
+            y: 0,
+            width: stream_w,
+            height: stream_h,
+        };
+        (crop, None)
+    } else {
+        let crop = compute_proportional_crop(stream_w, stream_h, scan_rect, mon_rect);
+        (crop, Some((scan_rect.2, scan_rect.3)))
+    }
+}
+
 /// Convert a raw PipeWire video buffer into a packed RGB24 `Frame`, cropping to `crop`
 /// and optionally scaling to `target_size` when physical stream size differs from logical size.
 pub fn convert_and_crop_to_rgb24(
@@ -262,6 +284,31 @@ pub fn save_restore_token_to(path: &Path, token: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn clear_restore_token_at(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+pub fn negotiate_with_token_retry<T, F>(
+    restore_token_path: &Path,
+    mut attempt: F,
+) -> Result<T>
+where
+    F: FnMut(Option<&str>) -> Result<T>,
+{
+    let saved_token = load_restore_token_from(restore_token_path);
+    match attempt(saved_token.as_deref()) {
+        Ok(val) => Ok(val),
+        Err(err) if saved_token.is_some() => {
+            warn!(
+                "Portal SelectSources with restore token failed ({err}); clearing cached token and retrying"
+            );
+            clear_restore_token_at(restore_token_path);
+            attempt(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 struct StreamSlot {
     state: PortalStreamState,
     latest_frame: Option<Frame>,
@@ -290,7 +337,16 @@ pub fn portal_stream_captures_own_overlay(source_type: Option<SourceType>) -> bo
 }
 
 fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiation> {
-    let saved_token = load_restore_token_from(restore_token_path);
+    negotiate_with_token_retry(restore_token_path, |token| {
+        negotiate_portal_session_with_token(restore_token_path, token)
+    })
+}
+
+fn negotiate_portal_session_with_token(
+    restore_token_path: &Path,
+    saved_token: Option<&str>,
+) -> Result<PortalNegotiation> {
+    let token_owned = saved_token.map(str::to_string);
     futures_lite::future::block_on(async move {
         let proxy = Screencast::new()
             .await
@@ -306,7 +362,7 @@ fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiati
             .set_multiple(false)
             .set_cursor_mode(CursorMode::HIDDEN)
             .set_persist_mode(PersistMode::ExplicitlyRevoked);
-        if let Some(ref token) = saved_token {
+        if let Some(ref token) = token_owned {
             select_opts = select_opts.set_restore_token(token.as_str());
         }
 
@@ -352,6 +408,7 @@ fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiati
 struct StreamCallbackData {
     format: VideoInfoRaw,
     pixel_format: Option<PixelFormat>,
+    source_type: Option<SourceType>,
     scan_rect: (i32, i32, u32, u32),
     mon_rect: (i32, i32, u32, u32),
     shared: Arc<(Mutex<StreamSlot>, Condvar)>,
@@ -360,6 +417,7 @@ struct StreamCallbackData {
 fn run_pipewire_loop(
     fd: OwnedFd,
     node_id: u32,
+    source_type: Option<SourceType>,
     scan_rect: (i32, i32, u32, u32),
     mon_rect: (i32, i32, u32, u32),
     quit_rx: pw::channel::Receiver<()>,
@@ -390,6 +448,7 @@ fn run_pipewire_loop(
         let data = StreamCallbackData {
             format: VideoInfoRaw::default(),
             pixel_format: None,
+            source_type,
             scan_rect,
             mon_rect,
             shared: Arc::clone(&shared),
@@ -480,13 +539,13 @@ fn run_pipewire_loop(
                     return;
                 }
 
-                let crop = compute_proportional_crop(
+                let (crop, target_size) = compute_source_crop(
+                    user_data.source_type,
                     size.width,
                     size.height,
                     user_data.scan_rect,
                     user_data.mon_rect,
                 );
-                let target_size = Some((user_data.scan_rect.2, user_data.scan_rect.3));
                 match convert_and_crop_to_rgb24(
                     &raw[chunk_offset..end],
                     size.width,
@@ -685,7 +744,15 @@ impl PipeWirePortalCapture {
         let worker = thread::Builder::new()
             .name("waytrans-pipewire".into())
             .spawn(move || {
-                run_pipewire_loop(fd, node_id, scan_rect, mon_rect, quit_rx, thread_shared);
+                run_pipewire_loop(
+                    fd,
+                    node_id,
+                    source_type,
+                    scan_rect,
+                    mon_rect,
+                    quit_rx,
+                    thread_shared,
+                );
             })
             .map_err(|e| {
                 WaytransError::Capture(format!("Failed to spawn PipeWire thread: {e}"))
@@ -708,9 +775,10 @@ impl PipeWirePortalCapture {
         };
 
         capture.wait_for_frame(FIRST_FRAME_TIMEOUT)?;
+
         info!(
             "PipeWire portal capture connected (node={}, scan={}x{}, source_type={:?}, captures_own_overlay={})",
-            node_id, scan_w, scan_h, source_type, captures_own_overlay
+            node_id, capture.scan_w, capture.scan_h, source_type, captures_own_overlay
         );
         Ok(capture)
     }
@@ -929,6 +997,41 @@ mod tests {
     }
 
     #[test]
+    fn computes_window_and_monitor_source_crop_scale() {
+        let mon = (0, 0, 1920u32, 1080u32);
+
+        let (crop, target) = compute_source_crop(
+            Some(SourceType::MONITOR),
+            3840,
+            2160,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(crop, CropRect { x: 0, y: 0, width: 3840, height: 2160 });
+        assert_eq!(target, Some((1920, 1080)));
+
+        let (crop, target) = compute_source_crop(
+            Some(SourceType::WINDOW),
+            1920,
+            1080,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(crop, CropRect { x: 0, y: 0, width: 1920, height: 1080 });
+        assert_eq!(target, Some((1920, 1080)));
+
+        let (crop, target) = compute_source_crop(
+            Some(SourceType::WINDOW),
+            960,
+            540,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(crop, CropRect { x: 0, y: 0, width: 960, height: 540 });
+        assert_eq!(target, None);
+    }
+
+    #[test]
     fn wait_for_fresh_frame_blocks_until_frame_seq_advances() {
         let shared = Arc::new((Mutex::new(StreamSlot::new()), Condvar::new()));
         {
@@ -984,6 +1087,77 @@ mod tests {
             load_restore_token_from(&token_path).as_deref(),
             Some("token-abc-123")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computes_hidpi_window_crop_and_small_window_unscaled_crop() {
+        let mon = (0, 0, 1920u32, 1080u32);
+        let (crop, target) = compute_source_crop(
+            Some(SourceType::WINDOW),
+            3840,
+            2160,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(
+            crop,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160
+            }
+        );
+        assert_eq!(target, Some((1920, 1080)));
+
+        let (crop_small, target_small) = compute_source_crop(
+            Some(SourceType::WINDOW),
+            1280,
+            720,
+            (0, 0, 1920, 1080),
+            mon,
+        );
+        assert_eq!(
+            crop_small,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720
+            }
+        );
+        assert_eq!(target_small, None);
+    }
+
+    #[test]
+    fn revoked_restore_token_is_cleared_and_retried_tokenless() {
+        let dir = std::env::temp_dir().join(format!(
+            "waytrans-portal-retry-test-{}",
+            std::process::id()
+        ));
+        let token_path = dir.join("portal_restore_token");
+        let _ = fs::remove_dir_all(&dir);
+        save_restore_token_to(&token_path, "revoked-token").unwrap();
+
+        let mut seen_tokens: Vec<Option<String>> = Vec::new();
+        let result = negotiate_with_token_retry(&token_path, |tok| {
+            seen_tokens.push(tok.map(str::to_string));
+            if tok.is_some() {
+                Err(WaytransError::Capture("SelectSources failed".into()))
+            } else {
+                Ok("fresh-session")
+            }
+        })
+        .unwrap();
+
+        assert_eq!(result, "fresh-session");
+        assert_eq!(
+            seen_tokens,
+            vec![Some("revoked-token".to_string()), None]
+        );
+        assert_eq!(load_restore_token_from(&token_path), None);
 
         let _ = fs::remove_dir_all(&dir);
     }
