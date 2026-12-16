@@ -29,7 +29,7 @@ Preconditions:
 
 ## Gotchas
 
-- `TranslatorService` uses a `2048`-entry cache. Under `start-live` (`-V`), fallback logs `LLM translation unavailable/failed; falling back to Google Translate` in `live.log`; contextual Google fallback under `--engine openai` still stores entries under `openai:` keys. Verify both the absence of the fallback log line and that cached values match the mocked translation string.
+- `TranslatorService` uses a `2048`-entry cache. Under `start-live` (`-V`), fallback logs `LLM translation unavailable/failed; falling back to Google Translate` in `live.log`. Google fallback caches under `Engine::Google` (`google:` keys) rather than `openai:` keys so fallback never pollutes the `openai:` namespace; verify both the absence of the fallback log line and that cached values match the mocked translation string under `openai:` keys.
 - `control-waytrans.sh mock-llm` parses `Lines to translate (N):` to return an N-element `translations` array matching `parse_llm_json_array` strict length check.
-- `--stop-live` sends `SIGTERM` (terminating via the OS default disposition because `ctrlc` lacks the `termination` feature); send `SIGINT` if specifically exercising `LiveSession::shutdown()` during an active request.
-- If no Japanese text is visible on the active monitor, `requests.jsonl` stays empty and `translations.json` is not written.
+- `--stop-live` sends `SIGTERM`. Because `ctrlc` has the `termination` feature enabled, `SIGTERM` triggers the graceful shutdown path (`LiveSession::shutdown()`, `translator.save_persistent_cache()`, and `Live translation stopped cleanly` in `live.log`) once `ctrlc::set_handler` is registered after overlay font initialization; stopping immediately after `Live capture backend:` can still terminate before the handler registers.
+- If no Japanese text is visible on the active monitor, `requests.jsonl` stays empty; clean shutdown still persists an empty `{}` `translations.json` cache file.
