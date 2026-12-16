@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use waytrans_core::{Frame, OcrEngine, OcrLine, Rect, Result};
 
-pub use onnx::{OnnxModelPaths, OnnxOcr};
+pub use onnx::{setup_onnx_models, OnnxModelPaths, OnnxOcr};
 pub use tesseract::{setup_japanese_models, TesseractOcr};
 pub use waytrans_core::ocr::read_blocks_from_frame;
 

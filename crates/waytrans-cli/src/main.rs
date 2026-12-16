@@ -21,7 +21,9 @@ use waytrans_core::{
     load_appearance_config, AppearanceOverrides, ContrastMode, DialogueBlock, Engine, Frame,
     OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture,
 };
-use waytrans_ocr::{read_blocks_from_frame, setup_japanese_models, DynamicOcr, OcrBackendKind};
+use waytrans_ocr::{
+    read_blocks_from_frame, setup_japanese_models, setup_onnx_models, DynamicOcr, OcrBackendKind,
+};
 
 #[cfg(target_os = "linux")]
 use waytrans_wayland::{
@@ -301,7 +303,7 @@ struct Args {
     #[arg(long)]
     stop_live: bool,
 
-    /// Download high-accuracy Japanese OCR models into ~/.local/share/tessdata
+    /// Download OCR models for the selected --ocr-engine (Tesseract tessdata or ONNX det/rec/dict)
     #[arg(long)]
     setup_models: bool,
 
@@ -1132,7 +1134,11 @@ fn main() {
     }
 
     if args.setup_models {
-        if let Err(e) = setup_japanese_models() {
+        let result = match args.ocr_engine {
+            CliOcrEngine::Tesseract => setup_japanese_models(),
+            CliOcrEngine::Onnx => setup_onnx_models(args.onnx_model_dir.as_deref()).map(|_| ()),
+        };
+        if let Err(e) = result {
             eprintln!("Error setting up models: {e}");
             std::process::exit(1);
         }
@@ -1163,5 +1169,21 @@ mod tests {
         let grim_args =
             Args::try_parse_from(["waytrans", "--live", "--capture-backend", "grim"]).unwrap();
         assert_eq!(grim_args.capture_backend, CliCaptureBackend::Grim);
+    }
+
+    #[test]
+    fn parses_setup_models_with_onnx_engine_and_model_dir() {
+        let args = Args::try_parse_from([
+            "waytrans",
+            "--setup-models",
+            "--ocr-engine",
+            "onnx",
+            "--onnx-model-dir",
+            "/tmp/onnx-models",
+        ])
+        .unwrap();
+        assert!(args.setup_models);
+        assert_eq!(args.ocr_engine, CliOcrEngine::Onnx);
+        assert_eq!(args.onnx_model_dir, Some(PathBuf::from("/tmp/onnx-models")));
     }
 }
