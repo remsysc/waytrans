@@ -413,11 +413,17 @@ fn same_box_dialogue_progresses_immediately_with_single_underlay_peek() {
         let mut st = state.lock().unwrap();
         let hide_count = st.visibility_events.iter().filter(|&&v| !v).count();
         assert_eq!(
-            hide_count, 1,
-            "progression must use exactly one hide-capture-show peek: {:?}",
+            hide_count, 0,
+            "selective peek must progress dialogue without global hide-blinks: {:?}",
             st.visibility_events
         );
-        assert_eq!(st.visibility_events.last(), Some(&true));
+        assert!(
+            st.renders
+                .iter()
+                .all(|r| r.contains(&"Yosuke Hanamura".to_string())),
+            "unchanged speaker nameplate must stay visible during selective peek: {:?}",
+            st.renders
+        );
         st.renders.clear();
         st.visibility_events.clear();
     }
@@ -654,9 +660,16 @@ fn typewriter_same_box_progression_evicts_old_line_and_waits_for_complete_senten
     );
     assert_eq!(
         st.visibility_events.iter().filter(|&&v| !v).count(),
-        1,
-        "typewriter progression must use only one hide-peek: {:?}",
+        0,
+        "selective peek must progress typewriter dialogue without global hide-blinks: {:?}",
         st.visibility_events
+    );
+    assert!(
+        st.renders
+            .iter()
+            .all(|r| r.contains(&"Yosuke Hanamura".to_string())),
+        "unchanged speaker nameplate must remain rendered during selective peek: {:?}",
+        st.renders
     );
     drop(st);
     session.shutdown();
