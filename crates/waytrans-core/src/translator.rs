@@ -30,6 +30,14 @@ static JSON_EXTRACT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(\[[\s\S]*\]|\{[\s\S]*\})").expect("valid regex"));
 static LLM_LEADING_TAG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(?:\d+[.)]\s*|\[[^\]]{1,24}\]\s*)+").expect("valid regex"));
+static LEAKED_ROLE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)^(?:\.?\s*(?:choice|option|dialogue|speaker|prompt|line|lines|context|history|subtitle|text|translation)\s*[,:：\-—]\s*)+",
+    )
+    .expect("valid regex")
+});
+static LEADING_STRAY_PUNCT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[,;、，；]+\s*").expect("valid regex"));
 
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
@@ -233,18 +241,47 @@ pub fn clean_translated_text(text: &str) -> String {
 }
 
 fn strip_outer_quotes(s: &str) -> &str {
-    let t = s.trim();
-    let chars: Vec<char> = t.chars().collect();
-    if chars.len() >= 2
-        && matches!(chars[0], '"' | '“')
-        && matches!(chars[chars.len() - 1], '"' | '”')
-    {
-        let start = chars[0].len_utf8();
-        let end = t.len() - chars[chars.len() - 1].len_utf8();
-        t[start..end].trim()
-    } else {
-        t
+    let mut t = s.trim();
+    loop {
+        let chars: Vec<char> = t.chars().collect();
+        if chars.len() >= 2
+            && ((matches!(chars[0], '"' | '“') && matches!(chars[chars.len() - 1], '"' | '”'))
+                || (matches!(chars[0], '\'' | '‘') && matches!(chars[chars.len() - 1], '\'' | '’')))
+        {
+            let start = chars[0].len_utf8();
+            let end = t.len() - chars[chars.len() - 1].len_utf8();
+            t = t[start..end].trim();
+            continue;
+        }
+        // Strip a stray unmatched leading quote (e.g. "'Will something appear on the TV?")
+        // without touching internal apostrophes in contractions like "I'm".
+        if let Some(&first) = chars.first() {
+            if matches!(first, '"' | '“' | '”') {
+                let count = chars.iter().filter(|&&c| matches!(c, '"' | '“' | '”')).count();
+                if count % 2 == 1 {
+                    t = t[first.len_utf8()..].trim();
+                    continue;
+                }
+            } else if matches!(first, '\'' | '‘' | '’') {
+                let rest_has_closing = chars[1..].iter().any(|&c| matches!(c, '\'' | '’'));
+                if !rest_has_closing {
+                    t = t[first.len_utf8()..].trim();
+                    continue;
+                }
+            }
+        }
+        if let Some(&last) = chars.last() {
+            if matches!(last, '"' | '“' | '”') {
+                let count = chars.iter().filter(|&&c| matches!(c, '"' | '“' | '”')).count();
+                if count % 2 == 1 {
+                    t = t[..t.len() - last.len_utf8()].trim();
+                    continue;
+                }
+            }
+        }
+        break;
     }
+    t
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -708,41 +745,79 @@ fn is_cjk_lang(lang: &str) -> bool {
     l.starts_with("ja") || l.starts_with("jp") || l.starts_with("zh") || l.starts_with("ko")
 }
 
+pub fn sanitize_and_validate_translation(
+    raw: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    for _ in 0..3 {
+        let prev = s.clone();
+        s = LLM_LEADING_TAG_RE.replace(s.trim(), "").into_owned();
+        s = CONTEXT_PREFIX_RE.replace(s.trim(), "").into_owned();
+        s = LEAKED_ROLE_PREFIX_RE.replace(s.trim(), "").into_owned();
+        s = strip_outer_quotes(&s).to_string();
+        s = LEADING_STRAY_PUNCT_RE.replace(s.trim(), "").into_owned();
+        if s == prev {
+            break;
+        }
+    }
+    let cleaned = clean_translated_text(&s);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    for bad_tok in [
+        "items=",
+        "'role'",
+        "\"role\"",
+        "'glossary'",
+        "\"glossary\"",
+        "'speaker'",
+        "\"speaker\"",
+        "'dialogue'",
+        "\"dialogue\"",
+        "'history'",
+        "\"history\"",
+    ] {
+        if lower.contains(bad_tok) {
+            return None;
+        }
+    }
+    if is_cjk_lang(source_lang) && !is_cjk_lang(target_lang) {
+        let non_ws: Vec<char> = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
+        if !non_ws.is_empty() {
+            let cjk_cnt = non_ws.iter().filter(|&&c| is_cjk_char(c)).count();
+            if cjk_cnt >= 2 || (cjk_cnt as f64) / (non_ws.len() as f64) > 0.15 {
+                return None;
+            }
+        }
+    }
+    Some(cleaned)
+}
+
+fn parse_cache_key_langs(key: &str) -> (&str, &str) {
+    let mut parts = key.split(':');
+    let first = parts.next().unwrap_or("");
+    if matches!(first, "openai" | "gemini" | "google") {
+        let sl = parts.next().unwrap_or("");
+        let tl = parts.next().unwrap_or("");
+        (sl, tl)
+    } else {
+        let tl = parts.next().unwrap_or("");
+        (first, tl)
+    }
+}
+
 pub fn validate_llm_translations(
     out: &mut [String],
     source_lang: &str,
     target_lang: &str,
 ) -> bool {
-    let reject_cjk_echo = is_cjk_lang(source_lang) && !is_cjk_lang(target_lang);
     for item in out.iter_mut() {
-        let stripped = LLM_LEADING_TAG_RE.replace(item.trim(), "").into_owned();
-        let cleaned = clean_translated_text(strip_outer_quotes(&stripped));
-        if cleaned.is_empty() {
+        let Some(cleaned) = sanitize_and_validate_translation(item, source_lang, target_lang) else {
             return false;
-        }
-        let lower = cleaned.to_ascii_lowercase();
-        for bad_tok in [
-            "items=",
-            "'role'",
-            "\"role\"",
-            "'glossary'",
-            "\"glossary\"",
-            "'speaker'",
-            "\"speaker\"",
-        ] {
-            if lower.contains(bad_tok) {
-                return false;
-            }
-        }
-        if reject_cjk_echo {
-            let non_ws: Vec<char> = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
-            if !non_ws.is_empty() {
-                let cjk_cnt = non_ws.iter().filter(|&&c| is_cjk_char(c)).count();
-                if (cjk_cnt as f64) / (non_ws.len() as f64) > 0.35 {
-                    return false;
-                }
-            }
-        }
+        };
         *item = cleaned;
     }
     true
@@ -851,11 +926,21 @@ impl TranslatorService {
             return 0;
         };
         let mut count = 0usize;
+        let mut dropped_or_sanitized = false;
         for (k, v) in map {
-            if !v.is_empty() {
-                self.cache.set(k, v);
+            let (sl, tl) = parse_cache_key_langs(&k);
+            if let Some(cleaned) = sanitize_and_validate_translation(&v, sl, tl) {
+                if cleaned != v {
+                    dropped_or_sanitized = true;
+                }
+                self.cache.set(k, cleaned);
                 count += 1;
+            } else {
+                dropped_or_sanitized = true;
             }
+        }
+        if dropped_or_sanitized {
+            self.save_persistent_cache();
         }
         count
     }
@@ -887,6 +972,9 @@ impl TranslatorService {
         if cleaned.is_empty() || trans_txt.is_empty() {
             return;
         }
+        let Some(valid_trans) = sanitize_and_validate_translation(trans_txt, source_lang, target_lang) else {
+            return;
+        };
         let prefix = if engine == Engine::Google {
             String::new()
         } else {
@@ -895,28 +983,75 @@ impl TranslatorService {
         if let Some(sig) = scene_sig {
             self.cache.set(
                 format!("{prefix}{source_lang}:{target_lang}:ctx:{sig}:{cleaned}"),
-                trans_txt.to_string(),
+                valid_trans.clone(),
             );
         }
         if let Some(ck) = ctx_key {
             self.cache.set(
                 format!("{prefix}{source_lang}:{target_lang}:turn:{ck}:{cleaned}"),
-                trans_txt.to_string(),
+                valid_trans.clone(),
             );
         }
         let norm = normalize_cache_text(cleaned);
         if prefix.is_empty() || norm.chars().count() > 12 {
             self.cache.set(
                 format!("{prefix}{source_lang}:{target_lang}:{cleaned}"),
-                trans_txt.to_string(),
+                valid_trans.clone(),
             );
             if norm.chars().count() >= 4 {
                 self.cache.set(
                     format!("{prefix}{source_lang}:{target_lang}:norm:{norm}"),
-                    trans_txt.to_string(),
+                    valid_trans,
                 );
             }
         }
+    }
+
+    fn store_speaker_translation(
+        &self,
+        engine: Engine,
+        source_lang: &str,
+        target_lang: &str,
+        speaker_src: &str,
+        trans_txt: &str,
+    ) {
+        let norm = compact_cjk_ws(&normalize_cache_text(speaker_src));
+        if norm.is_empty() {
+            return;
+        }
+        let Some(valid_trans) = sanitize_and_validate_translation(trans_txt, source_lang, target_lang) else {
+            return;
+        };
+        let prefix = if engine == Engine::Google {
+            String::new()
+        } else {
+            format!("{}:", engine.as_str())
+        };
+        self.cache.set(
+            format!("{prefix}{source_lang}:{target_lang}:speaker:{norm}"),
+            valid_trans,
+        );
+    }
+
+    fn lookup_speaker_cached(
+        &self,
+        engine: Engine,
+        speaker_src: &str,
+        source_lang: &str,
+        target_lang: &str,
+    ) -> Option<String> {
+        let norm = compact_cjk_ws(&normalize_cache_text(speaker_src));
+        if norm.is_empty() {
+            return None;
+        }
+        let prefix = if engine == Engine::Google {
+            String::new()
+        } else {
+            format!("{}:", engine.as_str())
+        };
+        self.cache
+            .get(&format!("{prefix}{source_lang}:{target_lang}:speaker:{norm}"))
+            .and_then(|hit| sanitize_and_validate_translation(&hit, source_lang, target_lang))
     }
 
     fn lookup_cached(
@@ -941,6 +1076,7 @@ impl TranslatorService {
             if let Some(hit) = self
                 .cache
                 .get(&format!("{prefix}{source_lang}:{target_lang}:ctx:{sig}:{cleaned}"))
+                .and_then(|v| sanitize_and_validate_translation(&v, source_lang, target_lang))
             {
                 return Some(hit);
             }
@@ -949,6 +1085,7 @@ impl TranslatorService {
             if let Some(hit) = self
                 .cache
                 .get(&format!("{prefix}{source_lang}:{target_lang}:turn:{ck}:{cleaned}"))
+                .and_then(|v| sanitize_and_validate_translation(&v, source_lang, target_lang))
             {
                 return Some(hit);
             }
@@ -960,13 +1097,15 @@ impl TranslatorService {
         if let Some(hit) = self
             .cache
             .get(&format!("{prefix}{source_lang}:{target_lang}:{cleaned}"))
+            .and_then(|v| sanitize_and_validate_translation(&v, source_lang, target_lang))
         {
             return Some(hit);
         }
         if norm.chars().count() >= 4 {
             return self
                 .cache
-                .get(&format!("{prefix}{source_lang}:{target_lang}:norm:{norm}"));
+                .get(&format!("{prefix}{source_lang}:{target_lang}:norm:{norm}"))
+                .and_then(|v| sanitize_and_validate_translation(&v, source_lang, target_lang));
         }
         None
     }
@@ -1428,6 +1567,7 @@ impl TranslatorService {
             .join("|");
 
         if self.engine != Engine::Google {
+            let active_glossary = self.active_glossary();
             let last_turn_key = dialogue_history
                 .last()
                 .map(|t| format!("{}:{}", t.speaker, t.source))
@@ -1437,6 +1577,26 @@ impl TranslatorService {
             for (i, m) in metas.iter().enumerate() {
                 if m.text.is_empty() {
                     continue;
+                }
+                if let Some(exact) = pure_glossary_translation(
+                    &m.text,
+                    source_lang,
+                    target_lang,
+                    &active_glossary,
+                ) {
+                    llm_results[i] = exact;
+                    continue;
+                }
+                if m.role == "speaker" {
+                    if let Some(hit) = self.lookup_speaker_cached(
+                        self.engine,
+                        &m.text,
+                        source_lang,
+                        target_lang,
+                    ) {
+                        llm_results[i] = hit;
+                        continue;
+                    }
                 }
                 let turn_ctx = format!("{}|{}", m.speaker, last_turn_key);
                 if let Some(hit) = self.lookup_cached(
@@ -1455,16 +1615,19 @@ impl TranslatorService {
             if !missing_llm {
                 return llm_results;
             }
-            let active_glossary = self.active_glossary();
             if let Some(out) = self.translate_blocks_llm(&metas, dialogue_history, source_lang, target_lang) {
                 for (i, (m, tr)) in metas.iter().zip(out.into_iter()).enumerate() {
-                    let final_tr = pure_glossary_translation(
-                        &m.text,
-                        source_lang,
-                        target_lang,
-                        &active_glossary,
-                    )
-                    .unwrap_or(tr);
+                    let final_tr = if !llm_results[i].is_empty() && m.role == "speaker" {
+                        llm_results[i].clone()
+                    } else {
+                        pure_glossary_translation(
+                            &m.text,
+                            source_lang,
+                            target_lang,
+                            &active_glossary,
+                        )
+                        .unwrap_or(tr)
+                    };
                     if !final_tr.is_empty() {
                         let turn_ctx = format!("{}|{}", m.speaker, last_turn_key);
                         self.store_translation(
@@ -1476,6 +1639,15 @@ impl TranslatorService {
                             Some(&scene_sig),
                             Some(&turn_ctx),
                         );
+                        if m.role == "speaker" {
+                            self.store_speaker_translation(
+                                self.engine,
+                                source_lang,
+                                target_lang,
+                                &m.text,
+                                &final_tr,
+                            );
+                        }
                         llm_results[i] = final_tr;
                     }
                 }
@@ -1930,5 +2102,106 @@ mod tests {
                 .as_deref(),
             Some("Google fallback translation")
         );
+    }
+
+    #[test]
+    fn sanitizes_leaked_prefixes_unmatched_quotes_and_rejects_mixed_cjk_leaks() {
+        assert_eq!(
+            sanitize_and_validate_translation(
+                "'Will something appear on the TV?",
+                "ja",
+                "en"
+            )
+            .as_deref(),
+            Some("Will something appear on the TV?")
+        );
+        assert_eq!(
+            sanitize_and_validate_translation(".choice, still not back", "ja", "en").as_deref(),
+            Some("still not back")
+        );
+        assert_eq!(
+            sanitize_and_validate_translation("choice: person", "ja", "en").as_deref(),
+            Some("person")
+        );
+        assert_eq!(
+            sanitize_and_validate_translation(", still not back", "ja", "en").as_deref(),
+            Some("still not back")
+        );
+        assert_eq!(
+            sanitize_and_validate_translation("I'm ready.", "ja", "en").as_deref(),
+            Some("I'm ready.")
+        );
+        assert_eq!(
+            sanitize_and_validate_translation("...maybe.", "ja", "en").as_deref(),
+            Some("...maybe.")
+        );
+        assert!(sanitize_and_validate_translation(
+            "It also includes violent scenes and粗鲁的语言.",
+            "ja",
+            "en"
+        )
+        .is_none());
+        assert!(sanitize_and_validate_translation(
+            "items=[['role','dialogue','speaker','','text','マヨナカテレビ']]",
+            "ja",
+            "en"
+        )
+        .is_none());
+        assert!(sanitize_and_validate_translation("台詞2：堂島宅夜", "ja", "en").is_none());
+    }
+
+    #[test]
+    fn load_persistent_cache_purges_poisoned_entries_and_persists_speaker_consistency() {
+        let path = std::env::temp_dir().join(format!(
+            "waytrans-cache-heal-{}.json",
+            std::process::id()
+        ));
+        let poisoned = serde_json::json!({
+            "openai:ja:en:ctx:foo:マヨナカテレビを見てみようか": "items=[['role','dialogue','text','マヨナカテレビ']]",
+            "openai:ja:en:および暴力描写": "It also includes violent scenes and粗鲁的语言.",
+            "openai:ja:en:ctx:bar:、まだ戻らない": ".choice, still not back",
+            "openai:ja:en:ctx:baz:おはよう": "Good morning"
+        });
+        fs::write(&path, poisoned.to_string()).unwrap();
+
+        let mut svc = TranslatorService::new(Engine::OpenAi, None, Some("qwen2.5:7b".into()), None);
+        svc.cache_path = path.clone();
+        let loaded = svc.load_persistent_cache();
+        assert_eq!(loaded, 2, "poisoned prompt/CJK entries must be dropped on load");
+        assert!(svc
+            .lookup_cached(
+                Engine::OpenAi,
+                "マヨナカテレビを見てみようか",
+                "ja",
+                "en",
+                Some("foo"),
+                None
+            )
+            .is_none());
+        assert_eq!(
+            svc.lookup_cached(Engine::OpenAi, "、まだ戻らない", "ja", "en", Some("bar"), None)
+                .as_deref(),
+            Some("still not back")
+        );
+        assert_eq!(
+            svc.lookup_cached(Engine::OpenAi, "おはよう", "ja", "en", Some("baz"), None)
+                .as_deref(),
+            Some("Good morning")
+        );
+
+        let rewritten = fs::read_to_string(&path).unwrap();
+        assert!(
+            !rewritten.contains("items="),
+            "disk cache must self-heal when poisoned entries are dropped"
+        );
+
+        svc.store_speaker_translation(Engine::OpenAi, "ja", "en", "花村 陽介", "Yosuke Hanamura");
+        assert_eq!(
+            svc.lookup_speaker_cached(Engine::OpenAi, "花村陽介", "ja", "en")
+                .as_deref(),
+            Some("Yosuke Hanamura")
+        );
+
+        let _ = fs::remove_file(&path);
     }
 }

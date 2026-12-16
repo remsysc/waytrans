@@ -869,7 +869,7 @@ where
                         .iter()
                         .all(|s| guard.border_unchanged(&frame, s))
                         && !guard.right_tail_changed(&frame, &self.sticky_subtitles);
-                    if underlay_changed || !all_borders_unchanged {
+                    if underlay_changed || !all_borders_unchanged || deferred_peek_due {
                         if underlay_changed || guard.should_peek_inplace(style, true, now) {
                             guard.pending_border_peek = false;
                             attempted_inplace_peek = true;
@@ -887,8 +887,6 @@ where
                         } else {
                             guard.mark_border_changed();
                         }
-                    } else if deferred_peek_due {
-                        guard.pending_border_peek = false;
                     }
                 }
             }
@@ -1035,6 +1033,26 @@ where
             }
 
             self.sticky_subtitles = rec.surviving;
+            if unmasked_scan && !rec.refreshed_indices.is_empty() {
+                for &idx in &rec.refreshed_indices {
+                    if let Some(sub) = self.sticky_subtitles.get_mut(idx) {
+                        let sampled_style = sample_text_block_style(&frame, sub.src_rect);
+                        sub.bg_patch = sample_background_patch(&frame, sub.src_rect).map(Arc::new);
+                        sub.bg_rgba = sampled_style.map(|s| s.bg_rgba);
+                        sub.bg_gradient = sampled_style.and_then(|s| s.bg_gradient);
+                        sub.text_style = sampled_style;
+                        sub.border_sig = self
+                            .self_capture_guard
+                            .as_ref()
+                            .and_then(|g| g.border_sig_for_block(&frame, sub.src_rect, style));
+                    }
+                }
+            }
+            if rec.removed_any && !self.sticky_subtitles.is_empty() && !unmasked_scan {
+                if let Some(ref mut guard) = self.self_capture_guard {
+                    guard.mark_border_changed();
+                }
+            }
             if rec.removed_any
                 || (self.sticky_subtitles.is_empty()
                     && raw_blocks.is_empty()
@@ -1132,12 +1150,17 @@ where
             .sticky_subtitles
             .iter()
             .map(|s| {
+                let bg_tag = s
+                    .bg_rgba
+                    .map(|c| format!("{},{},{}", c[0] / 8, c[1] / 8, c[2] / 8))
+                    .unwrap_or_default();
                 format!(
-                    "{}@{},{}:{}",
+                    "{}@{},{}:{}:{}",
                     s.source_text,
                     s.pos_x / 8,
                     s.pos_y / 8,
-                    s.trans
+                    s.trans,
+                    bg_tag
                 )
             })
             .collect::<Vec<_>>()

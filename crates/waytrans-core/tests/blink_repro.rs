@@ -25,6 +25,7 @@ struct CompositorState {
     overlay_rects: Vec<Rect>,
     overlay_visible: bool,
     renders: Vec<Vec<String>>,
+    render_bgs: Vec<Vec<Option<[u8; 4]>>>,
     visibility_events: Vec<bool>,
     ocr_calls: usize,
 }
@@ -62,6 +63,7 @@ impl CompositorState {
             overlay_rects: Vec::new(),
             overlay_visible: true,
             renders: Vec::new(),
+            render_bgs: Vec::new(),
             visibility_events: Vec::new(),
             ocr_calls: 0,
         }
@@ -167,7 +169,9 @@ impl OverlayRenderer for CompositingOverlay {
     ) -> Result<Vec<Rect>> {
         let mut st = self.state.lock().unwrap();
         let texts: Vec<String> = items.iter().map(|i| i.trans.clone()).collect();
+        let bgs: Vec<Option<[u8; 4]>> = items.iter().map(|i| i.bg_rgba).collect();
         st.renders.push(texts);
+        st.render_bgs.push(bgs);
         let masks: Vec<Rect> = items
             .iter()
             .map(|i| {
@@ -604,4 +608,54 @@ fn real_scene_change_and_deferred_cooldown_clear_evict_promptly() {
         drop(st);
         session.shutdown();
     }
+}
+
+#[test]
+fn choice_highlight_toggle_resamples_bg_patch_and_redraws_same_text() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    let initial_bgs = state.lock().unwrap().render_bgs.last().cloned().unwrap();
+    assert_eq!(initial_bgs.len(), 2);
+    assert!(
+        initial_bgs[0].map(|c| c[0] > 200).unwrap_or(false),
+        "first choice should start with white highlight pill; got {:?}",
+        initial_bgs[0]
+    );
+    assert!(
+        initial_bgs[1].map(|c| c[0] < 80).unwrap_or(false),
+        "second choice should start with dark unselected pill; got {:?}",
+        initial_bgs[1]
+    );
+
+    // Move cursor down: swap highlight colors while keeping Japanese text identical.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    now += Duration::from_millis(620);
+    session.tick(now);
+    let updated_bgs = state.lock().unwrap().render_bgs.last().cloned().unwrap();
+    assert_eq!(updated_bgs.len(), 2);
+    assert!(
+        updated_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+        "first choice must resample dark bg after cursor moves away; got {:?}",
+        updated_bgs[0]
+    );
+    assert!(
+        updated_bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+        "second choice must resample light bg after cursor moves onto it; got {:?}",
+        updated_bgs[1]
+    );
+    session.shutdown();
 }
