@@ -385,6 +385,13 @@ pub fn parse_tesseract_tsv(
         text: Vec<String>,
     }
 
+    let sl = lang.to_ascii_lowercase();
+    let is_cjk = matches!(
+        sl.as_str(),
+        "ja" | "jp" | "jpn" | "zh" | "chi_sim" | "chi_tra"
+    );
+    let cjk_rescue_floor = (min_confidence * 0.5).clamp(15.0, 22.0);
+
     let mut lines: Vec<RawLine> = Vec::new();
     let mut curr: Option<RawLine> = None;
 
@@ -409,7 +416,11 @@ pub fn parse_tesseract_tsv(
                 if let Some(ref mut c) = curr {
                     let word = parts[11].trim();
                     let conf: f32 = parts[10].parse().unwrap_or(-1.0);
-                    if !word.is_empty() && conf >= min_confidence {
+                    let passes_word_conf = conf >= min_confidence
+                        || (is_cjk
+                            && conf >= cjk_rescue_floor
+                            && word.chars().any(is_cjk_char));
+                    if !word.is_empty() && passes_word_conf {
                         let w_left: i32 = parts[6].parse().unwrap_or(0);
                         let w_top: i32 = parts[7].parse().unwrap_or(0);
                         let w_width: i32 = parts[8].parse().unwrap_or(0);
@@ -433,12 +444,6 @@ pub fn parse_tesseract_tsv(
             lines.push(c);
         }
     }
-
-    let sl = lang.to_ascii_lowercase();
-    let is_cjk = matches!(
-        sl.as_str(),
-        "ja" | "jp" | "jpn" | "zh" | "chi_sim" | "chi_tra"
-    );
     let inv_scale = if coord_scale > 0.0 {
         1.0 / coord_scale
     } else {
@@ -487,10 +492,17 @@ pub fn parse_tesseract_tsv(
             }
 
             for seg in segments {
-                if !seg.iter().any(|(_, w)| w.chars().any(is_cjk_char)) {
+                let has_anchor_cjk = seg
+                    .iter()
+                    .any(|(b, w)| b.4 >= min_confidence && w.chars().any(is_cjk_char));
+                if !has_anchor_cjk {
                     continue;
                 }
-                let avg_conf = seg.iter().map(|(b, _)| b.4).sum::<f32>() / seg.len() as f32;
+                let (weighted_sum, total_chars) = seg.iter().fold((0.0f32, 0usize), |(s, n), (b, w)| {
+                    let chars = w.chars().count().max(1);
+                    (s + b.4 * chars as f32, n + chars)
+                });
+                let avg_conf = weighted_sum / total_chars.max(1) as f32;
                 if avg_conf < min_line_confidence {
                     continue;
                 }
@@ -750,17 +762,30 @@ impl OcrEngine for TesseractOcr {
             let mut refined_any = false;
 
             for block in &mut blocks {
-                if block.width() < 180 || block.height() < 20 {
+                if block.width() < 40 || block.height() < 14 {
                     continue;
                 }
-                let x0 = ((block.left as f64 * scale).floor() as i32 - 16)
+                let base_x0 = ((block.left as f64 * scale).floor() as i32 - 16)
                     .clamp(0, pre.width as i32 - 1) as u32;
                 let y0 = ((block.top as f64 * scale).floor() as i32 - 10)
                     .clamp(0, pre.height as i32 - 1) as u32;
-                let x1 = ((block.right as f64 * scale).ceil() as i32 + 16)
-                    .clamp(x0 as i32 + 1, pre.width as i32) as u32;
+                let base_x1 = ((block.right as f64 * scale).ceil() as i32 + 16)
+                    .clamp(base_x0 as i32 + 1, pre.width as i32) as u32;
                 let y1 = ((block.bottom as f64 * scale).ceil() as i32 + 10)
                     .clamp(y0 as i32 + 1, pre.height as i32) as u32;
+                let (x0, x1) = if block.lines.len() == 1 {
+                    expand_crop_horizontally_along_ink(
+                        &pre.pixels,
+                        pre.width,
+                        pre.height,
+                        base_x0,
+                        y0,
+                        base_x1,
+                        y1,
+                    )
+                } else {
+                    (base_x0, base_x1)
+                };
                 let cw = x1 - x0;
                 let ch = y1 - y0;
                 if cw < 32 || ch < 12 {
@@ -810,6 +835,87 @@ impl OcrEngine for TesseractOcr {
     }
 }
 
+/// Expand a PSM-6 refinement crop horizontally across adjacent glyph ink on the same row
+/// so leading or trailing characters dropped by sparse PSM-11 are included in the crop.
+fn expand_crop_horizontally_along_ink(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> (u32, u32) {
+    if w == 0 || h == 0 || x1 <= x0 || y1 <= y0 {
+        return (x0, x1);
+    }
+    let wu = w as usize;
+    let y_start = (y0 as usize).min(h as usize);
+    let y_end = (y1 as usize).min(h as usize);
+    let band_h = y_end.saturating_sub(y_start);
+    if band_h < 4 || pixels.len() < wu * h as usize {
+        return (x0, x1);
+    }
+    let max_dark_for_glyph = ((band_h * 85) / 100).max(3);
+    let col_has_glyph_ink = |x: u32| -> bool {
+        let xu = x as usize;
+        let mut dark = 0usize;
+        for y in y_start..y_end {
+            if pixels[y * wu + xu] < 128 {
+                dark += 1;
+            }
+        }
+        dark >= 2 && dark <= max_dark_for_glyph
+    };
+
+    let max_gap = ((band_h as f32 * 1.35) as u32).clamp(20, 56);
+    let max_reach = ((band_h as f32 * 8.0) as u32).clamp(140, 360);
+
+    let mut new_x0 = x0;
+    let mut last_ink_left = x0;
+    let mut gap = 0u32;
+    let left_limit = x0.saturating_sub(max_reach);
+    let mut x = x0;
+    while x > left_limit {
+        x -= 1;
+        if col_has_glyph_ink(x) {
+            last_ink_left = x;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > max_gap {
+                break;
+            }
+        }
+    }
+    if last_ink_left < x0 {
+        new_x0 = last_ink_left.saturating_sub(14);
+    }
+
+    let mut new_x1 = x1;
+    let mut last_ink_right = x1;
+    gap = 0;
+    let right_limit = (x1 + max_reach).min(w);
+    x = x1;
+    while x < right_limit {
+        if col_has_glyph_ink(x) {
+            last_ink_right = x + 1;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > max_gap {
+                break;
+            }
+        }
+        x += 1;
+    }
+    if last_ink_right > x1 {
+        new_x1 = (last_ink_right + 14).min(w);
+    }
+
+    (new_x0, new_x1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,5 +939,55 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         let rows = parse_tesseract_tsv(tsv_cols, "ja", 45.0, 62.0, 1.0, 0, 0);
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts, vec!["日本政府も注視", "焼き鳥屋の店主"]);
+    }
+
+    #[test]
+    fn preserves_borderline_leading_cjk_word_in_high_confidence_line() {
+        let tsv = "\
+level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext
+4\t1\t1\t1\t1\t0\t200\t300\t220\t26\t-1\t
+5\t1\t1\t1\t1\t1\t200\t300\t28\t26\t18\t雪
+5\t1\t1\t1\t1\t2\t230\t300\t28\t26\t22\t子
+5\t1\t1\t1\t1\t3\t260\t300\t26\t26\t86\tに
+5\t1\t1\t1\t1\t4\t290\t300\t130\t26\t93\t連絡する";
+        let rows = parse_tesseract_tsv(tsv, "ja", 30.0, 62.0, 1.0, 0, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "雪子に連絡する");
+        assert_eq!(rows[0].left, 200);
+        assert_eq!(rows[0].left + rows[0].width, 420);
+    }
+
+    #[test]
+    fn rejects_isolated_low_confidence_cjk_noise() {
+        let tsv = "\
+level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext
+4\t1\t1\t1\t1\t0\t200\t300\t56\t26\t-1\t
+5\t1\t1\t1\t1\t1\t200\t300\t28\t26\t18\t雪
+5\t1\t1\t1\t1\t2\t230\t300\t28\t26\t22\t子";
+        assert!(parse_tesseract_tsv(tsv, "ja", 30.0, 62.0, 1.0, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn expands_psm6_crop_horizontally_across_adjacent_glyph_ink() {
+        let (w, h) = (600u32, 80u32);
+        let mut pixels = vec![255u8; (w * h) as usize];
+        let mut draw_glyph = |gx: u32| {
+            for y in 26..50 {
+                for x in gx..(gx + 18) {
+                    pixels[(y * w + x) as usize] = 0;
+                }
+            }
+        };
+        draw_glyph(40);
+        draw_glyph(210);
+        draw_glyph(236);
+        draw_glyph(262);
+        draw_glyph(294);
+        draw_glyph(320);
+
+        let (nx0, nx1) = expand_crop_horizontally_along_ink(&pixels, w, h, 286, 20, 410, 56);
+        assert!(nx0 <= 210, "expanded left {nx0} must include dropped leading glyphs at x=210");
+        assert!(nx0 > 80, "expanded left {nx0} must not cross wide gutter into unrelated column");
+        assert_eq!(nx1, 410);
     }
 }
