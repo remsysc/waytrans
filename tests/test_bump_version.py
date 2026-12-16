@@ -54,7 +54,7 @@ class BumpVersionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bump_version.compute_next(stable, "release")
 
-    def test_updates_cargo_toml_and_changelog_and_prd(self) -> None:
+    def test_updates_cargo_toml_and_changelog(self) -> None:
         cargo = '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.0.0-alpha.2"\nedition = "2021"\n'
         self.assertEqual(bump_version.read_workspace_version(cargo), "1.0.0-alpha.2")
         updated_cargo = bump_version.update_cargo_toml_text(cargo, "1.0.0-alpha.3")
@@ -63,10 +63,6 @@ class BumpVersionTests(unittest.TestCase):
         changelog = "# Changelog\n\n## [Unreleased]\n\n- Added feature\n"
         updated_log = bump_version.update_changelog_text(changelog, "1.0.0-alpha.3", "2026-12-12")
         self.assertIn("## [Unreleased]\n\n## [1.0.0-alpha.3] - 2026-12-12", updated_log)
-
-        prd = "- **Status:** Active (aligned with Rust v2 workspace `1.0.0-alpha.2`)\n"
-        updated_prd = bump_version.update_prd_text(prd, "1.0.0-alpha.3")
-        self.assertIn("Rust v2 workspace `1.0.0-alpha.3`", updated_prd)
 
 
 if __name__ == "__main__":

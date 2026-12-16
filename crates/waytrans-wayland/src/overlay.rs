@@ -562,12 +562,22 @@ pub fn render_item_to_pixmap(
             if let Some(patch) = &item.bg_patch {
                 blit_background_patch(pixmap, patch, resolved.bg_rgba[3]);
             } else {
+                let (fx, fy, fw, fh) =
+                    if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+                        let x0 = item.x.max(surf.left + 1);
+                        let y0 = item.y.max(surf.top + 1);
+                        let x1 = (item.x + item.w).min(surf.right - 1).max(x0 + 1);
+                        let y1 = (item.y + item.h).min(surf.bottom - 1).max(y0 + 1);
+                        (x0, y0, x1 - x0, y1 - y0)
+                    } else {
+                        (item.x, item.y, item.w, item.h)
+                    };
                 fill_inplace_patch(
                     pixmap,
-                    item.x,
-                    item.y,
-                    item.w,
-                    item.h,
+                    fx,
+                    fy,
+                    fw,
+                    fh,
                     [
                         resolved.bg_rgba[0],
                         resolved.bg_rgba[1],
@@ -748,6 +758,17 @@ pub fn prepare_draw_items(
                 .max();
 
             let mut cover_left = (item.src_left_mon - cover_pad_x).max(4);
+            if let Some(ref patch) = item.bg_patch {
+                if patch.left < cover_left {
+                    let min_allowed = item
+                        .text_style
+                        .and_then(|s| s.surface_rect)
+                        .map(|sr| sr.left + 2)
+                        .unwrap_or(4)
+                        .max(4);
+                    cover_left = cover_left.min(patch.left.max(min_allowed));
+                }
+            }
             if let Some(lr) = prev_left_right {
                 cover_left = cover_left.max(lr + 2).min(item.src_left_mon.max(4));
             }
@@ -836,20 +857,26 @@ pub fn prepare_draw_items(
                         + pad_y * 2;
                     wrap_w = (natural_w + pad_x * 2).max(base_w).min(max_room);
                 }
-            } else if src_h as f32 <= font_px * 2.4 && inner_grow > inner_base {
-                let (_, natural_w, natural_h, lines) =
-                    measure_text(font_system, &item.trans, font_px, None, font_name);
-                let candidate_h = natural_h as i32 + pad_y * 2;
-                let single_line_h_slack = (font_px * 0.25).ceil() as i32;
-                let fits_max_h = max_allowed_h.map(|mh| candidate_h <= mh).unwrap_or(true);
-                if lines <= 1
-                    && natural_w as i32 <= inner_grow
-                    && fits_max_h
-                    && (base_h == 0 || candidate_h <= base_h + single_line_h_slack)
-                {
-                    wrapped_text = item.trans.clone();
-                    measured_h = candidate_h;
-                    wrap_w = (natural_w as i32 + pad_x * 2).max(base_w).min(col_limit);
+            } else if src_h as f32 <= font_px * 2.4 && !item.trans.contains('\n') {
+                let orig_font_px = font_px;
+                let min_single_line_px = (orig_font_px * 0.72).max(13.0);
+                let mut try_px = orig_font_px;
+                loop {
+                    let (_, natural_w, natural_h, lines) =
+                        measure_text(font_system, &item.trans, try_px, None, font_name);
+                    let candidate_h = natural_h as i32 + pad_y * 2;
+                    let fits_max_h = max_allowed_h.map(|mh| candidate_h <= mh).unwrap_or(true);
+                    if lines <= 1 && natural_w as i32 <= inner_grow && fits_max_h {
+                        font_px = try_px;
+                        wrapped_text = item.trans.clone();
+                        measured_h = candidate_h;
+                        wrap_w = (natural_w as i32 + pad_x * 2).max(base_w).min(col_limit);
+                        break;
+                    }
+                    if try_px <= min_single_line_px + 0.25 {
+                        break;
+                    }
+                    try_px = (try_px * 0.92).max(min_single_line_px);
                 }
             }
             if base_h > 0 && wrap_w == base_w {
@@ -1207,7 +1234,7 @@ impl WaylandLayerOverlay {
             let _ = event_queue.dispatch_pending(&mut app);
             let _ = conn.flush();
 
-            match rx.recv_timeout(Duration::from_millis(20)) {
+            match rx.recv_timeout(Duration::from_millis(4)) {
                 Ok(OverlayCmd::Render { items, ack }) => {
                     if app.current_items == items {
                         let _ = ack.send(());
@@ -2610,5 +2637,105 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn tight_choice_pill_keeps_short_translation_on_single_line_without_bleed() {
+        use waytrans_core::layout::compute_smart_placement;
+        use waytrans_core::types::DialogueBlock;
+
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+
+        let ocr_rect = Rect::from_xywh(80, 160, 210, 32);
+        let surface_rect = Rect::from_xywh(72, 156, 260, 40);
+        let text_style = Some(TextBlockStyle {
+            bg_rgba: [232, 232, 232, 255],
+            bg_gradient: None,
+            fg_rgb: Some([28, 28, 32]),
+            outline_rgba: None,
+            surface_rect: Some(surface_rect),
+            centered_in_surface: false,
+            busy_background: false,
+        });
+
+        let block = DialogueBlock {
+            left: ocr_rect.left,
+            top: ocr_rect.top,
+            right: ocr_rect.right,
+            bottom: ocr_rect.bottom,
+            combined_text: "まだ戻らない".to_string(),
+            lines: Vec::new(),
+            avg_line_height: ocr_rect.height(),
+        };
+        let translation = "He hasn't come back yet";
+        let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
+            &block,
+            translation,
+            640,
+            320,
+            (0, 0),
+            OverlayStyle::Inplace,
+        );
+        let mut item = OverlayItem {
+            bg_patch: None,
+            pos_x,
+            pos_y,
+            font_size,
+            max_width,
+            est_height,
+            actual_w: max_width,
+            trans: translation.to_string(),
+            src_left_mon: ocr_rect.left,
+            src_w: ocr_rect.width(),
+            src_top_mon: ocr_rect.top,
+            src_bottom_mon: ocr_rect.bottom,
+            bg_rgba: Some([232, 232, 232, 255]),
+            bg_gradient: None,
+            text_style,
+        };
+
+        let (prepared, _) = prepare_draw_items(
+            std::slice::from_mut(&mut item),
+            &[],
+            OverlayStyle::Inplace,
+            (0, 0),
+            640,
+            320,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        assert!(
+            prepared[0].h <= (ocr_rect.height() as f32 * 1.6).ceil() as i32,
+            "short choice translation must stay on a single line without wrapping; got h={} for src_h={}",
+            prepared[0].h,
+            ocr_rect.height()
+        );
+
+        let mut pixmap = Pixmap::new(640, 320).unwrap();
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            &prepared[0],
+            &appearance,
+        );
+        let data = pixmap.data();
+        // Verify zero gray backdrop bleed above or below surface_rect.
+        for x in 72usize..332usize {
+            let above_a = data[(152 * 640 + x) * 4 + 3];
+            let below_a = data[(200 * 640 + x) * 4 + 3];
+            assert_eq!(
+                above_a, 0,
+                "fallback inplace backdrop must not bleed above surface_rect at x={x}"
+            );
+            assert_eq!(
+                below_a, 0,
+                "fallback inplace backdrop must not bleed below surface_rect at x={x}"
+            );
+        }
+    }
 }
+
 

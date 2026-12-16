@@ -13,8 +13,6 @@ The table below covers every documentation, specification, and website page in t
 | [docs/README.md](README.md) | Reference | Documentation map, crate inventory, and stale-doc audit | Current |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Explanation | System architecture, trait boundaries, threads, and Mermaid diagrams | Current |
 | [docs/FEATURES.md](FEATURES.md) | Reference | Execution modes, feature behavior, CLI flags, env vars, and local files | Current |
-| [docs/PRD.md](PRD.md) | Specification | Game HUD Mode requirements, observable behavior, and verification gates | Current |
-| [docs/UPGRADE_PLAN.md](UPGRADE_PLAN.md) | Plan | Phased Linux Wayland and Windows architecture upgrade PR checklist | Current |
 | [docs/versioning.md](versioning.md) | Reference | SemVer policy, build stamp, and release bump workflow | Current |
 | [CHANGELOG.md](../CHANGELOG.md) | Reference | Audited release history across Python v0 and Rust v2 milestones | Current |
 | [.agents/skills/validate-waytrans/SKILL.md](../.agents/skills/validate-waytrans/SKILL.md) | Skill | Workspace validation gates and rerunnable check script | Current |
@@ -28,19 +26,19 @@ The table below covers every documentation, specification, and website page in t
 
 ## Workspace crate map
 
-The Rust workspace in [Cargo.toml](../Cargo.toml) sets `edition = "2021"` and `version = "1.0.0-alpha.1"` across five crates (`6321` lines total across all `.rs` files in `crates/`).
+The Rust workspace in [Cargo.toml](../Cargo.toml) sets `edition = "2021"` and `version = "1.0.0-alpha.2"` across five crates.
 
 ```bash
 wc -l crates/*/*/*.rs crates/*/*.rs 2>/dev/null
 ```
 
-| Crate | Path | Lines | Responsibility |
-| --- | --- | --- | --- |
-| `waytrans-core` | [crates/waytrans-core](../crates/waytrans-core) | 3260 | Core types, frame diffing, preprocessing, layout/collision, multi-frame tracking, translation, caching, and glossary |
-| `waytrans-ocr` | [crates/waytrans-ocr](../crates/waytrans-ocr) | 835 | Dynamic `libtesseract` FFI via `libloading`, foreground cropping, TSV parsing, CJK gutter splitting, model downloads, and fixture tests |
-| `waytrans-wayland` | [crates/waytrans-wayland](../crates/waytrans-wayland) | 895 | `grim`/`slurp`/`hyprctl` capture, `zwlr_layer_shell_v1` click-through overlay via `tiny-skia` and `cosmic-text`, `wl-copy`, and `notify-send` |
-| `waytrans-windows` | [crates/waytrans-windows](../crates/waytrans-windows) | 72 | Windows capture and overlay trait stubs (not yet implemented) |
-| `waytrans-cli` | [crates/waytrans-cli](../crates/waytrans-cli) | 1259 | CLI parser, `build.rs` git version stamp, single-instance lock, live HUD loop, one-shot flow, and `ksni` system tray |
+| Crate | Path | Responsibility |
+| --- | --- | --- |
+| `waytrans-core` | [crates/waytrans-core](../crates/waytrans-core) | Core types, frame diffing, `SurfacePalette` caching, preprocessing, layout/collision, multi-frame tracking, async translation worker, caching, and glossary profiles |
+| `waytrans-ocr` | [crates/waytrans-ocr](../crates/waytrans-ocr) | ONNX Runtime (`ort`) scene-text detection/recognition and dynamic `libtesseract` FFI (`libloading`), TSV parsing, CJK gutter splitting, model downloads, and fixture tests |
+| `waytrans-wayland` | [crates/waytrans-wayland](../crates/waytrans-wayland) | `xdg-desktop-portal` + PipeWire capture (with `grim` fallback), Wayland `OutputHandler` geometry, `zwlr_layer_shell_v1` click-through overlay via `tiny-skia` and `cosmic-text`, `wl-copy`, and `notify-send` |
+| `waytrans-windows` | [crates/waytrans-windows](../crates/waytrans-windows) | `Windows.Graphics.Capture` (`captures_own_overlay() == false`) and click-through `WDA_EXCLUDEFROMCAPTURE` layered overlay |
+| `waytrans-cli` | [crates/waytrans-cli](../crates/waytrans-cli) | CLI parser, `build.rs` git version stamp, single-instance lock, live HUD loop, one-shot flow, and `ksni` system tray |
 
 ## Stale documentation observed
 

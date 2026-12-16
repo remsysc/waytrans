@@ -1,7 +1,13 @@
+use std::sync::Arc;
+
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::types::{significant_overlap, BackgroundGradient, DialogueBlock, Rect, TextBlockStyle};
+use crate::appearance::relative_luminance;
+use crate::diff::border_ring_polarity_delta;
+use crate::types::{
+    significant_overlap, BackgroundGradient, BackgroundPatch, DialogueBlock, Rect, TextBlockStyle,
+};
 
 static SOFT_PUNCT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[…・.。、\s]+|[…・.。、\s]+$").expect("valid regex"));
@@ -117,9 +123,86 @@ pub fn same_place(a: &DialogueBlock, b: &DialogueBlock, tol: i32) -> bool {
     (a.left - b.left).abs() <= tol && (a.top - b.top).abs() <= tol
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SurfacePolarity {
+    Dark,
+    Light,
+}
+
+impl SurfacePolarity {
+    pub fn from_bg_rgba(bg_rgba: Option<[u8; 4]>) -> Self {
+        match bg_rgba {
+            Some([r, g, b, _]) if relative_luminance([r, g, b]) >= 0.35 => Self::Light,
+            _ => Self::Dark,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SurfaceSample {
+    pub polarity: SurfacePolarity,
+    pub border_sig: Vec<u8>,
+    pub bg_patch: Option<Arc<BackgroundPatch>>,
+    pub bg_rgba: Option<[u8; 4]>,
+    pub bg_gradient: Option<BackgroundGradient>,
+    pub text_style: Option<TextBlockStyle>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SurfacePalette {
+    pub dark: Option<SurfaceSample>,
+    pub light: Option<SurfaceSample>,
+}
+
+impl SurfacePalette {
+    pub fn insert(&mut self, sample: SurfaceSample) {
+        match sample.polarity {
+            SurfacePolarity::Dark => self.dark = Some(sample),
+            SurfacePolarity::Light => self.light = Some(sample),
+        }
+    }
+
+    pub fn match_live(&self, live_border_sig: &[u8]) -> Option<&SurfaceSample> {
+        for candidate in [self.dark.as_ref(), self.light.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if candidate.border_sig.len() != live_border_sig.len() || live_border_sig.is_empty() {
+                continue;
+            }
+            if border_ring_polarity_delta(&candidate.border_sig, live_border_sig) != 0 {
+                continue;
+            }
+            let mut active = 0usize;
+            let mut diff_sum = 0u32;
+            let mut changed_cells = 0usize;
+            for (&a, &b) in candidate.border_sig.iter().zip(live_border_sig.iter()) {
+                if a == 128 || b == 128 {
+                    continue;
+                }
+                active += 1;
+                let d = a.abs_diff(b);
+                diff_sum += d as u32;
+                if d > 24 {
+                    changed_cells += 1;
+                }
+            }
+            if active >= 24 && changed_cells < 28 && diff_sum <= 2400 {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    pub fn clear(&mut self) {
+        self.dark = None;
+        self.light = None;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StickySubtitle {
-    pub bg_patch: Option<std::sync::Arc<crate::types::BackgroundPatch>>,
+    pub bg_patch: Option<Arc<BackgroundPatch>>,
     pub source_text: String,
     pub trans: String,
     pub src_rect: Rect,
@@ -133,6 +216,7 @@ pub struct StickySubtitle {
     pub bg_rgba: Option<[u8; 4]>,
     pub bg_gradient: Option<BackgroundGradient>,
     pub text_style: Option<TextBlockStyle>,
+    pub surface_palette: SurfacePalette,
     pub underlay_sig: Option<Vec<u8>>,
     pub right_tail_sig: Option<Vec<u8>>,
     pub miss_count: usize,
@@ -402,6 +486,7 @@ mod tests {
             bg_rgba: None,
             bg_gradient: None,
             text_style: None,
+            surface_palette: SurfacePalette::default(),
             underlay_sig: None,
             right_tail_sig: None,
             miss_count: 0,
@@ -454,6 +539,7 @@ mod tests {
             bg_rgba: None,
             bg_gradient: None,
             text_style: None,
+            surface_palette: SurfacePalette::default(),
             underlay_sig: None,
             right_tail_sig: None,
             miss_count: 0,
@@ -478,6 +564,7 @@ mod tests {
             bg_rgba: None,
             bg_gradient: None,
             text_style: None,
+            surface_palette: SurfacePalette::default(),
             underlay_sig: None,
             right_tail_sig: None,
             miss_count: 0,
