@@ -51,5 +51,41 @@
       "何だコレ、今までのもこうだったのか"
     ],
     "max_blocks": 3
+  },
+  "p4g_question_choices": {
+    "contains": [
+      "お父さんは?",
+      "早起きだね",
+      "菜々子だけだ。"
+    ],
+    "max_blocks": 3
+  },
+  "p4g_narration_cursor": {
+    "contains": [
+      "明日、陽介と会う約束をした。"
+    ],
+    "max_blocks": 1
+  },
+  "steins_gate_adv": {
+    "contains": [
+      "【岡部倫太郎】",
+      "機関の陰謀だ",
+      "電話レンジを起動しろ!"
+    ],
+    "max_blocks": 3
+  },
+  "danganronpa_adv": {
+    "contains": [
+      "苗木誠",
+      "落ち着いて。まだ結論を急ぐ段階じゃないわ。"
+    ],
+    "max_blocks": 2
+  },
+  "fate_nvl_page": {
+    "contains": [
+      "静かな雨が窓を叩いていた。",
+      "時計の針だけが規則正しく進んでいる。"
+    ],
+    "max_blocks": 2
   }
 }

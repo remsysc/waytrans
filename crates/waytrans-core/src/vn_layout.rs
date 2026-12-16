@@ -118,7 +118,7 @@ impl VnLayoutTracker {
 
 fn detect_choice_menu(
     blocks: &[DialogueBlock],
-    viewport_w: i32,
+    _viewport_w: i32,
     viewport_h: i32,
 ) -> Option<VnSceneArchetype> {
     if blocks.len() < 2 || blocks.len() > 6 {
@@ -130,7 +130,7 @@ fn detect_choice_menu(
     let mut lower = Vec::new();
 
     for b in blocks {
-        if b.top >= bottom_cutoff && b.width() >= (viewport_w as f32 * 0.35) as i32 {
+        if b.top >= bottom_cutoff {
             lower.push(b.clone());
         } else {
             upper.push(b.clone());

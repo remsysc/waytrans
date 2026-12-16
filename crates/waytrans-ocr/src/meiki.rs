@@ -6,8 +6,8 @@ use ort::value::Tensor;
 use waytrans_core::{Frame, OcrEngine, OcrLine, Rect, Result, WaytransError};
 
 use crate::onnx::{
-    apply_rgb_masks, ctc_decode, download_file_atomic, ensure_ort_runtime, load_dictionary,
-    load_onnx_session, parse_rec_logits_shape, preprocess_rec_crop,
+    apply_rgb_masks_cow, download_file_atomic, ensure_ort_runtime, load_dictionary,
+    load_onnx_session, run_rec_batch,
 };
 
 const MEIKI_DET_WIDTH: u32 = 960;
@@ -123,7 +123,7 @@ pub fn preprocess_dfine_det_frame(
     target_w: u32,
     target_h: u32,
 ) -> DfineDetTensor {
-    let masked = apply_rgb_masks(frame, mask_rects);
+    let masked = apply_rgb_masks_cow(frame, mask_rects);
     let src_w = masked.width.max(1);
     let src_h = masked.height.max(1);
     let dst_w = target_w.max(32);
@@ -304,7 +304,7 @@ impl OcrEngine for MeikiOcr {
             return Ok(Vec::new());
         }
         self.ensure_sessions()?;
-        let masked_frame = apply_rgb_masks(frame, mask_rects);
+        let masked_frame = apply_rgb_masks_cow(frame, mask_rects);
         let det_tensor =
             preprocess_dfine_det_frame(&masked_frame, &[], MEIKI_DET_WIDTH, MEIKI_DET_HEIGHT);
 
@@ -375,56 +375,32 @@ impl OcrEngine for MeikiOcr {
             return Ok(Vec::new());
         }
 
-        let mut lines = Vec::with_capacity(boxes.len());
-        for rect in boxes {
-            let h = rect.height().max(1);
-            let pad_left = ((h as f32 * 0.04).round() as i32).clamp(1, 3);
-            let pad_right = ((h as f32 * 0.16).round() as i32).clamp(4, 14);
-            let pad_y = ((h as f32 * 0.08).round() as i32).clamp(2, 6);
-            let padded = Rect {
-                left: (rect.left - pad_left).clamp(0, frame.width as i32 - 1),
-                top: (rect.top - pad_y).clamp(0, frame.height as i32 - 1),
-                right: (rect.right + pad_right).clamp(rect.left + 1, frame.width as i32),
-                bottom: (rect.bottom + pad_y).clamp(rect.top + 1, frame.height as i32),
-            };
-            let rec_tensor = preprocess_rec_crop(&masked_frame, padded);
-            let rec_input = Tensor::from_array((
-                [1usize, 3, rec_tensor.height as usize, rec_tensor.width as usize],
-                rec_tensor.data,
-            ))
-            .map_err(|e| WaytransError::Ocr(format!("Failed building Meiki rec input: {e}")))?;
+        let box_pairs: Vec<(Rect, Rect)> = boxes
+            .into_iter()
+            .map(|rect| {
+                let h = rect.height().max(1);
+                let pad_left = ((h as f32 * 0.04).round() as i32).clamp(1, 3);
+                let pad_right = ((h as f32 * 0.16).round() as i32).clamp(4, 14);
+                let pad_y = ((h as f32 * 0.08).round() as i32).clamp(2, 6);
+                let padded = Rect {
+                    left: (rect.left - pad_left).clamp(0, frame.width as i32 - 1),
+                    top: (rect.top - pad_y).clamp(0, frame.height as i32 - 1),
+                    right: (rect.right + pad_right).clamp(rect.left + 1, frame.width as i32),
+                    bottom: (rect.bottom + pad_y).clamp(rect.top + 1, frame.height as i32),
+                };
+                (rect, padded)
+            })
+            .collect();
 
-            let rec_outputs = sessions
-                .rec
-                .run(ort::inputs![sessions.rec_input_name.as_str() => rec_input])
-                .map_err(|e| WaytransError::Ocr(format!("Meiki rec inference failed: {e}")))?;
-
-            let rec_val = rec_outputs
-                .get(sessions.rec_output_name.as_str())
-                .ok_or_else(|| {
-                    WaytransError::Ocr(format!(
-                        "Missing recognizer output tensor '{}'",
-                        sessions.rec_output_name
-                    ))
-                })?;
-            let (rec_shape, rec_data) = rec_val
-                .try_extract_tensor::<f32>()
-                .map_err(|e| WaytransError::Ocr(format!("Failed extracting Meiki rec output: {e}")))?;
-            let (steps, classes) = parse_rec_logits_shape(rec_shape)?;
-            let (text, conf) = ctc_decode(rec_data, steps, classes, &sessions.dict);
-            if !text.is_empty() && conf >= min_line_confidence {
-                lines.push(OcrLine {
-                    text,
-                    left: rect.left,
-                    top: rect.top,
-                    width: rect.width(),
-                    height: rect.height(),
-                    conf,
-                });
-            }
-        }
-
-        Ok(lines)
+        run_rec_batch(
+            &mut sessions.rec,
+            &sessions.rec_input_name,
+            &sessions.rec_output_name,
+            &sessions.dict,
+            &masked_frame,
+            &box_pairs,
+            min_line_confidence,
+        )
     }
 }
 
