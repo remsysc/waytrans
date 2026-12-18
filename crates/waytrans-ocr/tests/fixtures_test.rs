@@ -46,10 +46,11 @@ fn real_game_frames_match_expected_json() {
 
     for (name, spec) in specs {
         let img_path = fixtures_dir.join(format!("{name}.png"));
-        if !img_path.exists() {
-            eprintln!("Skipping missing local fixture: {}", img_path.display());
-            continue;
-        }
+        assert!(
+            img_path.exists(),
+            "missing tracked fixture {}: every expected.json entry must have its PNG committed (see .gitignore fixture exceptions)",
+            img_path.display()
+        );
         let dyn_img = image::open(&img_path).expect("open fixture png").to_rgb8();
         let frame = Frame::new(dyn_img.width(), dyn_img.height(), dyn_img.into_raw());
         let masks: Vec<Rect> = spec
