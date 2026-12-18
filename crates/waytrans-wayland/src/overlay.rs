@@ -2336,9 +2336,10 @@ mod tests {
             pixmap.data().iter().any(|&b| b != 0),
             "rasterization should draw visible subtitle pixels"
         );
+        let budget_ms = if cfg!(debug_assertions) { 50.0 } else { 15.0 };
         assert!(
-            elapsed_ms < 15.0,
-            "overlay rasterization took {elapsed_ms:.2} ms best-of-5 (budget < 15 ms)"
+            elapsed_ms < budget_ms,
+            "overlay rasterization took {elapsed_ms:.2} ms best-of-5 (budget < {budget_ms:.0} ms)"
         );
     }
 
