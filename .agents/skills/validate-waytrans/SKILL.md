@@ -31,6 +31,16 @@ Run deterministic workspace checks before declaring any change done.
 
 4. For UI, capture, or OCR PRs, run live visual verification against a real game or animated window and verify OCR fixtures against [tests/fixtures/expected.json](../../../tests/fixtures/expected.json).
 
+5. Run the fixture suites once from a fresh worktree at the target commit before landing fixture-touching work.
+
+```bash
+git worktree add /tmp/opencode/wt-validate <commit>
+export CARGO_TARGET_DIR=/tmp/opencode/cargo-target-shared
+./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures
+```
+
+   Ignored local files in the main checkout (for example `*.png` fixtures) can mask untracked or missing fixture failures that a clean checkout exposes. Share `CARGO_TARGET_DIR` across worktrees to keep the cost down.
+
 ## Troubleshooting
 
 - If `validate.sh` reports `SKIPPED` for `fixtures_test`, install Japanese tessdata via `waytrans --setup-models` or set `WAYTRANS_TESSDATA_FAST_DIR` to a directory containing `jpn.traineddata` (`> 100000` bytes).
