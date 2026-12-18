@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic replay frame-sequence corpus for VE4/VE6. Uses tracked fixture PNGs in tests/fixtures/ as deterministic replay frames; live human-captured multi-frame game sessions remain a HITL follow-up.",
+  "sequences": [
+    {
+      "id": "seq_choice_to_dialogue",
+      "category": "choice_to_dialogue",
+      "description": "Choice menu settles on 3 options, then transitions cleanly to a speaker+dialogue scene.",
+      "frames": [
+        {
+          "png": "p4g_question_choices.png",
+          "regions": [
+            { "x": 380, "y": 140, "w": 320, "h": 42, "text": "落ち着け", "role": "choice" },
+            { "x": 380, "y": 210, "w": 320, "h": 42, "text": "雪子に連絡を", "role": "choice" },
+            { "x": 380, "y": 280, "w": 320, "h": 42, "text": "千枝に連絡を", "role": "choice" }
+          ],
+          "expected_count": 3,
+          "expected_contains": ["EN:落ち着け", "EN:雪子に連絡を", "EN:千枝に連絡を"],
+          "expect_zero_ghosts_from_prev": false
+        },
+        {
+          "png": "dialogue_banner.png",
+          "regions": [
+            { "x": 120, "y": 540, "w": 760, "h": 72, "text": "どうなってんだ一体…？", "role": "dialogue" }
+          ],
+          "expected_count": 1,
+          "expected_contains": ["EN:どうなってんだ一体…？"],
+          "expect_zero_ghosts_from_prev": true
+        }
+      ]
+    },
+    {
+      "id": "seq_dialogue_to_dialogue",
+      "category": "dialogue_to_dialogue",
+      "description": "Dialogue line A settles, then advances to a distinct dialogue line B.",
+      "frames": [
+        {
+          "png": "steins_gate_adv.png",
+          "regions": [
+            { "x": 140, "y": 530, "w": 820, "h": 80, "text": "エル・プサイ・コングルゥ。", "role": "dialogue" }
+          ],
+          "expected_count": 1,
+          "expected_contains": ["EN:エル・プサイ・コングルゥ。"],
+          "expect_zero_ghosts_from_prev": false
+        },
+        {
+          "png": "danganronpa_adv.png",
+          "regions": [
+            { "x": 180, "y": 560, "w": 780, "h": 76, "text": "それは違うよ！", "role": "dialogue" }
+          ],
+          "expected_count": 1,
+          "expected_contains": ["EN:それは違うよ！"],
+          "expect_zero_ghosts_from_prev": true
+        }
+      ]
+    },
+    {
+      "id": "seq_scene_cut",
+      "category": "scene_cut",
+      "description": "Active dialogue cuts abruptly to an empty non-text scene; all prior subtitles must evict.",
+      "frames": [
+        {
+          "png": "dialogue_banner.png",
+          "regions": [
+            { "x": 120, "y": 480, "w": 220, "h": 34, "text": "花村 陽介", "role": "speaker" },
+            { "x": 120, "y": 540, "w": 760, "h": 72, "text": "まずは本人に連絡だ！", "role": "dialogue" }
+          ],
+          "expected_count": 2,
+          "expected_contains": ["EN:花村 陽介", "EN:まずは本人に連絡だ！"],
+          "expect_zero_ghosts_from_prev": false
+        },
+        {
+          "png": "no_text_room.png",
+          "regions": [],
+          "expected_count": 0,
+          "expected_contains": [],
+          "expect_zero_ghosts_from_prev": true
+        }
+      ]
+    },
+    {
+      "id": "seq_busy_photo_room",
+      "category": "busy_photo_room",
+      "description": "Dialogue over a busy photo background cuts to a textured room with zero text.",
+      "frames": [
+        {
+          "png": "dialogue_variety_show.png",
+          "regions": [
+            { "x": 160, "y": 550, "w": 760, "h": 70, "text": "今夜のゲストはこちらです！", "role": "dialogue" }
+          ],
+          "expected_count": 1,
+          "expected_contains": ["EN:今夜のゲストはこちらです！"],
+          "expect_zero_ghosts_from_prev": false
+        },
+        {
+          "png": "no_text_room.png",
+          "regions": [],
+          "expected_count": 0,
+          "expected_contains": [],
+          "expect_zero_ghosts_from_prev": true
+        }
+      ]
+    }
+  ]
+}
