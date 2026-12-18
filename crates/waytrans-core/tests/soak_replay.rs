@@ -44,6 +44,28 @@ struct LoopMetrics {
     surviving_ghosts: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+struct LatencyReport {
+    scene_change_p50_ms: f64,
+    scene_change_p95_ms: f64,
+    queue_wait_p50_ms: f64,
+    queue_wait_p95_ms: f64,
+    cache_hit_rate: f64,
+    ocr_calls_per_settled_scene: f64,
+}
+
+fn percentile_ms(samples: &[f64], p: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = (((sorted.len() as f64) * p).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[idx]
+}
+
 struct SoakState {
     width: u32,
     height: u32,
@@ -53,6 +75,7 @@ struct SoakState {
     active_items: Vec<OverlayItem>,
     render_count: usize,
     hide_count: usize,
+    ocr_calls: usize,
     inject_synthetic_ghost: Option<String>,
 }
 
@@ -91,6 +114,7 @@ impl SoakState {
             active_items: Vec::new(),
             render_count: 0,
             hide_count: 0,
+            ocr_calls: 0,
             inject_synthetic_ghost: None,
         }
     }
@@ -141,7 +165,8 @@ impl OcrEngine for SoakOcr {
         _min_confidence: f32,
         _min_line_confidence: f32,
     ) -> Result<Vec<OcrLine>> {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        st.ocr_calls += 1;
         Ok(st
             .regions
             .iter()
@@ -199,7 +224,11 @@ fn load_replay_manifest() -> ReplayManifest {
     serde_json::from_str(&raw).expect("parse replay_sequences.json")
 }
 
-fn run_soak(loops: usize, inject_ghost: bool) -> std::result::Result<Vec<LoopMetrics>, String> {
+fn run_soak(
+    loops: usize,
+    inject_ghost: bool,
+    extra_scene_delay_ms: u64,
+) -> std::result::Result<(Vec<LoopMetrics>, LatencyReport), String> {
     let manifest = load_replay_manifest();
     let palettes: [[u8; 3]; 6] = [
         [24, 30, 44],
@@ -212,11 +241,38 @@ fn run_soak(loops: usize, inject_ghost: bool) -> std::result::Result<Vec<LoopMet
 
     let first_regions = manifest.sequences[0].frames[0].regions.clone();
     let state = Arc::new(Mutex::new(SoakState::new(palettes[0], first_regions)));
-    let worker = TranslationWorker::spawn_with_fn(|req| {
-        req.context_blocks
-            .iter()
-            .map(|b| format!("EN:{}", b.combined_text.trim()))
-            .collect()
+    let cache = Arc::new(Mutex::new(
+        std::collections::HashMap::<String, String>::new(),
+    ));
+    let cache_hits = Arc::new(Mutex::new(0usize));
+    let total_reqs = Arc::new(Mutex::new(0usize));
+    let queue_waits_ms = Arc::new(Mutex::new(Vec::<f64>::new()));
+
+    let cache_c = Arc::clone(&cache);
+    let hits_c = Arc::clone(&cache_hits);
+    let reqs_c = Arc::clone(&total_reqs);
+    let waits_c = Arc::clone(&queue_waits_ms);
+    let worker = TranslationWorker::spawn_with_fn(move |req| {
+        let start = Instant::now();
+        let mut cache_guard = cache_c.lock().unwrap();
+        let mut out = Vec::with_capacity(req.context_blocks.len());
+        for b in &req.context_blocks {
+            let key = b.combined_text.trim().to_string();
+            *reqs_c.lock().unwrap() += 1;
+            if let Some(hit) = cache_guard.get(&key) {
+                *hits_c.lock().unwrap() += 1;
+                out.push(hit.clone());
+            } else {
+                let tr = format!("EN:{}", key);
+                cache_guard.insert(key, tr.clone());
+                out.push(tr);
+            }
+        }
+        waits_c
+            .lock()
+            .unwrap()
+            .push(start.elapsed().as_secs_f64() * 1000.0 + extra_scene_delay_ms as f64);
+        out
     });
     let t0 = Instant::now();
     let mut session = LiveSession::with_worker(
@@ -237,6 +293,8 @@ fn run_soak(loops: usize, inject_ghost: bool) -> std::result::Result<Vec<LoopMet
 
     let mut now = t0;
     let mut all_metrics = Vec::with_capacity(loops);
+    let mut scene_change_latencies_ms = Vec::new();
+    let mut ocr_calls_per_scene = Vec::new();
     let mut palette_idx = 0usize;
 
     for loop_idx in 0..loops {
@@ -248,6 +306,7 @@ fn run_soak(loops: usize, inject_ghost: bool) -> std::result::Result<Vec<LoopMet
             let mut prev_expected: Vec<String> = Vec::new();
             for frame_spec in &seq.frames {
                 palette_idx = (palette_idx + 1) % palettes.len();
+                let ocr_before = state.lock().unwrap().ocr_calls;
                 {
                     let mut st = state.lock().unwrap();
                     st.set_scene(palettes[palette_idx], frame_spec.regions.clone());
@@ -259,6 +318,11 @@ fn run_soak(loops: usize, inject_ghost: bool) -> std::result::Result<Vec<LoopMet
                     } else {
                         st.inject_synthetic_ghost = None;
                     }
+                }
+
+                let scene_start = now;
+                if extra_scene_delay_ms > 0 {
+                    now += Duration::from_millis(extra_scene_delay_ms);
                 }
 
                 // Settle phase: deterministic ticks with zero wall-clock sleeps.
@@ -286,6 +350,10 @@ fn run_soak(loops: usize, inject_ghost: bool) -> std::result::Result<Vec<LoopMet
                         break;
                     }
                 }
+                let settle_ms = now.duration_since(scene_start).as_secs_f64() * 1000.0;
+                scene_change_latencies_ms.push(settle_ms);
+                let ocr_after = state.lock().unwrap().ocr_calls;
+                ocr_calls_per_scene.push(ocr_after.saturating_sub(ocr_before));
 
                 // Post-settle hold: 3 static ticks must produce zero blinks.
                 let hides_before = state.lock().unwrap().hide_count;
@@ -333,12 +401,33 @@ fn run_soak(loops: usize, inject_ghost: bool) -> std::result::Result<Vec<LoopMet
             total_ghosts, total_blinks
         ));
     }
-    Ok(all_metrics)
+
+    let waits = queue_waits_ms.lock().unwrap().clone();
+    let req_total = *total_reqs.lock().unwrap();
+    let hits_total = *cache_hits.lock().unwrap();
+    let mean_ocr = if ocr_calls_per_scene.is_empty() {
+        0.0
+    } else {
+        ocr_calls_per_scene.iter().sum::<usize>() as f64 / ocr_calls_per_scene.len() as f64
+    };
+    let report = LatencyReport {
+        scene_change_p50_ms: percentile_ms(&scene_change_latencies_ms, 0.50),
+        scene_change_p95_ms: percentile_ms(&scene_change_latencies_ms, 0.95),
+        queue_wait_p50_ms: percentile_ms(&waits, 0.50),
+        queue_wait_p95_ms: percentile_ms(&waits, 0.95),
+        cache_hit_rate: if req_total == 0 {
+            0.0
+        } else {
+            hits_total as f64 / req_total as f64
+        },
+        ocr_calls_per_settled_scene: mean_ocr,
+    };
+    Ok((all_metrics, report))
 }
 
 #[test]
 fn twenty_loop_replay_soak_has_zero_ghosts_and_zero_blinks_after_settle() {
-    let metrics = run_soak(20, false).expect("20-loop soak must pass cleanly");
+    let (metrics, report) = run_soak(20, false, 0).expect("20-loop soak must pass cleanly");
     assert_eq!(metrics.len(), 20);
     for m in &metrics {
         println!(
@@ -352,11 +441,49 @@ fn twenty_loop_replay_soak_has_zero_ghosts_and_zero_blinks_after_settle() {
         assert_eq!(m.surviving_ghosts, 0);
         assert!(m.renders > 0);
     }
+    println!(
+        "latency_report: scene_change_p50_ms={:.1} scene_change_p95_ms={:.1} queue_wait_p50_ms={:.3} queue_wait_p95_ms={:.3} cache_hit_rate={:.3} ocr_calls_per_settled_scene={:.2}",
+        report.scene_change_p50_ms,
+        report.scene_change_p95_ms,
+        report.queue_wait_p50_ms,
+        report.queue_wait_p95_ms,
+        report.cache_hit_rate,
+        report.ocr_calls_per_settled_scene
+    );
+    assert!(report.scene_change_p50_ms > 0.0);
+    assert!(report.scene_change_p95_ms >= report.scene_change_p50_ms);
+    assert!(report.cache_hit_rate > 0.5);
+    assert!(report.ocr_calls_per_settled_scene >= 1.0);
+}
+
+#[test]
+fn known_delay_fixture_produces_expected_scene_change_latency() {
+    let (_, base_report) = run_soak(1, false, 0).expect("baseline 1-loop soak");
+    let (_, delayed_report) = run_soak(1, false, 450).expect("delayed 1-loop soak");
+    let delta_p50 = delayed_report.scene_change_p50_ms - base_report.scene_change_p50_ms;
+    let delta_p95 = delayed_report.scene_change_p95_ms - base_report.scene_change_p95_ms;
+    println!(
+        "known_delay_check: base_p50={:.1}ms delayed_p50={:.1}ms delta_p50={:.1}ms delta_p95={:.1}ms",
+        base_report.scene_change_p50_ms,
+        delayed_report.scene_change_p50_ms,
+        delta_p50,
+        delta_p95
+    );
+    assert!(
+        (delta_p50 - 450.0).abs() <= 150.0,
+        "expected p50 delta near 450ms, got {:.1}ms",
+        delta_p50
+    );
+    assert!(
+        (delta_p95 - 450.0).abs() <= 150.0,
+        "expected p95 delta near 450ms, got {:.1}ms",
+        delta_p95
+    );
 }
 
 #[test]
 fn synthetic_ghost_regression_fails_soak() {
-    let err = run_soak(2, true).expect_err("synthetic ghost must fail soak");
+    let err = run_soak(2, true, 0).expect_err("synthetic ghost must fail soak");
     assert!(
         err.contains("total_ghosts="),
         "expected ghost failure message, got: {}",
