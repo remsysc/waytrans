@@ -1,0 +1,400 @@
+{
+  "schema_version": 1,
+  "description": "Visual regression and bug-capture manifest for Persona 4 Golden VN overlay defects. Entries with role='bug_capture' are screenshots of broken rendered output; entries with role='raw_source_reference' are clean unoverlaid game frames suitable for direct OCR/pipeline replay.",
+  "game": "Persona 4 Golden",
+  "defect_categories": {
+    "untranslated_line": "Valid Japanese dialogue or choice line left raw/untranslated on screen.",
+    "clipped_leading_glyph": "Leading kanji, kana, or narration cursor left uncovered outside the OCR/background patch rect.",
+    "clipped_trailing_glyph": "Trailing glyph strokes left uncovered or smudged on the right edge of the patch.",
+    "pill_edge_bleed": "Background patch smears white pixels outside a rounded white choice pill or squares off its rounded cap.",
+    "phantom_overlay": "Stale or hallucinated overlay rendered over non-text background or character portrait.",
+    "split_multiline_dialogue": "Two lines inside one dialogue box split into separate blocks with mismatched font sizes.",
+    "inconsistent_font_size": "Overlay text rendered drastically smaller than sibling choices or misaligned inside its pill/box.",
+    "character_name_mistranslation": "Persona 4 Golden character name mistranslated (e.g. 千枝 -> Ryuji, 雪子 -> snow/temple).",
+    "patch_smudge_artifact": "Bright flare or blotch left inside an otherwise uniform background patch."
+  },
+  "fixtures": [
+    {
+      "file": "pasted file.png",
+      "id": "p4g_dialogue_phantom_boxes_and_dropped_line1",
+      "role": "bug_capture",
+      "scene_type": "adv_dialogue",
+      "observed_defects": [
+        "untranslated_line",
+        "phantom_overlay"
+      ],
+      "details": {
+        "untranslated_text": [
+          "えっとえっと…"
+        ],
+        "phantom_overlays": [
+          "Check the situation (mid-left over bookshelf background)",
+          "Check the situation (top-right oversized dark opaque box covering Yosuke's face)"
+        ],
+        "rendered_text": [
+          "Yosuke Hanamura",
+          "First, we need to contact the person!"
+        ]
+      },
+      "expected": {
+        "speaker": "花村 陽介",
+        "ocr_contains": [
+          "花村陽介",
+          "えっとえっと…"
+        ],
+        "max_blocks": 2,
+        "visual_invariants": [
+          "Both dialogue lines merged into one dialogue block; 'えっとえっと…' must be translated and covered.",
+          "Zero overlays outside the speaker banner and dialogue box (no phantom boxes on background or character portrait)."
+        ],
+        "subsystems": [
+          "ocr",
+          "layout",
+          "live_loop",
+          "overlay_renderer"
+        ]
+      }
+    },
+    {
+      "file": "pasted file (1).png",
+      "id": "p4g_choices3_third_selected_clipped_yukiko_and_wrong_chie_name",
+      "role": "bug_capture",
+      "scene_type": "choice_menu",
+      "observed_defects": [
+        "clipped_leading_glyph",
+        "patch_smudge_artifact",
+        "inconsistent_font_size",
+        "character_name_mistranslation"
+      ],
+      "details": {
+        "exposed_source_glyphs": [
+          "雪"
+        ],
+        "bad_translations": [
+          "Contact the temple (from clipped '子に連絡を' instead of '雪子に連絡を')",
+          "Contact Ryuji (from '千枝に連絡を' instead of 'Contact Chie')"
+        ],
+        "other_visual_issues": [
+          "Choice 1 ('Calm down') rendered in tiny font compared to choices 2 and 3.",
+          "Bright white vertical smudge artifact inside choice 2 dark background patch."
+        ]
+      },
+      "expected": {
+        "ocr_contains": [
+          "落ち着け",
+          "雪子に連絡を",
+          "千枝に連絡を"
+        ],
+        "max_blocks": 3,
+        "translation_must_include": [
+          "Yukiko",
+          "Chie"
+        ],
+        "translation_must_exclude": [
+          "Ryuji",
+          "temple"
+        ],
+        "visual_invariants": [
+          "Full leading kanji '雪' covered by choice 2 patch with clean dark background (no white smudge).",
+          "All three choices share consistent font scale."
+        ],
+        "subsystems": [
+          "ocr",
+          "background_patch",
+          "translator",
+          "overlay_renderer"
+        ]
+      }
+    },
+    {
+      "file": "pasted file (2).png",
+      "id": "p4g_choices3_second_selected_pill_bleed_and_tiny_text",
+      "role": "bug_capture",
+      "scene_type": "choice_menu",
+      "observed_defects": [
+        "pill_edge_bleed",
+        "inconsistent_font_size",
+        "character_name_mistranslation"
+      ],
+      "details": {
+        "bad_translations": [
+          "Contact the temple (from '雪子に連絡を' instead of 'Contact Yukiko')"
+        ],
+        "other_visual_issues": [
+          "White glow/smear bleeds past the rounded left curve of the selected white pill onto the dark backdrop.",
+          "Choice 2 text is tiny and pinned to the top-left of the pill instead of vertically centered at choice font size."
+        ]
+      },
+      "expected": {
+        "ocr_contains": [
+          "落ち着け",
+          "雪子に連絡を",
+          "千枝に連絡を"
+        ],
+        "max_blocks": 3,
+        "translation_must_include": [
+          "Yukiko",
+          "Chie"
+        ],
+        "translation_must_exclude": [
+          "temple"
+        ],
+        "visual_invariants": [
+          "Selected white pill keeps clean rounded left edge with zero white bleed onto dark backdrop.",
+          "Choice 2 text is vertically centered with font size matching choices 1 and 3."
+        ],
+        "subsystems": [
+          "background_patch",
+          "overlay_renderer",
+          "translator"
+        ]
+      }
+    },
+    {
+      "file": "pasted file (3).png",
+      "id": "p4g_choices3_first_selected_squared_pill_and_clipped_yukiko",
+      "role": "bug_capture",
+      "scene_type": "choice_menu",
+      "observed_defects": [
+        "pill_edge_bleed",
+        "clipped_leading_glyph",
+        "inconsistent_font_size"
+      ],
+      "details": {
+        "exposed_source_glyphs": [
+          "雪子"
+        ],
+        "bad_translations": [
+          "Check the situation (tiny misaligned overlay placed after uncovered '雪子')"
+        ],
+        "other_visual_issues": [
+          "Rectangular white patch squares off the rounded left cap of the selected first-choice pill; 'T' in 'Take it easy' touches left edge."
+        ]
+      },
+      "expected": {
+        "ocr_contains": [
+          "落ち着け",
+          "雪子に連絡を",
+          "千枝に連絡を"
+        ],
+        "max_blocks": 3,
+        "translation_must_include": [
+          "Yukiko",
+          "Chie"
+        ],
+        "visual_invariants": [
+          "Rounded left cap of the selected white pill remains intact (not squared off by patch).",
+          "Choice 2 covers full '雪子に連絡を' including '雪子' at matching choice font size."
+        ],
+        "subsystems": [
+          "ocr",
+          "background_patch",
+          "overlay_renderer"
+        ]
+      }
+    },
+    {
+      "file": "pasted file (4).png",
+      "id": "p4g_dialogue_variety_show_raw_source",
+      "role": "raw_source_reference",
+      "paired_bug_capture": "pasted file (5).png",
+      "scene_type": "adv_dialogue",
+      "observed_defects": [],
+      "expected": {
+        "speaker": "花村 陽介",
+        "ocr_contains": [
+          "花村陽介",
+          "しかもなんか、バラエティ番組みたいな",
+          "何だコレ、今までのもこうだったのか"
+        ],
+        "max_blocks": 2,
+        "visual_invariants": [
+          "Two dialogue lines merge into 1 dialogue block; speaker stays in 1 separate speaker block."
+        ],
+        "subsystems": [
+          "ocr",
+          "layout"
+        ]
+      }
+    },
+    {
+      "file": "pasted file (5).png",
+      "id": "p4g_dialogue_variety_show_split_lines_and_clipped_edges",
+      "role": "bug_capture",
+      "source_reference": "pasted file (4).png",
+      "scene_type": "adv_dialogue",
+      "observed_defects": [
+        "split_multiline_dialogue",
+        "inconsistent_font_size",
+        "clipped_leading_glyph",
+        "clipped_trailing_glyph",
+        "patch_smudge_artifact"
+      ],
+      "details": {
+        "exposed_source_glyphs": [
+          "Left vertical stroke of 'し' on line 1",
+          "Top strokes and white smudge near trailing 'な…' on right of line 1"
+        ],
+        "other_visual_issues": [
+          "Line 1 ('Moreover, something's off with the variety show.') rendered tiny while line 2 ('What is this, just like the previous one?') rendered large."
+        ]
+      },
+      "expected": {
+        "speaker": "花村 陽介",
+        "ocr_contains": [
+          "花村陽介",
+          "しかもなんか、バラエティ番組みたいな",
+          "何だコレ、今までのもこうだったのか"
+        ],
+        "max_blocks": 2,
+        "visual_invariants": [
+          "Both dialogue lines merged into a single block with uniform font size.",
+          "Full horizontal sweep covers leading 'し' and trailing 'な…' with clean brown gradient patch and zero white smudge."
+        ],
+        "subsystems": [
+          "layout",
+          "background_patch",
+          "overlay_renderer"
+        ]
+      }
+    },
+    {
+      "file": "pasted file (6).png",
+      "id": "p4g_narration_uncovered_cursor_and_leading_kanji_overlap",
+      "role": "bug_capture",
+      "scene_type": "narration_box",
+      "observed_defects": [
+        "clipped_leading_glyph",
+        "character_name_mistranslation"
+      ],
+      "details": {
+        "exposed_source_glyphs": [
+          "＞ (narration cursor)",
+          "Left strokes of '今' colliding with 'W' in 'What was showing just now is snow'"
+        ],
+        "bad_translations": [
+          "What was showing just now is snow ('雪子' translated literally as 'snow' instead of 'Yukiko')"
+        ]
+      },
+      "expected": {
+        "max_blocks": 1,
+        "translation_must_include": [
+          "Yukiko"
+        ],
+        "translation_must_exclude": [
+          "snow"
+        ],
+        "visual_invariants": [
+          "Background patch sweeps leading '＞' cursor and full first kanji ('今') with zero overlap against rendered English text."
+        ],
+        "subsystems": [
+          "background_patch",
+          "ocr",
+          "translator"
+        ]
+      }
+    },
+    {
+      "file": "pasted file (7).png",
+      "id": "p4g_choice_pill_clipped_leading_kanji_heya",
+      "role": "bug_capture",
+      "scene_type": "choice_pill",
+      "observed_defects": [
+        "clipped_leading_glyph"
+      ],
+      "details": {
+        "exposed_source_glyphs": [
+          "Left radical of '部' (from '部屋で見てみる') visible in dark brown to the left of 'Check in my room'"
+        ]
+      },
+      "expected": {
+        "ocr_contains": [
+          "部屋で見てみる"
+        ],
+        "max_blocks": 1,
+        "visual_invariants": [
+          "Background patch sweeps entire leading kanji '部' inside the white pill so zero dark source strokes remain visible."
+        ],
+        "subsystems": [
+          "ocr",
+          "background_patch"
+        ]
+      }
+    },
+    {
+      "file": "pasted file (8).png",
+      "id": "p4g_choices2_cropped_dropped_top_choice_and_pill_bleed",
+      "role": "bug_capture",
+      "scene_type": "choice_menu",
+      "observed_defects": [
+        "untranslated_line",
+        "pill_edge_bleed"
+      ],
+      "details": {
+        "untranslated_text": [
+          "部屋で見てみる"
+        ],
+        "other_visual_issues": [
+          "White smear bleeds past the rounded left edge of the selected white pill ('Don't go back yet')."
+        ]
+      },
+      "expected": {
+        "ocr_contains": [
+          "部屋で見てみる",
+          "まだ戻らない"
+        ],
+        "max_blocks": 2,
+        "visual_invariants": [
+          "Both choices translated and overlaid.",
+          "Selected white pill preserves clean rounded left edge without white exterior smear."
+        ],
+        "subsystems": [
+          "preprocess",
+          "ocr",
+          "live_loop",
+          "background_patch"
+        ]
+      }
+    },
+    {
+      "file": "pasted file (9).png",
+      "id": "p4g_choices2_full_dropped_top_choice_and_pill_bleed",
+      "role": "bug_capture",
+      "scene_type": "choice_menu",
+      "observed_defects": [
+        "untranslated_line",
+        "pill_edge_bleed"
+      ],
+      "details": {
+        "untranslated_text": [
+          "部屋で見てみる"
+        ],
+        "rendered_text": [
+          "Don't go back yet",
+          "Let's check out the Midnight Channel"
+        ],
+        "other_visual_issues": [
+          "White smear bleeds past the rounded left edge of the selected white pill."
+        ]
+      },
+      "expected": {
+        "ocr_contains": [
+          "部屋で見てみる",
+          "まだ戻らない",
+          "マヨナカテレビを見てみようか"
+        ],
+        "max_blocks": 3,
+        "visual_invariants": [
+          "All 3 blocks (top choice, selected choice, bottom dialogue) translated and overlaid.",
+          "Selected white pill preserves clean rounded left edge without white exterior smear."
+        ],
+        "subsystems": [
+          "preprocess",
+          "ocr",
+          "live_loop",
+          "background_patch"
+        ]
+      }
+    }
+  ]
+}

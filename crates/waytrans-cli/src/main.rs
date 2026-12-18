@@ -93,6 +93,7 @@ impl From<CliContrast> for ContrastMode {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum CliOcrEngine {
+    Auto,
     Tesseract,
     Onnx,
     Meiki,
@@ -101,6 +102,7 @@ enum CliOcrEngine {
 impl From<CliOcrEngine> for OcrBackendKind {
     fn from(e: CliOcrEngine) -> Self {
         match e {
+            CliOcrEngine::Auto => OcrBackendKind::Auto,
             CliOcrEngine::Tesseract => OcrBackendKind::Tesseract,
             CliOcrEngine::Onnx => OcrBackendKind::Onnx,
             CliOcrEngine::Meiki => OcrBackendKind::Meiki,
@@ -298,8 +300,8 @@ struct Args {
         long,
         env = "WAYTRANS_OCR_ENGINE",
         value_enum,
-        default_value_t = CliOcrEngine::Tesseract,
-        help = "OCR backend engine ('tesseract', 'onnx', or 'meiki')"
+        default_value_t = CliOcrEngine::Auto,
+        help = "OCR backend engine ('auto', 'meiki', 'onnx', or 'tesseract')"
     )]
     ocr_engine: CliOcrEngine,
 
@@ -1366,7 +1368,7 @@ fn main() {
         let result = match args.ocr_engine {
             CliOcrEngine::Tesseract => setup_japanese_models(),
             CliOcrEngine::Onnx => setup_onnx_models(args.onnx_model_dir.as_deref()).map(|_| ()),
-            CliOcrEngine::Meiki => {
+            CliOcrEngine::Auto | CliOcrEngine::Meiki => {
                 waytrans_ocr::setup_meiki_models(args.onnx_model_dir.as_deref()).map(|_| ())
             }
         };
@@ -1393,6 +1395,7 @@ mod tests {
     fn parses_capture_backend_flag_with_auto_default() {
         let default_args = Args::try_parse_from(["waytrans", "--live"]).unwrap();
         assert_eq!(default_args.capture_backend, CliCaptureBackend::Auto);
+        assert_eq!(default_args.ocr_engine, CliOcrEngine::Auto);
 
         let portal_args =
             Args::try_parse_from(["waytrans", "--live", "--capture-backend", "portal"]).unwrap();
