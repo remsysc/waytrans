@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 use crate::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
+use crate::context::{ContextStore, Role, TurnRecord};
 use crate::diff::{
     border_ring_polarity_delta, border_ring_signature, compute_image_signature,
     has_significant_change, region_patch_signature, sample_background_patch,
@@ -862,6 +863,7 @@ pub struct LiveSession<C, O, R> {
     reconciler: SubtitleReconciler,
     sticky_subtitles: Vec<StickySubtitle>,
     dialogue_history: Vec<DialogueTurn>,
+    context_store: ContextStore,
     last_raw_blocks: Vec<DialogueBlock>,
 }
 
@@ -903,6 +905,11 @@ where
         let settle_gate = PixelSettleGate::new(config.pixel_settle_frames.max(1), 12, 6, 24);
         let tracker_required = if use_pixel_settle { 1 } else { 2 };
 
+        let profile = translator
+            .as_ref()
+            .and_then(|t| t.profile.clone())
+            .unwrap_or_default();
+
         Self {
             capture,
             ocr,
@@ -923,12 +930,17 @@ where
             reconciler: SubtitleReconciler::new(2),
             sticky_subtitles: Vec::new(),
             dialogue_history: Vec::new(),
+            context_store: ContextStore::new(profile),
             last_raw_blocks: Vec::new(),
         }
     }
 
     pub fn state(&self) -> &LiveLoopState {
         &self.state
+    }
+
+    pub fn context_store(&self) -> &ContextStore {
+        &self.context_store
     }
 
     pub fn has_self_capture_guard(&self) -> bool {
@@ -1056,6 +1068,21 @@ where
                     &resp.translations,
                     resp.viewport_height,
                 );
+                let metas =
+                    detect_block_roles_and_speakers(&resp.context_blocks, resp.viewport_height);
+                let records: Vec<TurnRecord> = metas
+                    .iter()
+                    .zip(resp.translations.iter())
+                    .filter(|(m, tr)| !m.text.trim().is_empty() && !tr.trim().is_empty())
+                    .map(|(m, tr)| TurnRecord {
+                        scene_gen: resp.scene_gen,
+                        speaker: (!m.speaker.is_empty()).then(|| m.speaker.clone()),
+                        role: Role::from_role_str(&m.role),
+                        source: m.text.clone(),
+                        translation: tr.trim().to_string(),
+                    })
+                    .collect();
+                self.context_store.observe(records);
                 let mut any_failed = false;
                 let mut rejected_stale = false;
                 let active_masks: Vec<Rect> = self
