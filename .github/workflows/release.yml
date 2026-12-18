@@ -70,7 +70,11 @@ jobs:
           ref: ${{ github.event_name == 'push' && github.ref_name || needs.bump.outputs.tag }}
           fetch-depth: 0
       - name: Install Linux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev libxkbcommon-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev libxkbcommon-dev \
+            tesseract-ocr tesseract-ocr-jpn
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - id: version
@@ -78,9 +82,9 @@ jobs:
           TAG: ${{ github.event_name == 'push' && github.ref_name || needs.bump.outputs.tag }}
         run: |
           VERSION=$(python3 scripts/bump-version.py --check-tag "$TAG")
-          python3 -m unittest tests/test_bump_version.py
-          cargo test --workspace --lib
-          cargo test -p waytrans-core --tests
+          python3 -m unittest tests.test_bump_version tests.test_live_recording_gate tests.test_release_workflow
+          ./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures
+          cargo test -p waytrans-wayland --test e2e_multi_vn_pipeline
           cargo test -p waytrans-cli
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
