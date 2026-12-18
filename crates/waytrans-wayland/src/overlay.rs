@@ -1006,20 +1006,50 @@ pub fn prepare_draw_items(
             } else {
                 None
             };
+            let max_h_in_surf = surf.and_then(|s| {
+                if s.bottom - 1 > s.top + 14 && s.right - 2 > s.left + 16 {
+                    Some((s.bottom - s.top - 2).max(16))
+                } else {
+                    None
+                }
+            });
             if let Some(surf) = surf {
-                let is_tight_pill =
-                    surf.height() <= (eff_h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
-                if is_tight_pill && surf.bottom - 1 > surf.top + 14 {
-                    cover_left = cover_left.max(surf.left + 2);
-                    let max_w_in_pill = (surf.right - 2 - cover_left).max(16);
-                    render_w = render_w.min(max_w_in_pill);
-                    cover_top = cover_top.max(surf.top + 1).min(surf.bottom - 15);
-                    label_h = label_h.min((surf.bottom - 1 - cover_top).max(20));
+                if surf.bottom - 1 > surf.top + 14 && surf.right - 2 > surf.left + 16 {
+                    cover_left =
+                        cover_left.clamp(surf.left + 2, (surf.right - 18).max(surf.left + 2));
+                    let max_w_in_surf = (surf.right - 2 - cover_left).max(16);
+                    render_w = render_w.min(max_w_in_surf);
+                    let max_h = max_h_in_surf.unwrap_or(label_h);
+                    label_h = label_h.min(max_h);
+                    cover_top = cover_top
+                        .max(surf.top + 1)
+                        .min((surf.bottom - 1 - label_h).max(surf.top + 1));
                 }
             }
             // Final shaped-glyph fit check: if clamping shrunk render_w or label_h below the
-            // measured text bounds, re-wrap and shrink font_px so text ink stays inside cover.
+            // measured text bounds, expand height within the sampled surface first, then
+            // re-wrap and shrink font_px so text ink stays inside cover.
             let final_inner_w = (render_w - pad_x * 2).max(8) as f32;
+            wrapped_text =
+                balanced_wrap_text(font_system, &item.trans, font_px, final_inner_w, font_name);
+            if let Some(max_h) = max_h_in_surf {
+                let (_, _, th, _) = measure_text(
+                    font_system,
+                    &wrapped_text,
+                    font_px,
+                    Some(final_inner_w),
+                    font_name,
+                );
+                let needed_h = th.ceil() as i32 + pad_y * 2;
+                if needed_h > label_h {
+                    label_h = needed_h.min(max_h);
+                    if let Some(surf) = surf {
+                        cover_top = cover_top
+                            .max(surf.top + 1)
+                            .min((surf.bottom - 1 - label_h).max(surf.top + 1));
+                    }
+                }
+            }
             let final_inner_h = (label_h - pad_y * 2).max(8) as f32;
             loop {
                 let (_, tw, th, _) = measure_text(
@@ -3150,5 +3180,115 @@ mod tests {
             "tight pill text ink leaked {} pixels outside cover rect {:?}",
             leaked, cover
         );
+    }
+
+    #[test]
+    fn speaker_anchors_to_sampled_nameplate_surface_and_never_to_dialogue_body() {
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+
+        let nameplate_surf = Rect::from_xywh(160, 428, 140, 62);
+        let speaker_src = Rect::from_xywh(180, 464, 60, 18);
+        let dialogue_surf = Rect::from_xywh(120, 492, 1000, 140);
+        let dialogue_src = Rect::from_xywh(140, 526, 920, 86);
+
+        let mut items = vec![
+            OverlayItem {
+                pos_x: speaker_src.left,
+                pos_y: speaker_src.top,
+                font_size: 20,
+                max_width: speaker_src.width(),
+                est_height: speaker_src.height(),
+                actual_w: speaker_src.width(),
+                trans: "Yosuke Hanamura (Junes Dept)".into(),
+                src_top_mon: speaker_src.top,
+                src_bottom_mon: speaker_src.bottom,
+                src_left_mon: speaker_src.left,
+                src_w: speaker_src.width(),
+                mask_mode: MaskMode::from_role("speaker"),
+                bg_patch: None,
+                bg_rgba: Some([34, 42, 58, 255]),
+                bg_gradient: None,
+                text_style: Some(waytrans_core::TextBlockStyle {
+                    fg_rgb: Some([250, 250, 252]),
+                    outline_rgba: Some([0, 0, 0, 200]),
+                    bg_rgba: [34, 42, 58, 255],
+                    bg_gradient: None,
+                    busy_background: false,
+                    surface_rect: Some(nameplate_surf),
+                    ink_rect: Some(speaker_src),
+                    centered_in_surface: false,
+                }),
+            },
+            OverlayItem {
+                pos_x: dialogue_src.left,
+                pos_y: dialogue_src.top,
+                font_size: 22,
+                max_width: dialogue_src.width(),
+                est_height: dialogue_src.height(),
+                actual_w: dialogue_src.width(),
+                trans: "Wait a second, what is going on here?".into(),
+                src_top_mon: dialogue_src.top,
+                src_bottom_mon: dialogue_src.bottom,
+                src_left_mon: dialogue_src.left,
+                src_w: dialogue_src.width(),
+                mask_mode: MaskMode::from_role("dialogue"),
+                bg_patch: None,
+                bg_rgba: Some([20, 24, 34, 255]),
+                bg_gradient: None,
+                text_style: Some(waytrans_core::TextBlockStyle {
+                    fg_rgb: Some([248, 248, 250]),
+                    outline_rgba: Some([0, 0, 0, 200]),
+                    bg_rgba: [20, 24, 34, 255],
+                    bg_gradient: None,
+                    busy_background: false,
+                    surface_rect: Some(dialogue_surf),
+                    ink_rect: Some(dialogue_src),
+                    centered_in_surface: false,
+                }),
+            },
+        ];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 2);
+        let sp = &prepared[0];
+        let sp_rect = Rect::from_xywh(sp.x, sp.y, sp.w, sp.h);
+        assert!(
+            sp_rect.left >= nameplate_surf.left
+                && sp_rect.right <= nameplate_surf.right
+                && sp_rect.top >= nameplate_surf.top
+                && sp_rect.bottom <= nameplate_surf.bottom,
+            "speaker rect {:?} must stay anchored inside sampled nameplate surface {:?}",
+            sp_rect,
+            nameplate_surf
+        );
+        let overlaps_dialogue = sp_rect.left < dialogue_surf.right
+            && sp_rect.right > dialogue_surf.left
+            && sp_rect.top < dialogue_surf.bottom
+            && sp_rect.bottom > dialogue_surf.top;
+        assert!(
+            !overlaps_dialogue,
+            "speaker rect {:?} must never anchor onto or overlap dialogue body rect {:?}",
+            sp_rect, dialogue_surf
+        );
+
+        let mut pixmap = Pixmap::new(1280, 720).unwrap();
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            sp,
+            &appearance,
+        );
+        assert_eq!(count_ink_outside_cover_rect(&pixmap, sp_rect), 0);
     }
 }
