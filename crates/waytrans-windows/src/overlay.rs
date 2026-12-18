@@ -9,8 +9,8 @@ use waytrans_core::layout::{
 #[cfg(not(target_os = "windows"))]
 use waytrans_core::WaytransError;
 use waytrans_core::{
-    BackgroundGradient, OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, Rect,
-    Result, TextBlockStyle,
+    BackgroundGradient, MaskMode, OverlayAppearance, OverlayItem, OverlayRenderer, Rect, Result,
+    TextBlockStyle,
 };
 
 /// Win32 extended window styles for click-through topmost layered overlay:
@@ -29,7 +29,7 @@ pub struct PreparedOverlayItem {
     pub h: i32,
     pub font_size: f32,
     pub text: String,
-    pub style: OverlayStyle,
+    pub mask_mode: MaskMode,
     pub bg_rgba: Option<[u8; 4]>,
     pub bg_gradient: Option<BackgroundGradient>,
     pub text_style: Option<TextBlockStyle>,
@@ -359,11 +359,10 @@ fn rasterize_subtitles_bgra_with_appearance(
     };
 
     for item in items {
-        let pad_x = if item.style == OverlayStyle::Inplace {
-            4.0
-        } else {
-            2.0
-        };
+        if item.mask_mode == MaskMode::Ignore {
+            continue;
+        }
+        let pad_x = 4.0;
         let text_max_w = (item.w as f32 - pad_x * 2.0).max(20.0);
         let (buf, _tw, th, _) = measure_text(
             font_system,
@@ -373,13 +372,14 @@ fn rasterize_subtitles_bgra_with_appearance(
             font_family,
         );
 
-        if item.style == OverlayStyle::Inplace {
-            let resolved =
-                appearance.resolve_inplace_style(item.bg_rgba, item.bg_gradient, item.text_style);
-            if appearance.contrast == waytrans_core::ContrastMode::Auto {
-                if let Some(patch) = &item.bg_patch {
-                    blit_background_patch(&mut pixmap, patch, resolved.bg_rgba[3]);
-                } else {
+        let resolved =
+            appearance.resolve_inplace_style(item.bg_rgba, item.bg_gradient, item.text_style);
+        if item.mask_mode == MaskMode::InkPatch
+            && appearance.contrast == waytrans_core::ContrastMode::Auto
+        {
+            if let Some(patch) = &item.bg_patch {
+                blit_background_patch(&mut pixmap, patch, resolved.bg_rgba[3]);
+            } else {
                     fill_inplace_patch(
                         &mut pixmap,
                         item.x,
@@ -457,40 +457,6 @@ fn rasterize_subtitles_bgra_with_appearance(
                 text_y,
                 TextColor::rgb(resolved.fg_rgb[0], resolved.fg_rgb[1], resolved.fg_rgb[2]),
             );
-        } else {
-            let tx = item.x + pad_x as i32;
-            let ty = item.y;
-            let outline = TextColor::rgb(0, 0, 0);
-            for (ox, oy) in [
-                (-1, 0),
-                (1, 0),
-                (0, -1),
-                (0, 1),
-                (-1, -1),
-                (1, 1),
-                (-1, 1),
-                (1, -1),
-            ] {
-                render_text_glyphs(
-                    &mut pixmap,
-                    font_system,
-                    swash_cache,
-                    &buf,
-                    tx + ox,
-                    ty + oy,
-                    outline,
-                );
-            }
-            render_text_glyphs(
-                &mut pixmap,
-                font_system,
-                swash_cache,
-                &buf,
-                tx,
-                ty,
-                TextColor::rgb(255, 255, 255),
-            );
-        }
     }
 
     // tiny-skia stores premultiplied RGBA; Win32 UpdateLayeredWindow expects premultiplied BGRA.
@@ -504,7 +470,6 @@ fn rasterize_subtitles_bgra_with_appearance(
 pub fn prepare_layout_items(
     items: &mut [OverlayItem],
     source_obstacles: &[Rect],
-    style: OverlayStyle,
     scan_offset: (i32, i32),
     mon_w: i32,
     mon_h: i32,
@@ -520,7 +485,7 @@ pub fn prepare_layout_items(
         let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
         let src_w = item.src_w.max(0);
 
-        if style == OverlayStyle::Inplace {
+        if item.mask_mode != MaskMode::Ignore {
             let pad_x: i32 = 4;
             let pad_y: i32 = 2;
             let cover_pad_x = inplace_bleed_x(src_h);
@@ -794,10 +759,7 @@ pub fn prepare_layout_items(
         }
     }
 
-    match style {
-        OverlayStyle::Above => resolve_subtitle_collisions(items, mon_h, source_obstacles, false),
-        OverlayStyle::Inplace => resolve_subtitle_collisions(items, mon_h, &[], true),
-    }
+    resolve_subtitle_collisions(items, mon_h, &[], true);
 
     let mut prepared = Vec::with_capacity(items.len());
     let mut masks = Vec::with_capacity(items.len());
@@ -806,6 +768,9 @@ pub fn prepare_layout_items(
         .zip(resolved_fonts.into_iter())
         .zip(resolved_texts.into_iter())
     {
+        if item.mask_mode == MaskMode::Ignore {
+            continue;
+        }
         prepared.push(PreparedOverlayItem {
             x: item.pos_x,
             y: item.pos_y,
@@ -813,7 +778,7 @@ pub fn prepare_layout_items(
             h: item.est_height,
             font_size: font_px,
             text,
-            style,
+            mask_mode: item.mask_mode,
             bg_patch: item.bg_patch.clone(),
             bg_rgba: item.bg_rgba,
             bg_gradient: item.bg_gradient,
@@ -1142,13 +1107,11 @@ impl OverlayRenderer for WindowsOverlay {
         &mut self,
         items: &mut [OverlayItem],
         source_obstacles: &[Rect],
-        style: OverlayStyle,
         scan_offset: (i32, i32),
     ) -> Result<Vec<Rect>> {
         let (_prepared, masks) = prepare_layout_items(
             items,
             source_obstacles,
-            style,
             scan_offset,
             self.mon_w,
             self.mon_h,
@@ -1226,6 +1189,7 @@ mod tests {
             src_w: 100,
             src_top_mon: 70,
             src_bottom_mon: 128,
+            mask_mode: waytrans_core::MaskMode::InkPatch,
             bg_patch: None,
             bg_rgba: Some([30, 80, 180, 255]),
             bg_gradient: None,
@@ -1240,6 +1204,7 @@ mod tests {
                     right: 200,
                     bottom: 120,
                 }),
+                ink_rect: None,
                 centered_in_surface: false,
                 busy_background: false,
             }),
@@ -1248,7 +1213,6 @@ mod tests {
         let (prepared, _) = prepare_layout_items(
             std::slice::from_mut(&mut item),
             &[],
-            OverlayStyle::Inplace,
             (0, 0),
             300,
             200,
@@ -1271,7 +1235,7 @@ mod tests {
             h: 44,
             font_size: 18.0,
             text: "Hello Windows HUD".to_string(),
-            style: OverlayStyle::Inplace,
+            mask_mode: waytrans_core::MaskMode::InkPatch,
             bg_patch: None,
             bg_rgba: Some([20, 30, 60, 240]),
             bg_gradient: None,

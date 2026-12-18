@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,14 +12,14 @@ use clap::{Parser, ValueEnum};
 use tracing::info;
 use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
 use waytrans_core::layout::compute_smart_placement;
-use waytrans_core::live::{LiveSession, LiveSessionConfig};
+use waytrans_core::live::{LiveSession, LiveSessionConfig, TextPipeSession};
 use waytrans_core::translator::{
-    detect_local_ollama_model, find_profile_for_window, unload_local_ollama_model,
+    detect_local_ollama_model, find_profile_for_windows, unload_local_ollama_model,
     TranslatorService,
 };
 use waytrans_core::{
     load_appearance_config, AppearanceOverrides, ContrastMode, DialogueBlock, Engine, Frame,
-    OverlayAppearance, OverlayItem, OverlayRenderer, OverlayStyle, ScreenCapture,
+    MaskMode, OverlayAppearance, OverlayItem, OverlayRenderer, ScreenCapture,
 };
 use waytrans_ocr::{
     read_blocks_from_frame, setup_japanese_models, setup_onnx_models, DynamicOcr, OcrBackendKind,
@@ -28,13 +28,13 @@ use waytrans_ocr::{
 #[cfg(target_os = "linux")]
 use waytrans_wayland::{
     check_slurp_dependency, copy_to_clipboard, get_active_monitor_geometry,
-    get_active_window_identity, notify_fallback, select_region_slurp, CaptureBackendPreference,
+    get_open_window_identities, notify_fallback, select_region_slurp, CaptureBackendPreference,
     GrimCapture, WaylandCapture, WaylandLayerOverlay,
 };
 
 #[cfg(target_os = "windows")]
 use waytrans_windows::{
-    copy_to_clipboard, get_active_monitor_geometry, get_active_window_identity, notify_fallback,
+    copy_to_clipboard, get_active_monitor_geometry, get_open_window_identities, notify_fallback,
     signal_stop_live, WindowsCapture, WindowsLiveInstance, WindowsOverlay,
 };
 
@@ -66,6 +66,13 @@ enum CliCaptureBackend {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliInputMode {
+    Vision,
+    Clipboard,
+    Stdin,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum CliContrast {
     Auto,
     High,
@@ -86,15 +93,19 @@ impl From<CliContrast> for ContrastMode {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum CliOcrEngine {
+    Auto,
     Tesseract,
     Onnx,
+    Meiki,
 }
 
 impl From<CliOcrEngine> for OcrBackendKind {
     fn from(e: CliOcrEngine) -> Self {
         match e {
+            CliOcrEngine::Auto => OcrBackendKind::Auto,
             CliOcrEngine::Tesseract => OcrBackendKind::Tesseract,
             CliOcrEngine::Onnx => OcrBackendKind::Onnx,
+            CliOcrEngine::Meiki => OcrBackendKind::Meiki,
         }
     }
 }
@@ -110,14 +121,6 @@ impl From<CliCaptureBackend> for CaptureBackendPreference {
     }
 }
 
-impl From<CliStyle> for OverlayStyle {
-    fn from(s: CliStyle) -> Self {
-        match s {
-            CliStyle::Above => OverlayStyle::Above,
-            CliStyle::Inplace => OverlayStyle::Inplace,
-        }
-    }
-}
 
 fn resolve_engine_and_model(
     cli_engine: CliEngine,
@@ -208,8 +211,6 @@ struct Args {
     zone: CliZone,
 
     /// Live overlay placement style
-    #[arg(long, value_enum, default_value_t = CliStyle::Inplace)]
-    style: CliStyle,
 
     #[arg(
         long,
@@ -281,10 +282,26 @@ struct Args {
 
     #[arg(
         long,
+        env = "WAYTRANS_INPUT",
+        value_enum,
+        default_value_t = CliInputMode::Vision,
+        help = "Live input source ('vision', 'clipboard' for Ren'Py/hookers, or 'stdin' pipe)"
+    )]
+    input: CliInputMode,
+
+    #[arg(
+        long,
+        default_value_t = 2,
+        help = "Quiet frames required before OCR runs on overlay-excluded vision capture (0 disables)"
+    )]
+    settle_frames: u32,
+
+    #[arg(
+        long,
         env = "WAYTRANS_OCR_ENGINE",
         value_enum,
-        default_value_t = CliOcrEngine::Tesseract,
-        help = "OCR backend engine ('tesseract' or 'onnx')"
+        default_value_t = CliOcrEngine::Auto,
+        help = "OCR backend engine ('auto', 'meiki', 'onnx', or 'tesseract')"
     )]
     ocr_engine: CliOcrEngine,
 
@@ -408,6 +425,226 @@ fn stop_live() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn tool_available(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file()))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
+    let appearance = match resolve_overlay_appearance(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Appearance config error: {e}");
+            notify_fallback("Config Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(pid_path);
+            return 1;
+        }
+    };
+
+    let (_mon_x, _mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+        let (engine, resolved_api_url, resolved_model) =
+        resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
+    let engine_desc = match (&engine, &resolved_model) {
+        (Engine::OpenAi, Some(m)) => format!("ollama:{m}"),
+        _ => engine.as_str().to_string(),
+    };
+    let input_desc = match args.input {
+        CliInputMode::Clipboard => "clipboard (zero-OCR)",
+        CliInputMode::Stdin => "stdin pipe (zero-OCR)",
+        CliInputMode::Vision => "vision",
+    };
+    info!("Live capture backend: text-pipe ({input_desc}, captures_own_overlay=false)");
+
+    let calibrated_box: Option<waytrans_core::Rect> = if args.region {
+        if let Err(e) = check_slurp_dependency() {
+            notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(pid_path);
+            return 1;
+        }
+        notify_fallback("Live Mode", "Select region to watch...", "waytrans");
+        match select_region_slurp("#a6e3a1", "#1e1e2e66") {
+            Ok(Some((rx, ry, rw, rh))) => {
+                if rw < 25 || rh < 15 {
+                    notify_fallback("Live Mode", "Selected region was too small.", "waytrans");
+                    let _ = fs::remove_file(pid_path);
+                    return 0;
+                }
+                let local_x = rx - _mon_x;
+                let local_y = ry - _mon_y;
+                Some(waytrans_core::Rect::from_xywh(
+                    local_x,
+                    local_y,
+                    rw as i32,
+                    rh as i32,
+                ))
+            }
+            Ok(None) => {
+                println!("Selection cancelled.");
+                let _ = fs::remove_file(pid_path);
+                return 0;
+            }
+            Err(e) => {
+                notify_fallback("Capture Error", &e.to_string(), "waytrans");
+                let _ = fs::remove_file(pid_path);
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
+    let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
+        Ok(o) => o,
+        Err(e) => {
+            notify_fallback("Overlay Error", &e.to_string(), "waytrans");
+            let _ = fs::remove_file(pid_path);
+            return 1;
+        }
+    };
+
+    notify_fallback(
+        "Game HUD Mode Active",
+        &format!("Zero-OCR text pipe [{input_desc} | {engine_desc}].\nPress Super+Alt+L to stop."),
+        &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
+    );
+
+    let resolved_profile = args
+        .profile
+        .clone()
+        .or_else(|| find_profile_for_windows(&get_open_window_identities(), None));
+    let translator = Arc::new(
+        TranslatorService::new(
+            engine,
+            resolved_api_url.clone(),
+            resolved_model.clone(),
+            None,
+        )
+        .with_profile(resolved_profile),
+    );
+    translator.load_persistent_cache();
+
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let r = Arc::clone(&running);
+        let _ = ctrlc::set_handler(move || {
+            r.store(false, Ordering::SeqCst);
+        });
+    }
+
+    let tray_state = tray::TrayState {
+        enabled: Arc::new(AtomicBool::new(true)),
+        running: Arc::clone(&running),
+            };
+    let tray_guard = if !args.no_tray {
+        tray::start_tray(tray_state.clone())
+    } else {
+        None
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader_running = Arc::clone(&running);
+    let stdin_eof = Arc::new(AtomicBool::new(false));
+    match args.input {
+        CliInputMode::Clipboard => {
+            if !tool_available("wl-paste") {
+                notify_fallback(
+                    "Live Mode Error",
+                    "Missing required clipboard tool: wl-paste. Install it via your package manager.",
+                    "waytrans",
+                );
+                let _ = fs::remove_file(pid_path);
+                return 1;
+            }
+            thread::spawn(move || {
+                let mut last = String::new();
+                while reader_running.load(Ordering::SeqCst) {
+                    if let Ok(output) = std::process::Command::new("wl-paste")
+                        .args(["--no-newline", "--type", "text"])
+                        .output()
+                    {
+                        if output.status.success() {
+                            if let Ok(text) = String::from_utf8(output.stdout) {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() && trimmed != last {
+                                    last = trimmed.to_string();
+                                    let _ = tx.send(last.clone());
+                                }
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                }
+            });
+        }
+        CliInputMode::Stdin => {
+            let eof_flag = Arc::clone(&stdin_eof);
+            thread::spawn(move || {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    if !reader_running.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(text) = line {
+                        if !text.trim().is_empty() {
+                            let _ = tx.send(text);
+                        }
+                    }
+                }
+                eof_flag.store(true, Ordering::SeqCst);
+            });
+        }
+        CliInputMode::Vision => {}
+    }
+
+    let mut session = TextPipeSession::new(
+        overlay,
+        Arc::clone(&translator),
+        args.source.clone(),
+        args.target.clone(),
+                mon_w,
+        mon_h,
+        calibrated_box,
+    );
+
+    while running.load(Ordering::SeqCst) {
+        let is_enabled = tray_state.enabled.load(Ordering::Relaxed);
+        if session.set_paused(!is_enabled) {
+            if let Some(ref tg) = tray_guard {
+                tg.refresh();
+            }
+        }
+        if !is_enabled {
+            while rx.try_recv().is_ok() {}
+            thread::sleep(Duration::from_millis(80));
+            continue;
+        }
+
+        while let Ok(payload) = rx.try_recv() {
+            session.ingest_raw(&payload);
+        }
+        if matches!(args.input, CliInputMode::Stdin)
+            && stdin_eof.swap(false, Ordering::SeqCst)
+        {
+            info!("Text-pipe stdin reached EOF; keeping final subtitle until stopped");
+        }
+        session.poll_render();
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    session.shutdown();
+    translator.save_persistent_cache();
+    if engine == Engine::OpenAi {
+        unload_local_ollama_model(resolved_api_url.as_deref(), resolved_model.as_deref());
+    }
+    let _ = fs::remove_file(pid_path);
+    info!("Text-pipe live translation stopped cleanly");
+    0
+}
+
+#[cfg(target_os = "linux")]
 fn run_live_loop(args: &Args) -> i32 {
     let Some(_lock) = acquire_live_lock() else {
         stop_live();
@@ -423,6 +660,10 @@ fn run_live_loop(args: &Args) -> i32 {
 
     let pid_path = pid_file_path();
     let _ = fs::write(&pid_path, std::process::id().to_string());
+
+    if !matches!(args.input, CliInputMode::Vision) {
+        return run_text_pipe_loop(args, &pid_path);
+    }
 
     let use_fullscreen = !args.region;
     if !use_fullscreen {
@@ -489,16 +730,11 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     };
 
-    let style: OverlayStyle = args.style.into();
-    let (engine, resolved_api_url, resolved_model) =
+        let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
     let engine_desc = match (&engine, &resolved_model) {
         (Engine::OpenAi, Some(m)) => format!("ollama:{m}"),
         _ => engine.as_str().to_string(),
-    };
-    let style_desc = match style {
-        OverlayStyle::Above => "above original text (learning mode)",
-        OverlayStyle::Inplace => "in-place overlay",
     };
     let capture = match WaylandCapture::open(
         args.capture_backend.into(),
@@ -537,15 +773,15 @@ fn run_live_loop(args: &Args) -> i32 {
     notify_fallback(
         "Game HUD Mode Active",
         &format!(
-            "🎮 Monitoring ({scan_w}x{scan_h}) [{style_desc} | {engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
+            "🎮 Monitoring ({scan_w}x{scan_h}) [{engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
         ),
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
 
-    let resolved_profile = args.profile.clone().or_else(|| {
-        get_active_window_identity()
-            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
-    });
+    let resolved_profile = args
+        .profile
+        .clone()
+        .or_else(|| find_profile_for_windows(&get_open_window_identities(), None));
     if args.profile.is_none() {
         if let Some(ref p) = resolved_profile {
             info!("Matched window profile: {p}");
@@ -574,8 +810,7 @@ fn run_live_loop(args: &Args) -> i32 {
     let tray_state = tray::TrayState {
         enabled: Arc::new(AtomicBool::new(true)),
         running: Arc::clone(&running),
-        style: Arc::new(Mutex::new(style)),
-    };
+            };
     let tray_guard = if !args.no_tray {
         tray::start_tray(tray_state.clone())
     } else {
@@ -593,9 +828,9 @@ fn run_live_loop(args: &Args) -> i32 {
         args.source.clone(),
         args.target.clone(),
         effective_psm,
-        style,
-        base_interval,
-    );
+                base_interval,
+    )
+    .with_smart_vn_pipeline(args.settle_frames);
     let mut session = LiveSession::new(
         capture,
         ocr,
@@ -616,9 +851,6 @@ fn run_live_loop(args: &Args) -> i32 {
             thread::sleep(Duration::from_millis(100));
             continue;
         }
-
-        let current_style = *tray_state.style.lock().unwrap();
-        session.set_style(current_style);
 
         let next_delay = session.tick(Instant::now());
         thread::sleep(next_delay);
@@ -681,10 +913,10 @@ fn run_oneshot(args: &Args) -> i32 {
         .map(|b| b.combined_text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let resolved_profile = args.profile.clone().or_else(|| {
-        get_active_window_identity()
-            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
-    });
+    let resolved_profile = args
+        .profile
+        .clone()
+        .or_else(|| find_profile_for_windows(&get_open_window_identities(), None));
     let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
     let translator = TranslatorService::new(
@@ -745,7 +977,7 @@ fn run_oneshot(args: &Args) -> i32 {
                 mon_h as i32,
                 scan_offset,
             );
-            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, scan_offset);
+            let _ = overlay.update_subtitles(&mut items, &[], scan_offset);
             let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
             thread::sleep(Duration::from_secs(wait_secs));
             overlay.shutdown();
@@ -790,8 +1022,7 @@ fn run_live_loop(args: &Args) -> i32 {
         CliZone::All => (mon_x, mon_y, mon_w, mon_h),
     };
 
-    let style: OverlayStyle = args.style.into();
-    let (engine, resolved_api_url, resolved_model) =
+        let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
 
     let capture =
@@ -844,8 +1075,7 @@ fn run_live_loop(args: &Args) -> i32 {
     let tray_state = tray::TrayState {
         enabled: Arc::new(AtomicBool::new(true)),
         running: Arc::clone(&running),
-        style: Arc::new(Mutex::new(style)),
-    };
+            };
     let _tray_guard = if !args.no_tray {
         tray::start_tray(tray_state.clone())
     } else {
@@ -862,8 +1092,7 @@ fn run_live_loop(args: &Args) -> i32 {
         args.source.clone(),
         args.target.clone(),
         effective_psm,
-        style,
-        base_interval,
+                base_interval,
     );
     let mut session = LiveSession::new(
         capture,
@@ -983,7 +1212,7 @@ fn run_oneshot(args: &Args) -> i32 {
                 mon_h as i32,
                 (0, 0),
             );
-            let _ = overlay.update_subtitles(&mut items, &[], OverlayStyle::Inplace, (0, 0));
+            let _ = overlay.update_subtitles(&mut items, &[], (0, 0));
             let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
             thread::sleep(Duration::from_secs(wait_secs));
             overlay.shutdown();
@@ -1030,8 +1259,7 @@ fn build_oneshot_overlay_items(
             mon_w,
             mon_h,
             scan_offset,
-            OverlayStyle::Inplace,
-        );
+                    );
         let sampled_style = sample_text_block_style(frame, block.rect());
         let text_style = sampled_style.map(|mut st| {
             if let Some(ref mut surf) = st.surface_rect {
@@ -1059,6 +1287,7 @@ fn build_oneshot_overlay_items(
             bg_rgba: sampled_style.map(|s| s.bg_rgba),
             bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
             text_style,
+            mask_mode: MaskMode::InkPatch,
         });
     }
     if items.is_empty() && !fallback_translation.trim().is_empty() {
@@ -1090,6 +1319,7 @@ fn build_oneshot_overlay_items(
             bg_rgba: sampled_style.map(|s| s.bg_rgba),
             bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
             text_style,
+            mask_mode: MaskMode::InkPatch,
         });
     }
     items
@@ -1138,6 +1368,9 @@ fn main() {
         let result = match args.ocr_engine {
             CliOcrEngine::Tesseract => setup_japanese_models(),
             CliOcrEngine::Onnx => setup_onnx_models(args.onnx_model_dir.as_deref()).map(|_| ()),
+            CliOcrEngine::Auto | CliOcrEngine::Meiki => {
+                waytrans_ocr::setup_meiki_models(args.onnx_model_dir.as_deref()).map(|_| ())
+            }
         };
         if let Err(e) = result {
             eprintln!("Error setting up models: {e}");
@@ -1162,6 +1395,7 @@ mod tests {
     fn parses_capture_backend_flag_with_auto_default() {
         let default_args = Args::try_parse_from(["waytrans", "--live"]).unwrap();
         assert_eq!(default_args.capture_backend, CliCaptureBackend::Auto);
+        assert_eq!(default_args.ocr_engine, CliOcrEngine::Auto);
 
         let portal_args =
             Args::try_parse_from(["waytrans", "--live", "--capture-backend", "portal"]).unwrap();

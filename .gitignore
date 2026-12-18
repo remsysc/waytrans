@@ -5,3 +5,5 @@ build/
 *.png
 !packages/website/public/images/*.png
 !tests/fixtures/.gitkeep
+!tests/fixtures/*.png
+!tests/fixtures/vn/*.png

@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
+use waytrans_core::settle::StaticHudFilter;
+use waytrans_core::vn_layout::{VnLayoutTracker, VnSceneArchetype};
 use waytrans_core::{
-    Frame, OverlayItem, OverlayRenderer, OverlayStyle, Rect, Result as CoreResult, ScreenCapture,
+    Frame, OverlayItem, OverlayRenderer, Rect, Result as CoreResult, ScreenCapture,
 };
 use waytrans_ocr::{read_blocks_from_frame, TesseractOcr};
 
@@ -44,10 +46,11 @@ fn real_game_frames_match_expected_json() {
 
     for (name, spec) in specs {
         let img_path = fixtures_dir.join(format!("{name}.png"));
-        if !img_path.exists() {
-            eprintln!("Skipping missing local fixture: {}", img_path.display());
-            continue;
-        }
+        assert!(
+            img_path.exists(),
+            "missing tracked fixture {}: every expected.json entry must have its PNG committed (see .gitignore fixture exceptions)",
+            img_path.display()
+        );
         let dyn_img = image::open(&img_path).expect("open fixture png").to_rgb8();
         let frame = Frame::new(dyn_img.width(), dyn_img.height(), dyn_img.into_raw());
         let masks: Vec<Rect> = spec
@@ -154,7 +157,6 @@ impl OverlayRenderer for FixtureOverlay {
         &mut self,
         items: &mut [OverlayItem],
         _source_obstacles: &[Rect],
-        _style: OverlayStyle,
         scan_offset: (i32, i32),
     ) -> CoreResult<Vec<Rect>> {
         let mut st = self.shared.lock().unwrap();
@@ -247,7 +249,7 @@ fn real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay() 
         },
         worker,
         None,
-        LiveSessionConfig::new("ja", "en", 11, OverlayStyle::Inplace, Duration::from_millis(150)),
+        LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150)),
         t0,
     );
 
@@ -318,3 +320,455 @@ fn real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay() 
     drop(st);
     session.shutdown();
 }
+
+fn fixture_dirs() -> Vec<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    vec![
+        manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests")
+            .join("fixtures"),
+        PathBuf::from("/home/rem/project/waytrans/tests/fixtures"),
+    ]
+}
+
+#[test]
+fn smart_vn_pipeline_never_merges_persona4_choices() {
+    let ocr = TesseractOcr::new(true, true);
+    if ocr.check_available().is_err() {
+        eprintln!("Skipping smart VN pipeline fixture test: libtesseract not available");
+        return;
+    }
+
+    let mut checked_choices = false;
+    let mut visited = 0usize;
+
+    for dir in fixture_dirs() {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("png") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_string_lossy().to_string();
+            let Ok(img) = image::open(&path) else { continue };
+            let rgb = img.to_rgb8();
+            let frame = Frame::new(rgb.width(), rgb.height(), rgb.into_raw());
+            let Ok(raw) = read_blocks_from_frame(&ocr, &frame, "ja", 11, &[], 30.0, 62.0) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+
+            let mut hud = StaticHudFilter::new(3);
+            let filtered = hud.filter_scene(raw, frame.width as i32, frame.height as i32, (0, 0));
+            let mut layout = VnLayoutTracker::new(12);
+            let archetype = layout.classify(filtered, frame.width as i32, frame.height as i32);
+            visited += 1;
+
+            if name == "choices_second_selected" || name == "p4g_question_choices" {
+                checked_choices = true;
+                assert!(
+                    matches!(
+                        &archetype,
+                        VnSceneArchetype::ChoiceMenu { choices, .. } if choices.len() >= 2
+                    ),
+                    "{name} must classify as a choice menu, not a merged ADV block: {:?}",
+                    archetype
+                );
+            }
+        }
+    }
+
+    assert!(visited > 0, "expected at least one fixture to run through the VN pipeline");
+    if !checked_choices {
+        eprintln!("choices_second_selected.png not found in any fixture dir; skipping its assertion");
+    }
+}
+
+#[test]
+fn real_narration_fixture_sweeps_leading_cursor_in_background_patch() {
+    use waytrans_core::diff::sample_background_patch;
+
+    let ocr = TesseractOcr::new(true, true);
+    if ocr.check_available().is_err() {
+        eprintln!("Skipping narration cursor fixture test: libtesseract not available");
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let img_path = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("p4g_narration_cursor.png");
+    let img = image::open(&img_path)
+        .expect("open p4g_narration_cursor.png")
+        .to_rgb8();
+    let frame = Frame::new(img.width(), img.height(), img.into_raw());
+    let blocks = read_blocks_from_frame(&ocr, &frame, "ja", 11, &[], 30.0, 62.0)
+        .expect("read_blocks_from_frame");
+    let blk = blocks
+        .iter()
+        .find(|b| b.combined_text.contains("明日"))
+        .expect("narration block detected");
+    let patch = sample_background_patch(&frame, blk.rect())
+        .expect("narration background patch");
+
+    // Verify bright ink pixels of the leading `>` glyph around x=196..228, y=866..924 are masked.
+    let mut bright_cursor_px = 0usize;
+    let mut masked_cursor_px = 0usize;
+    for y in 866..924usize {
+        for x in 192..232usize {
+            let fi = (y * frame.width as usize + x) * 3;
+            let luma = (frame.rgb[fi] as u32 + frame.rgb[fi + 1] as u32 + frame.rgb[fi + 2] as u32) / 3;
+            if luma > 120 {
+                bright_cursor_px += 1;
+                let px = x as i32;
+                let py = y as i32;
+                if px >= patch.left
+                    && py >= patch.top
+                    && px < patch.left + patch.width as i32
+                    && py < patch.top + patch.height as i32
+                {
+                    let li = (py - patch.top) as usize * patch.width as usize
+                        + (px - patch.left) as usize;
+                    if patch.mask[li] >= 180 {
+                        masked_cursor_px += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        bright_cursor_px > 20 && masked_cursor_px * 100 >= bright_cursor_px * 90,
+        "leading `>` cursor pixels must be masked by InkPatch: masked {masked_cursor_px}/{bright_cursor_px} (ocr rect={:?}, patch left={} w={})",
+        blk.rect(),
+        patch.left,
+        patch.width
+    );
+}
+
+fn char_error_rate(reference: &str, hypothesis: &str) -> f64 {
+    let r: Vec<char> = reference.chars().filter(|c| !c.is_whitespace()).collect();
+    let h: Vec<char> = hypothesis.chars().filter(|c| !c.is_whitespace()).collect();
+    if r.is_empty() {
+        return if h.is_empty() { 0.0 } else { 1.0 };
+    }
+    let mut prev: Vec<usize> = (0..=h.len()).collect();
+    let mut curr = vec![0usize; h.len() + 1];
+    for (i, &rc) in r.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &hc) in h.iter().enumerate() {
+            let cost = usize::from(rc != hc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[h.len()] as f64 / r.len() as f64
+}
+
+#[test]
+fn ab_benchmark_ocr_engines_on_fixtures() {
+    use waytrans_ocr::{DynamicOcr, OcrBackendKind};
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixtures_dir = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures");
+    let expected_raw =
+        fs::read_to_string(fixtures_dir.join("expected.json")).expect("read expected.json");
+    let specs: HashMap<String, ExpectedSpec> =
+        serde_json::from_str(&expected_raw).expect("parse expected.json");
+
+    let mut loaded_frames: Vec<(String, Frame, ExpectedSpec)> = Vec::new();
+    for (name, spec) in specs {
+        let img_path = fixtures_dir.join(format!("{name}.png"));
+        if !img_path.exists() {
+            continue;
+        }
+        let dyn_img = image::open(&img_path).expect("open fixture png").to_rgb8();
+        let frame = Frame::new(dyn_img.width(), dyn_img.height(), dyn_img.into_raw());
+        loaded_frames.push((name, frame, spec));
+    }
+    if loaded_frames.is_empty() {
+        return;
+    }
+
+    let engines = [
+        ("tesseract", DynamicOcr::new(OcrBackendKind::Tesseract, true, true, None)),
+        ("onnx", DynamicOcr::new(OcrBackendKind::Onnx, true, true, None)),
+        ("meiki", DynamicOcr::new(OcrBackendKind::Meiki, true, true, None)),
+    ];
+
+    for (engine_name, engine) in engines {
+        if let Err(err) = engine.check_available() {
+            eprintln!("[ocr-bench] {engine_name}: skipped ({err})");
+            continue;
+        }
+        let mut total_cer = 0.0;
+        let mut cer_samples = 0usize;
+        let mut total_ms = 0.0;
+        let mut total_blocks = 0usize;
+
+        for (name, frame, spec) in &loaded_frames {
+            let masks: Vec<Rect> = spec
+                .mask_rects
+                .iter()
+                .map(|&[x, y, w, h]| Rect::from_xywh(x, y, w, h))
+                .collect();
+            let t0 = Instant::now();
+            let blocks = read_blocks_from_frame(&engine, frame, "ja", 11, &masks, 30.0, 62.0)
+                .unwrap_or_else(|e| {
+                    eprintln!("[ocr-bench] {engine_name} ERR: {e}");
+                    Vec::new()
+                });
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            total_ms += elapsed_ms;
+            total_blocks += blocks.len().max(1);
+
+            for b in &blocks {
+                eprintln!(
+                    "[ocr-bench]   {engine_name} block ({},{} {}x{}): {:?}",
+                    b.left,
+                    b.top,
+                    b.width(),
+                    b.height(),
+                    b.combined_text
+                );
+            }
+            let joined: String = blocks
+                .iter()
+                .map(|b| b.combined_text.as_str())
+                .collect::<Vec<_>>()
+                .join("");
+            if !spec.contains.is_empty() {
+                let expected_joined = spec.contains.join("");
+                let cer = char_error_rate(&expected_joined, &joined);
+                total_cer += cer;
+                cer_samples += 1;
+                eprintln!(
+                    "[ocr-bench] {engine_name} | {name}: blocks={} elapsed={elapsed_ms:.1}ms filtered_cer={cer:.3}",
+                    blocks.len()
+                );
+            }
+            if let Some(max_blocks) = spec.max_blocks {
+                assert!(
+                    blocks.len() <= max_blocks,
+                    "[{engine_name}] {name}: expected <= {max_blocks} blocks, got {:?}",
+                    blocks.iter().map(|b| &b.combined_text).collect::<Vec<_>>()
+                );
+            }
+        }
+        let avg_cer = if cer_samples > 0 {
+            total_cer / cer_samples as f64
+        } else {
+            0.0
+        };
+        let per_block_ms = total_ms / total_blocks.max(1) as f64;
+        eprintln!(
+            "[ocr-bench] SUMMARY {engine_name}: filtered_avg_cer={avg_cer:.3} per_block={per_block_ms:.1}ms total={total_ms:.1}ms"
+        );
+        assert!(
+            avg_cer < 0.12,
+            "[{engine_name}] filtered dialogue avg CER {avg_cer:.3} exceeded 0.12 threshold"
+        );
+    }
+}
+
+#[derive(Deserialize)]
+struct VnManifest {
+    schema_version: u32,
+    defect_categories: HashMap<String, String>,
+    fixtures: Vec<VnFixtureEntry>,
+}
+
+#[derive(Deserialize)]
+struct VnFixtureEntry {
+    file: String,
+    id: String,
+    role: String,
+    #[serde(default)]
+    source_reference: Option<String>,
+    #[serde(default)]
+    paired_bug_capture: Option<String>,
+    #[serde(default)]
+    observed_defects: Vec<String>,
+    expected: VnExpectedSpec,
+}
+
+#[derive(Deserialize)]
+struct VnExpectedSpec {
+    #[serde(default)]
+    ocr_contains: Vec<String>,
+    max_blocks: Option<usize>,
+    #[serde(default)]
+    visual_invariants: Vec<String>,
+    #[serde(default)]
+    subsystems: Vec<String>,
+}
+
+#[test]
+fn vn_bug_manifest_is_valid_and_raw_references_match_expectations() {
+    use std::collections::HashSet;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let vn_dir = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("vn");
+
+    let manifest_path = vn_dir.join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path).expect("read tests/fixtures/vn/manifest.json");
+    let manifest: VnManifest =
+        serde_json::from_str(&raw).expect("parse tests/fixtures/vn/manifest.json");
+
+    assert_eq!(manifest.schema_version, 1, "unsupported VN manifest schema_version");
+    assert!(!manifest.fixtures.is_empty(), "VN manifest must not be empty");
+
+    let mut seen_ids = HashSet::new();
+    let mut mapped_files = HashSet::new();
+    for entry in &manifest.fixtures {
+        assert!(!entry.id.trim().is_empty(), "fixture id must not be empty");
+        assert!(
+            seen_ids.insert(entry.id.clone()),
+            "duplicate fixture id in VN manifest: {}",
+            entry.id
+        );
+        assert!(
+            matches!(entry.role.as_str(), "bug_capture" | "raw_source_reference"),
+            "{}: invalid role {:?}",
+            entry.id,
+            entry.role
+        );
+        assert!(
+            !entry.expected.visual_invariants.is_empty(),
+            "{}: expected.visual_invariants must not be empty",
+            entry.id
+        );
+        assert!(
+            !entry.expected.subsystems.is_empty(),
+            "{}: expected.subsystems must not be empty",
+            entry.id
+        );
+        for defect in &entry.observed_defects {
+            assert!(
+                manifest.defect_categories.contains_key(defect),
+                "{}: unknown defect category {:?}",
+                entry.id,
+                defect
+            );
+        }
+
+        let img_path = vn_dir.join(&entry.file);
+        assert!(
+            img_path.exists(),
+            "{}: missing fixture image {}",
+            entry.id,
+            img_path.display()
+        );
+        let dyn_img = image::open(&img_path)
+            .unwrap_or_else(|e| panic!("{}: failed to decode {}: {e}", entry.id, entry.file));
+        assert!(
+            dyn_img.width() > 0 && dyn_img.height() > 0,
+            "{}: empty image dimensions",
+            entry.id
+        );
+
+        if let Some(ref src_ref) = entry.source_reference {
+            assert!(
+                vn_dir.join(src_ref).exists(),
+                "{}: missing source_reference {:?}",
+                entry.id,
+                src_ref
+            );
+        }
+        if let Some(ref paired) = entry.paired_bug_capture {
+            assert!(
+                vn_dir.join(paired).exists(),
+                "{}: missing paired_bug_capture {:?}",
+                entry.id,
+                paired
+            );
+        }
+
+        mapped_files.insert(entry.file.clone());
+    }
+
+    for dir_entry in fs::read_dir(&vn_dir).expect("read tests/fixtures/vn") {
+        let path = dir_entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("png") {
+            let file_name = path.file_name().unwrap().to_string_lossy().to_string();
+            assert!(
+                mapped_files.contains(&file_name),
+                "unmapped PNG in tests/fixtures/vn: {file_name:?} (add it to manifest.json)"
+            );
+        }
+    }
+
+    let ocr = waytrans_ocr::DynamicOcr::new(waytrans_ocr::OcrBackendKind::Auto, true, true, None);
+    if ocr.check_available().is_err() {
+        eprintln!("Skipping raw_source_reference OCR checks: no OCR backend available");
+        return;
+    }
+
+    for entry in manifest
+        .fixtures
+        .iter()
+        .filter(|e| e.role == "raw_source_reference")
+    {
+        let img_path = vn_dir.join(&entry.file);
+        let rgb = image::open(&img_path).expect("open raw reference").to_rgb8();
+        let frame = Frame::new(rgb.width(), rgb.height(), rgb.into_raw());
+        let blocks = read_blocks_from_frame(&ocr, &frame, "ja", 11, &[], 30.0, 62.0)
+            .expect("read_blocks_from_frame on raw_source_reference");
+        let texts: Vec<String> = blocks.into_iter().map(|b| b.combined_text).collect();
+
+        if !entry.expected.ocr_contains.is_empty() {
+            let expected_joined = entry.expected.ocr_contains.join("");
+            let got_joined = texts.join("");
+            let cer = char_error_rate(&expected_joined, &got_joined);
+            assert!(
+                cer < 0.15,
+                "{} ({}) [{}]: CER {cer:.3} >= 0.15; expected {:?}, got {:?}",
+                entry.id,
+                entry.file,
+                ocr.backend_name(),
+                entry.expected.ocr_contains,
+                texts
+            );
+        }
+        if let Some(max_blocks) = entry.expected.max_blocks {
+            assert!(
+                texts.len() <= max_blocks,
+                "{} ({}) [{}]: expected <= {max_blocks} blocks, got {texts:?}",
+                entry.id,
+                entry.file,
+                ocr.backend_name()
+            );
+        }
+    }
+}
+
+
+

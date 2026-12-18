@@ -1,3 +1,4 @@
+pub mod meiki;
 pub mod onnx;
 pub mod tesseract;
 
@@ -5,6 +6,7 @@ use std::path::PathBuf;
 
 use waytrans_core::{Frame, OcrEngine, OcrLine, Rect, Result};
 
+pub use meiki::{setup_meiki_models, MeikiModelPaths, MeikiOcr};
 pub use onnx::{setup_onnx_models, OnnxModelPaths, OnnxOcr};
 pub use tesseract::{setup_japanese_models, TesseractOcr};
 pub use waytrans_core::ocr::read_blocks_from_frame;
@@ -12,14 +14,17 @@ pub use waytrans_core::ocr::read_blocks_from_frame;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OcrBackendKind {
     #[default]
+    Auto,
     Tesseract,
     Onnx,
+    Meiki,
 }
 
-/// Runtime-selectable OCR engine backing `--ocr-engine tesseract|onnx`.
+/// Runtime-selectable OCR engine backing `--ocr-engine auto|tesseract|onnx|meiki`.
 pub enum DynamicOcr {
     Tesseract(TesseractOcr),
     Onnx(OnnxOcr),
+    Meiki(MeikiOcr),
 }
 
 impl DynamicOcr {
@@ -30,8 +35,20 @@ impl DynamicOcr {
         onnx_model_dir: Option<PathBuf>,
     ) -> Self {
         match kind {
+            OcrBackendKind::Auto => {
+                let meiki = MeikiOcr::new(onnx_model_dir.clone());
+                if meiki.check_available().is_ok() {
+                    return Self::Meiki(meiki);
+                }
+                let onnx = OnnxOcr::new(onnx_model_dir);
+                if onnx.check_available().is_ok() {
+                    return Self::Onnx(onnx);
+                }
+                Self::Tesseract(TesseractOcr::new(fast_mode, horizontal_only))
+            }
             OcrBackendKind::Tesseract => Self::Tesseract(TesseractOcr::new(fast_mode, horizontal_only)),
             OcrBackendKind::Onnx => Self::Onnx(OnnxOcr::new(onnx_model_dir)),
+            OcrBackendKind::Meiki => Self::Meiki(MeikiOcr::new(onnx_model_dir)),
         }
     }
 
@@ -39,6 +56,7 @@ impl DynamicOcr {
         match self {
             Self::Tesseract(_) => "tesseract",
             Self::Onnx(_) => "onnx",
+            Self::Meiki(_) => "meiki",
         }
     }
 
@@ -46,6 +64,7 @@ impl DynamicOcr {
         match self {
             Self::Tesseract(t) => t.check_available(),
             Self::Onnx(o) => o.check_available().map(|_| ()),
+            Self::Meiki(m) => m.check_available().map(|_| ()),
         }
     }
 }
@@ -67,6 +86,21 @@ impl OcrEngine for DynamicOcr {
             Self::Onnx(o) => {
                 o.read_lines(frame, mask_rects, lang, psm, min_confidence, min_line_confidence)
             }
+            Self::Meiki(m) => {
+                m.read_lines(frame, mask_rects, lang, psm, min_confidence, min_line_confidence)
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_ocr_falls_back_to_tesseract_when_neural_models_missing() {
+        let missing = PathBuf::from("/nonexistent/waytrans-test-models-dir");
+        let ocr = DynamicOcr::new(OcrBackendKind::Auto, false, false, Some(missing));
+        assert_eq!(ocr.backend_name(), "tesseract");
     }
 }

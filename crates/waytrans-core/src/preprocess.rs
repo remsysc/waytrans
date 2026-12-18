@@ -196,40 +196,36 @@ fn find_horizontal_runs(
         if bright_total < min_cols {
             continue;
         }
-        let mut best_start = 0usize;
-        let mut best_end: isize = -1;
-        let mut cur_start: Option<usize> = None;
+        let mut seg_start: Option<usize> = None;
+        let mut seg_end: usize = 0;
         let mut gap = 0usize;
+
+        let finish = |start: usize, end: usize, runs: &mut Vec<(usize, usize, usize)>| {
+            let bright_cols = (start..=end).filter(|&gx| row[gx] > pixel_threshold).count();
+            if bright_cols >= min_cols {
+                runs.push((gy, start, end));
+            }
+        };
 
         for (gx, &val) in row.iter().enumerate() {
             if val > pixel_threshold {
-                if cur_start.is_none() {
-                    cur_start = Some(gx);
+                if seg_start.is_none() {
+                    seg_start = Some(gx);
                 }
-                let cur_end = gx as isize;
+                seg_end = gx;
                 gap = 0;
-                if let Some(cs) = cur_start {
-                    if (cur_end - cs as isize) > (best_end - best_start as isize) {
-                        best_start = cs;
-                        best_end = cur_end;
-                    }
-                }
-            } else if cur_start.is_some() {
+            } else if seg_start.is_some() {
                 gap += 1;
                 if gap > max_gap {
-                    cur_start = None;
+                    if let Some(start) = seg_start.take() {
+                        finish(start, seg_end, &mut runs);
+                    }
                     gap = 0;
                 }
             }
         }
-        if best_end >= best_start as isize {
-            let be = best_end as usize;
-            let bright_cols = (best_start..=be)
-                .filter(|&gx| row[gx] > pixel_threshold)
-                .count();
-            if bright_cols >= min_cols {
-                runs.push((gy, best_start, be));
-            }
+        if let Some(start) = seg_start {
+            finish(start, seg_end, &mut runs);
         }
     }
     runs
@@ -416,16 +412,18 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
     if !pill_rows.is_empty() {
         let mut bands: Vec<Vec<(usize, usize, usize)>> = Vec::new();
         for row in pill_rows {
-            if bands
-                .last()
-                .and_then(|band| band.last())
-                .map(|prev| row.0 > prev.0 + 2)
-                .unwrap_or(true)
-            {
-                bands.push(Vec::new());
+            let mut placed = false;
+            for band in bands.iter_mut() {
+                if let Some(prev) = band.last() {
+                    if row.0 <= prev.0 + 2 && row.1 <= prev.2 && prev.1 <= row.2 {
+                        band.push(row);
+                        placed = true;
+                        break;
+                    }
+                }
             }
-            if let Some(band) = bands.last_mut() {
-                band.push(row);
+            if !placed {
+                bands.push(vec![row]);
             }
         }
         for band in bands {
@@ -513,8 +511,22 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
                 bw[y * w_s + cx1..y * w_s + cx2].fill(255);
             }
             for y in py1..py2 {
-                for x in px1..px2 {
-                    bw[y * w_s + x] = if raw_gray[y * w_s + x] < 165 { 0 } else { 255 };
+                let row_off = y * w_s;
+                let mut rx1 = px1;
+                while rx1 < px2 && raw_gray[row_off + rx1] < 185 {
+                    rx1 += 1;
+                }
+                let mut rx2 = px2;
+                while rx2 > rx1 && raw_gray[row_off + rx2 - 1] < 185 {
+                    rx2 -= 1;
+                }
+                if rx2 <= rx1 + 4 {
+                    continue;
+                }
+                let inner_x1 = rx1 + 2;
+                let inner_x2 = rx2 - 2;
+                for x in inner_x1..inner_x2 {
+                    bw[row_off + x] = if raw_gray[row_off + x] < 165 { 0 } else { 255 };
                 }
             }
         }
@@ -774,5 +786,54 @@ mod tests {
             let gx = 324 + i * 36;
             assert_eq!(px(gx + 14, 346), 0, "1080p white pill glyph {i} must survive");
         }
+    }
+
+    #[test]
+    fn rounded_white_pill_corners_do_not_produce_black_bracket_artifacts() {
+        let mut f = Frame::new(1920, 1080, vec![0u8; 1920 * 1080 * 3]);
+        fill_rect(&mut f, 0, 0, 1920, 1080, [24, 22, 20]);
+        // Draw a capsule-shaped white choice pill (x=100..900, y=584..660, radius=38)
+        let (x0, x1, y0, y1) = (100i32, 900i32, 584i32, 660i32);
+        let r = (y1 - y0) / 2;
+        let cy = y0 + r;
+        let left_cx = x0 + r;
+        let right_cx = x1 - r;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let inside = if x < left_cx {
+                    let dx = x - left_cx;
+                    let dy = y - cy;
+                    dx * dx + dy * dy <= r * r
+                } else if x > right_cx {
+                    let dx = x - right_cx;
+                    let dy = y - cy;
+                    dx * dx + dy * dy <= r * r
+                } else {
+                    true
+                };
+                if inside {
+                    let idx = (y as usize * 1920 + x as usize) * 3;
+                    f.rgb[idx..idx + 3].copy_from_slice(&[250, 250, 248]);
+                }
+            }
+        }
+        // Dark glyph strokes inside the pill
+        fill_rect(&mut f, 160, 602, 192, 642, [55, 38, 24]);
+        fill_rect(&mut f, 210, 602, 242, 642, [55, 38, 24]);
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        // Exterior dark corners of the pill's bounding box must remain white (255), not black brackets!
+        assert_eq!(px(106, 588), 255, "top-left rounded corner must not become black bracket");
+        assert_eq!(px(106, 656), 255, "bottom-left rounded corner must not become black bracket");
+        assert_eq!(px(894, 588), 255, "top-right rounded corner must not become black bracket");
+        assert_eq!(px(894, 656), 255, "bottom-right rounded corner must not become black bracket");
+        // Interior glyphs must still survive as black (0)
+        assert_eq!(px(176, 622), 0, "interior pill glyph 1 must survive");
+        assert_eq!(px(226, 622), 0, "interior pill glyph 2 must survive");
     }
 }

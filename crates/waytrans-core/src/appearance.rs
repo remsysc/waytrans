@@ -609,6 +609,7 @@ mod tests {
             fg_rgb: Some([92, 54, 34]),
             outline_rgba: None,
             surface_rect: Some(crate::Rect::from_xywh(20, 30, 280, 48)),
+            ink_rect: None,
             centered_in_surface: true,
             busy_background: false,
         };
@@ -631,6 +632,7 @@ mod tests {
             fg_rgb: Some([250, 250, 250]),
             outline_rgba: None,
             surface_rect: None,
+            ink_rect: None,
             centered_in_surface: false,
             busy_background: true,
         };

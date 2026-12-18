@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::types::{significant_overlap, DialogueBlock, OcrLine, OverlayItem, OverlayStyle, Rect};
+use crate::appearance::relative_luminance;
+use crate::diff::sample_local_background_rgba;
+use crate::types::{significant_overlap, DialogueBlock, Frame, OcrLine, OverlayItem, Rect};
 
 static DATE_CLOCK_HUD_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^(?:\d{1,2}\s*[/:]\s*\d{1,2}|\d{3,4}[日月火水木金土]?)(?:\s*[日月火水木金土昼朝夕夜]{0,2})?$")
@@ -79,6 +81,46 @@ pub fn is_cjk_keep_token(c: char) -> bool {
                 | '?'
                 | '0'..='9'
         )
+}
+
+/// Strip stray OCR border/edge punctuation (such as pill-edge `[`, `|`, `"`, or unmatched outer
+/// parentheses like `岡部倫太郎)`) when the remaining core is clearly Japanese dialogue (>= 3 CJK
+/// characters). Balanced pairs and internal punctuation are preserved untouched so UI/code noise
+/// like `[HP]` or `ナルデン4519]61` continues to be rejected by `is_valid_japanese_dialogue`.
+pub fn sanitize_japanese_ocr_line(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let is_always_edge_noise = |c: char| matches!(c, '[' | ']' | '{' | '}' | '|' | '<' | '>' | '"' | '\'');
+    let mut s = trimmed;
+    loop {
+        let before = s;
+        s = s.trim_start_matches(|c: char| c.is_whitespace() || is_always_edge_noise(c));
+        s = s.trim_end_matches(|c: char| c.is_whitespace() || is_always_edge_noise(c));
+
+        for (open, close) in [('(', ')'), ('（', '）'), ('【', '】'), ('「', '」'), ('『', '』')] {
+            let opens = s.matches(open).count();
+            let closes = s.matches(close).count();
+            if opens > closes && s.starts_with(open) {
+                s = &s[open.len_utf8()..];
+            } else if closes > opens && s.ends_with(close) {
+                s = &s[..s.len() - close.len_utf8()];
+            }
+        }
+
+        if s == before {
+            break;
+        }
+    }
+
+    let cjk_count = s.chars().filter(|&c| is_cjk_char(c)).count();
+    if cjk_count >= 3 {
+        s.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Filter out OCR noise, 3D background wire hallucinations, UI date stamps, and incomplete fragments.
@@ -286,7 +328,7 @@ fn cluster_bounds(cluster: &[OcrLine]) -> (i32, i32, i32, i32, i32, String) {
     (min_left, min_top, max_right, max_bottom, avg_h, combined)
 }
 
-fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
+fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine], frame: Option<&Frame>) -> bool {
     let (u_left, u_top, u_right, u_bottom, u_h, u_text) = cluster_bounds(upper);
     let (l_left, l_top, l_right, l_bottom, l_h, l_text) = cluster_bounds(lower);
 
@@ -314,6 +356,33 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
         return false;
     }
 
+    // Never merge rows sitting on different background surface polarities
+    // (e.g. an unselected dark choice above a white highlighted choice pill).
+    if let Some(frame) = frame {
+        let u_rect = Rect {
+            left: u_left,
+            top: u_top,
+            right: u_right,
+            bottom: u_bottom,
+        };
+        let l_rect = Rect {
+            left: l_left,
+            top: l_top,
+            right: l_right,
+            bottom: l_bottom,
+        };
+        if let (Some([ur, ug, ub, _]), Some([lr, lg, lb, _])) = (
+            sample_local_background_rgba(frame, u_rect),
+            sample_local_background_rgba(frame, l_rect),
+        ) {
+            let u_luma = relative_luminance([ur, ug, ub]);
+            let l_luma = relative_luminance([lr, lg, lb]);
+            if (u_luma - l_luma).abs() >= 0.28 {
+                return false;
+            }
+        }
+    }
+
     let u_chars = u_text.chars().count();
     let l_chars = l_text.chars().count();
     let u_last = match u_text.chars().last() {
@@ -325,27 +394,34 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine]) -> bool {
     let l_ends_sentence = matches!(l_last, '。' | '！' | '？' | '!' | '?' | '…');
 
     let u_width = u_right - u_left;
-    let l_width = l_right - l_left;
 
-    // Never merge a speaker nameplate (short, unpunctuated) into dialogue below it.
-    if !u_ends_sentence && u_chars < 6 && (u_width as f64) < avg_h * 5.0 {
+    // Never merge a speaker nameplate (short, unpunctuated, or bracketed like `【岡部倫太郎】`)
+    // into dialogue below it.
+    let is_bracketed_speaker = u_text.starts_with('【') && u_text.ends_with('】') && u_chars <= 16;
+    if is_bracketed_speaker || (!u_ends_sentence && u_chars < 6 && (u_width as f64) < avg_h * 5.0) {
         return false;
     }
 
     // Two consecutive sentences inside the same dialogue box (e.g. "天城だよな！" followed by
     // "顔本人だったし、つーか名乗ってたぜ！") should merge into a single unified dialogue block
-    // when the lower line is clearly dialogue, while avoiding merging short stacked UI badges.
+    // when the lower line is clearly dialogue, while avoiding merging stacked menu choices
+    // where the first choice is a short question (e.g. "お父さんは？" above "早起きだね").
     if u_ends_sentence {
         if u_chars < 3 {
             return false;
         }
-        let lower_is_dialogue = l_chars >= 6 || l_ends_sentence || (l_width as f64) >= avg_h * 5.0;
+        let lower_is_dialogue = l_chars >= 10 || (l_chars >= 6 && l_ends_sentence);
         return lower_is_dialogue;
     }
 
-    // Short unpunctuated lines without a continuation comma are usually stacked menu choices.
+    // Short unpunctuated lines without a continuation comma are usually stacked menu choices,
+    // unless the lower line is clearly a full dialogue continuation on the same surface polarity
+    // (e.g. neural OCR dropping a trailing comma on "明日は日曜だし" above "朝イチで、ジュネスに集合な!").
     if u_chars <= 10 && !matches!(u_last, '、' | ',') {
-        return false;
+        let lower_is_dialogue = l_chars >= 12 || (l_chars >= 8 && l_ends_sentence);
+        if !lower_is_dialogue || u_chars < 6 {
+            return false;
+        }
     }
 
     true
@@ -368,6 +444,13 @@ fn lines_share_row(a: &OcrLine, b: &OcrLine) -> bool {
 }
 
 pub fn cluster_text_lines(raw_lines: &[OcrLine]) -> Vec<DialogueBlock> {
+    cluster_text_lines_with_frame(raw_lines, None)
+}
+
+pub fn cluster_text_lines_with_frame(
+    raw_lines: &[OcrLine],
+    frame: Option<&Frame>,
+) -> Vec<DialogueBlock> {
     let mut lines: Vec<OcrLine> = raw_lines
         .iter()
         .filter(|l| !l.text.trim().is_empty())
@@ -433,7 +516,7 @@ pub fn cluster_text_lines(raw_lines: &[OcrLine]) -> Vec<DialogueBlock> {
         let should_merge = merged_paragraphs
             .last()
             .and_then(|p| p.last())
-            .map(|prev| can_merge_paragraph_rows(prev, &row))
+            .map(|prev| can_merge_paragraph_rows(prev, &row, frame))
             .unwrap_or(false);
         if should_merge {
             if let Some(last) = merged_paragraphs.last_mut() {
@@ -491,47 +574,24 @@ pub fn compute_smart_placement(
     viewport_width: i32,
     viewport_height: i32,
     scan_offset: (i32, i32),
-    style: OverlayStyle,
 ) -> (i32, i32, i32, i32, i32) {
-    let font_size = match style {
-        OverlayStyle::Inplace => {
-            ((block.avg_line_height as f64 * 0.48).round() as i32).clamp(12, 30)
-        }
-        OverlayStyle::Above => ((block.avg_line_height as f64 * 0.65) as i32).clamp(13, 18),
-    };
+    let font_size = ((block.avg_line_height as f64 * 0.48).round() as i32).clamp(12, 30);
     let estimated_char_w = font_size as f64 * 0.68;
     let text_len = translated_text.chars().count().max(1) as f64;
     let natural_w = (text_len * estimated_char_w) as i32 + 24;
 
     let abs_left = scan_offset.0 + block.left;
     let abs_top = scan_offset.1 + block.top;
-    let abs_bottom = scan_offset.1 + block.bottom;
 
-    if style == OverlayStyle::Inplace {
-        let cover_pad_x = inplace_bleed_x(block.height());
-        let cover_pad_y = inplace_bleed_y(block.height());
-        let covered_w = block.width() + cover_pad_x * 2;
-        let covered_h = block.height() + cover_pad_y * 2;
-        let max_w = (viewport_width - 16).min(covered_w).max(60);
-        let lines_est = ((natural_w - 1) / max_w.max(1)) + 1;
-        let est_h = ((lines_est as f64 * font_size as f64 * 1.22) as i32 + 12).max(covered_h);
-        let pos_x = (abs_left - cover_pad_x).clamp(4, (viewport_width - max_w - 4).max(4));
-        let pos_y = (abs_top - cover_pad_y).clamp(4, (viewport_height - est_h - 4).max(4));
-        return (pos_x, pos_y, font_size, max_w, est_h);
-    }
-
-    let single_line_w = (natural_w + 16).max(block.width());
-    let max_w = single_line_w.max(120).min((viewport_width - 20).max(120));
+    let cover_pad_x = inplace_bleed_x(block.height());
+    let cover_pad_y = inplace_bleed_y(block.height());
+    let covered_w = block.width() + cover_pad_x * 2;
+    let covered_h = block.height() + cover_pad_y * 2;
+    let max_w = (viewport_width - 16).min(covered_w).max(60);
     let lines_est = ((natural_w - 1) / max_w.max(1)) + 1;
-    let est_h = (lines_est as f64 * font_size as f64 * 1.24) as i32 + 3;
-    let pos_x = abs_left.clamp(8, (viewport_width - max_w - 8).max(8));
-
-    let margin = 5;
-    let mut target_y = abs_top - est_h - margin;
-    if target_y < 8 {
-        target_y = abs_bottom + margin;
-    }
-    let pos_y = target_y.clamp(8, (viewport_height - est_h - 8).max(8));
+    let est_h = ((lines_est as f64 * font_size as f64 * 1.22) as i32 + 12).max(covered_h);
+    let pos_x = (abs_left - cover_pad_x).clamp(4, (viewport_width - max_w - 4).max(4));
+    let pos_y = (abs_top - cover_pad_y).clamp(4, (viewport_height - est_h - 4).max(4));
     (pos_x, pos_y, font_size, max_w, est_h)
 }
 
@@ -1005,6 +1065,7 @@ mod tests {
             bg_rgba: None,
             bg_gradient: None,
             text_style: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
         };
 
         // 1. Same-row narrowed pill (actual_w=110, stale max_width=260) next to neighbor at x=240.
@@ -1150,5 +1211,63 @@ mod tests {
             blocks[1].combined_text,
             "しかもなんか、バラエティ番組みたいな・\n何だコレ、今までのもこうだったのか?"
         );
+    }
+
+    #[test]
+    fn merges_unpunctuated_short_dialogue_line_with_full_continuation_without_merging_choices() {
+        let dialogue = vec![
+            OcrLine {
+                text: "花村陽介".into(),
+                left: 65,
+                top: 123,
+                width: 293,
+                height: 55,
+                conf: 99.0,
+            },
+            OcrLine {
+                text: "明日は日曜だし".into(),
+                left: 90,
+                top: 214,
+                width: 431,
+                height: 50,
+                conf: 99.0,
+            },
+            OcrLine {
+                text: "朝イチで、ジュネスに集合な!".into(),
+                left: 90,
+                top: 282,
+                width: 754,
+                height: 52,
+                conf: 96.0,
+            },
+        ];
+        let blocks = cluster_text_lines(&dialogue);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].combined_text, "花村陽介");
+        assert_eq!(
+            blocks[1].combined_text,
+            "明日は日曜だし\n朝イチで、ジュネスに集合な!"
+        );
+
+        let choices = vec![
+            OcrLine {
+                text: "部屋で見てみる".into(),
+                left: 113,
+                top: 517,
+                width: 416,
+                height: 52,
+                conf: 99.0,
+            },
+            OcrLine {
+                text: "まだ戻らない".into(),
+                left: 111,
+                top: 601,
+                width: 346,
+                height: 49,
+                conf: 99.0,
+            },
+        ];
+        let choice_blocks = cluster_text_lines(&choices);
+        assert_eq!(choice_blocks.len(), 2, "stacked short choices must not merge");
     }
 }

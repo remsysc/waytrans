@@ -6,7 +6,8 @@ use regex::Regex;
 use crate::appearance::relative_luminance;
 use crate::diff::border_ring_polarity_delta;
 use crate::types::{
-    significant_overlap, BackgroundGradient, BackgroundPatch, DialogueBlock, Rect, TextBlockStyle,
+    significant_overlap, BackgroundGradient, BackgroundPatch, DialogueBlock, MaskMode, Rect,
+    TextBlockStyle,
 };
 
 static SOFT_PUNCT_RE: Lazy<Regex> =
@@ -219,6 +220,7 @@ pub struct StickySubtitle {
     pub surface_palette: SurfacePalette,
     pub underlay_sig: Option<Vec<u8>>,
     pub right_tail_sig: Option<Vec<u8>>,
+    pub mask_mode: MaskMode,
     pub miss_count: usize,
 }
 
@@ -391,13 +393,19 @@ impl SubtitleReconciler {
                 continue;
             }
 
-            if let Some(ref f_src) = source_unchanged_fn {
-                if f_src(&sub) {
-                    sub.miss_count = 0;
-                    let idx = surviving.len();
-                    surviving.push(sub);
-                    patch_locked_indices.push(idx);
-                    continue;
+            let replaced_in_raw = raw_blocks.iter().any(|rb| {
+                significant_overlap(sub.src_rect, rb.rect(), 0.30)
+                    && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+            });
+            if !replaced_in_raw {
+                if let Some(ref f_src) = source_unchanged_fn {
+                    if f_src(&sub) {
+                        sub.miss_count = 0;
+                        let idx = surviving.len();
+                        surviving.push(sub);
+                        patch_locked_indices.push(idx);
+                        continue;
+                    }
                 }
             }
 
@@ -416,7 +424,13 @@ impl SubtitleReconciler {
                 .as_ref()
                 .map(|f_src| sub.src_patch_sig.is_some() && !f_src(&sub))
                 .unwrap_or(false);
-            if !source_changed && sub.miss_count < self.miss_limit {
+            let replaced_in_raw = raw_blocks.iter().any(|rb| {
+                significant_overlap(sub.src_rect, rb.rect(), 0.30)
+                    && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+            });
+            let evict_immediately =
+                source_changed && (raw_blocks.is_empty() || replaced_in_raw);
+            if !evict_immediately && sub.miss_count < self.miss_limit {
                 surviving.push(sub);
             } else {
                 removed_any = true;
@@ -489,6 +503,7 @@ mod tests {
             surface_palette: SurfacePalette::default(),
             underlay_sig: None,
             right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
             miss_count: 0,
         };
         let completed = blk("しかもなんか、バラエティ番組みたいな…", 80, 760, 920, 825);
@@ -542,6 +557,7 @@ mod tests {
             surface_palette: SurfacePalette::default(),
             underlay_sig: None,
             right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
             miss_count: 0,
         };
         let partial_right = StickySubtitle {
@@ -567,6 +583,7 @@ mod tests {
             surface_palette: SurfacePalette::default(),
             underlay_sig: None,
             right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
             miss_count: 0,
         };
         let full_raw = blk("しかもなんか、バラエティ番組みたいな…", 60, 140, 820, 176);

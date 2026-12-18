@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [test]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev libxkbcommon-dev \
+            tesseract-ocr tesseract-ocr-jpn
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Python gate tests
+        run: python3 -m unittest tests.test_bump_version tests.test_live_recording_gate
+      - name: Workspace validation (strict fixtures)
+        run: ./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures
+      - name: Multi-VN e2e pipeline
+        run: cargo test -p waytrans-wayland --test e2e_multi_vn_pipeline

@@ -26,14 +26,21 @@ static JA_HESITANT_QUESTION_RE: Lazy<Regex> =
 static DUP_THE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\bthe\s+the\b").expect("valid regex"));
 static MULTI_NL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*\n+\s*").expect("valid regex"));
+static MULTI_WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]{2,}").expect("valid regex"));
+static SPACE_BEFORE_PUNCT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\s+([!?.,;:])").expect("valid regex"));
+static BROKEN_ELLIPSIS_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?:\.\s+\.\s+\.|\.{4,})").expect("valid regex"));
 static PIPE_SPLIT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*\|\|\|\s*").expect("valid regex"));
-static JSON_EXTRACT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(\[[\s\S]*\]|\{[\s\S]*\})").expect("valid regex"));
+static JSON_OBJECT_EXTRACT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\{[\s\S]*\}").expect("valid regex"));
+static JSON_ARRAY_EXTRACT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\[[\s\S]*\]").expect("valid regex"));
 static LLM_LEADING_TAG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(?:\d+[.)]\s*|\[[^\]]{1,24}\]\s*)+").expect("valid regex"));
 static LEAKED_ROLE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)^(?:\.\s*(?:choice|option|dialogue|speaker|prompt|line|lines|context|history|subtitle|text|translation)\s*[,:：]\s*|(?:choice|dialogue|speaker|prompt|context|subtitle|translation|話者|台詞|質問|選択肢|文脈)\s*\d*\s*[:：]\s*|(?:line|lines)\s*\d+\s*[:：]\s*)+",
+        r"(?i)^(?:\.\s*(?:choice|option|dialogue|speaker|prompt|line|lines|context|history|subtitle|text|translation|narration|thought|monologue)\s*[,:：]\s*|(?:choice|dialogue|speaker|prompt|context|subtitle|translation|narration|thought|inner\s+thought|monologue|note|話者|台詞|質問|選択肢|文脈)\s*\d*\s*[:：]\s*|(?:line|lines)\s*\d+\s*[:：]\s*)+",
     )
     .expect("valid regex")
 });
@@ -164,6 +171,19 @@ pub fn apply_glossary(text: &str, glossary: &HashMap<String, String>) -> String 
 /// If glossary substitution resolves an entire CJK block (e.g. a character nameplate)
 /// into target-language text with no remaining CJK characters, return it directly
 /// so machine translation cannot corrupt or rename it.
+fn strip_decorative_vn_brackets(s: &str) -> &str {
+    let mut t = s.trim();
+    for (open, close) in [('【', '】'), ('『', '』'), ('「', '」'), ('[', ']')] {
+        if t.starts_with(open) && t.ends_with(close) {
+            let inner = &t[open.len_utf8()..t.len() - close.len_utf8()];
+            if !inner.trim().is_empty() {
+                t = inner.trim();
+            }
+        }
+    }
+    t
+}
+
 pub fn pure_glossary_translation(
     text: &str,
     source_lang: &str,
@@ -173,7 +193,7 @@ pub fn pure_glossary_translation(
     if glossary.is_empty() || !is_cjk_lang(source_lang) || is_cjk_lang(target_lang) {
         return None;
     }
-    let trimmed = text.trim();
+    let trimmed = strip_decorative_vn_brackets(text.trim());
     if trimmed.is_empty() || !trimmed.chars().any(is_cjk_char) {
         return None;
     }
@@ -186,17 +206,56 @@ pub fn pure_glossary_translation(
     }
 }
 
-/// Normalize unambiguous colloquial Japanese contractions before sending to Google MT
-/// (which often mangles spoken slang like `つーか`), without altering LLM inputs or cache keys.
+/// Normalize unambiguous colloquial Japanese contractions, glottal stops, and VN punctuation
+/// before sending to Google MT (which often mangles spoken slang like `つーか` or `っ！`),
+/// without altering LLM inputs or cache keys.
 pub fn normalize_ja_for_mt(text: &str) -> String {
     let mut out = text.to_string();
     for (slang, std_form) in [
         ("っつーか", "っていうか"),
         ("つーか", "っていうか"),
         ("っつーの", "っていうの"),
+        ("なってんだ", "なっているんだ"),
+        ("めんどくせー", "めんどくさい"),
+        ("めんどくせえ", "めんどくさい"),
+        ("わかんねー", "わからない"),
+        ("わかんねえ", "わからない"),
+        ("わからねー", "わからない"),
+        ("わからねえ", "わからない"),
+        ("うるせー", "うるさい"),
+        ("うるせえ", "うるさい"),
+        ("できねー", "できない"),
+        ("できねえ", "できない"),
+        ("知らねー", "知らない"),
+        ("知らねえ", "知らない"),
+        ("しらねー", "しらない"),
+        ("しらねえ", "しらない"),
+        ("すまねー", "すまない"),
+        ("すまねえ", "すまない"),
+        ("いけねー", "いけない"),
         ("じゃねー", "じゃない"),
+        ("じゃねえ", "じゃない"),
+        ("ちげー", "ちがう"),
+        ("ちげえ", "ちがう"),
         ("すげー", "すごい"),
+        ("すげえ", "すごい"),
         ("やべー", "やばい"),
+        ("やべえ", "やばい"),
+        ("うめー", "うまい"),
+        ("うめえ", "うまい"),
+        ("てめー", "てめえ"),
+        ("おめー", "おまえ"),
+        ("おめえ", "おまえ"),
+        ("……", "…"),
+        ("・・・", "…"),
+        ("――", "—"),
+        ("──", "—"),
+        ("っ！", "！"),
+        ("ッ！", "！"),
+        ("っ？", "？"),
+        ("ッ？", "？"),
+        ("っ…", "…"),
+        ("ッ…", "…"),
     ] {
         if out.contains(slang) {
             out = out.replace(slang, std_form);
@@ -237,9 +296,15 @@ pub fn prepare_source_text(text: &str, source_lang: &str, _target_lang: &str) ->
 }
 
 pub fn clean_translated_text(text: &str) -> String {
-    let mut cleaned = text.trim().replace("? ...", "?...");
+    let mut cleaned = text
+        .trim()
+        .replace(['「', '」', '『', '』', '【', '】'], "")
+        .replace("? ...", "?...");
+    cleaned = BROKEN_ELLIPSIS_RE.replace_all(&cleaned, "...").into_owned();
+    cleaned = SPACE_BEFORE_PUNCT_RE.replace_all(&cleaned, "$1").into_owned();
+    cleaned = MULTI_WS_RE.replace_all(&cleaned, " ").into_owned();
     cleaned = DUP_THE_RE.replace_all(&cleaned, "the").into_owned();
-    cleaned
+    cleaned.trim().to_string()
 }
 
 fn is_leading_contraction_apostrophe(rest: &str) -> bool {
@@ -485,6 +550,158 @@ pub fn load_user_glossary(path: Option<&Path>) -> HashMap<String, String> {
     load_glossary_data(path).to_flat_map()
 }
 
+fn builtin_profiles() -> Vec<(&'static str, GlossaryData)> {
+    let mut out = Vec::new();
+
+    // Persona 4 Golden (Steam / JP & EN titles)
+    let mut p4g = GlossaryData::default();
+    p4g.window_match = vec![
+        "persona 4".into(),
+        "ペルソナ4".into(),
+        "steam_app_1113000".into(),
+        "p4g".into(),
+    ];
+    for (jp, name, pronouns, note) in [
+        ("花村陽介", "Yosuke Hanamura", "he/him", None),
+        ("陽介", "Yosuke", "he/him", None),
+        ("里中千枝", "Chie Satonaka", "she/her", None),
+        ("千枝", "Chie", "she/her", None),
+        ("天城雪子", "Yukiko Amagi", "she/her", None),
+        ("雪子", "Yukiko", "she/her", None),
+        ("堂島菜々子", "Nanako Dojima", "she/her", Some("young cousin")),
+        ("菜々子", "Nanako", "she/her", Some("young cousin")),
+        ("堂島遼太郎", "Ryotaro Dojima", "he/him", Some("uncle")),
+        ("堂島", "Dojima", "he/him", Some("uncle")),
+        ("巽完二", "Kanji Tatsumi", "he/him", None),
+        ("完二", "Kanji", "he/him", None),
+        ("久慈川りせ", "Rise Kujikawa", "she/her", None),
+        ("りせ", "Rise", "she/her", None),
+        ("白鐘直斗", "Naoto Shirogane", "she/her", None),
+        ("直斗", "Naoto", "she/her", None),
+        ("クマ", "Teddie", "he/him", None),
+        ("足立透", "Tohru Adachi", "he/him", None),
+        ("足立", "Adachi", "he/him", None),
+        ("マリー", "Marie", "she/her", None),
+        ("イゴール", "Igor", "he/him", None),
+        ("マーガレット", "Margaret", "she/her", None),
+    ] {
+        p4g.characters.insert(
+            jp.to_string(),
+            CharacterEntry {
+                name: name.to_string(),
+                pronouns: Some(pronouns.to_string()),
+                note: note.map(str::to_string),
+            },
+        );
+    }
+    for (jp, en) in [
+        ("マヨナカテレビ", "the Midnight Channel"),
+        ("ジュネス", "Junes"),
+        ("稲羽市", "Inaba"),
+        ("稲羽", "Inaba"),
+        ("八十神高校", "Yasogami High"),
+        ("ベルベットルーム", "the Velvet Room"),
+        ("シャドウ", "Shadow"),
+        ("ペルソナ", "Persona"),
+    ] {
+        p4g.terms.insert(jp.to_string(), en.to_string());
+    }
+    out.push(("persona4", p4g));
+
+    // Steins;Gate
+    let mut sg = GlossaryData::default();
+    sg.window_match = vec![
+        "steins;gate".into(),
+        "シュタインズ・ゲート".into(),
+        "steam_app_412830".into(),
+    ];
+    for (jp, name, pronouns) in [
+        ("岡部倫太郎", "Rintaro Okabe", "he/him"),
+        ("岡部", "Okabe", "he/him"),
+        ("牧瀬紅莉栖", "Kurisu Makise", "she/her"),
+        ("紅莉栖", "Kurisu", "she/her"),
+        ("椎名まゆり", "Mayuri Shiina", "she/her"),
+        ("まゆり", "Mayuri", "she/her"),
+        ("橋田至", "Itaru Hashida", "he/him"),
+        ("ダル", "Daru", "he/him"),
+    ] {
+        sg.characters.insert(
+            jp.to_string(),
+            CharacterEntry {
+                name: name.to_string(),
+                pronouns: Some(pronouns.to_string()),
+                note: None,
+            },
+        );
+    }
+    sg.terms.insert(
+        "電話レンジ(仮)".into(),
+        "PhoneWave (name subject to change)".into(),
+    );
+    out.push(("steins_gate", sg));
+
+    // Danganronpa
+    let mut dr = GlossaryData::default();
+    dr.window_match = vec![
+        "danganronpa".into(),
+        "ダンガンロンパ".into(),
+        "steam_app_413410".into(),
+        "steam_app_413420".into(),
+    ];
+    for (jp, name, pronouns) in [
+        ("苗木誠", "Makoto Naegi", "he/him"),
+        ("霧切響子", "Kyoko Kirigiri", "she/her"),
+        ("モノクマ", "Monokuma", "he/him"),
+    ] {
+        dr.characters.insert(
+            jp.to_string(),
+            CharacterEntry {
+                name: name.to_string(),
+                pronouns: Some(pronouns.to_string()),
+                note: None,
+            },
+        );
+    }
+    out.push(("danganronpa", dr));
+
+    // Ace Attorney
+    let mut aa = GlossaryData::default();
+    aa.window_match = vec![
+        "ace attorney".into(),
+        "逆転裁判".into(),
+        "steam_app_787480".into(),
+    ];
+    for (jp, name, pronouns) in [
+        ("成歩堂龍一", "Phoenix Wright", "he/him"),
+        ("成歩堂", "Wright", "he/him"),
+        ("綾里真宵", "Maya Fey", "she/her"),
+        ("御剣怜侍", "Miles Edgeworth", "he/him"),
+    ] {
+        aa.characters.insert(
+            jp.to_string(),
+            CharacterEntry {
+                name: name.to_string(),
+                pronouns: Some(pronouns.to_string()),
+                note: None,
+            },
+        );
+    }
+    out.push(("ace_attorney", aa));
+
+    out
+}
+
+fn builtin_profile_data(profile_name: &str) -> Option<GlossaryData> {
+    let key = profile_name
+        .trim()
+        .trim_end_matches(".json")
+        .to_ascii_lowercase();
+    builtin_profiles()
+        .into_iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, data)| data)
+}
+
 pub fn load_glossary_profile_data(
     profile_name: &str,
     profiles_dir: Option<&Path>,
@@ -506,7 +723,11 @@ pub fn load_glossary_profile_data(
         format!("{trimmed}.json")
     };
     let path = dir.join(file_name);
-    load_glossary_data(Some(&path))
+    let mut merged = builtin_profile_data(trimmed).unwrap_or_default();
+    if path.exists() {
+        merged.extend(load_glossary_data(Some(&path)));
+    }
+    merged
 }
 
 pub fn load_glossary_profile(
@@ -631,33 +852,55 @@ pub fn find_profile_for_window(
     let dir = profiles_dir
         .map(PathBuf::from)
         .unwrap_or_else(default_profiles_dir);
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return None;
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    paths.sort();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|ent| ent.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
 
-    for path in paths {
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let data = load_glossary_data(Some(&path));
-        if !data.window_match.is_empty() {
-            let matched = data.window_match.iter().any(|pat| {
-                let p = pat.to_ascii_lowercase();
-                !p.is_empty() && (title_low.contains(&p) || class_low.contains(&p))
-            });
-            if matched {
-                return Some(stem.to_string());
+        for path in paths {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let data = load_glossary_data(Some(&path));
+            if !data.window_match.is_empty() {
+                let matched = data.window_match.iter().any(|pat| {
+                    let p = pat.to_ascii_lowercase();
+                    !p.is_empty() && (title_low.contains(&p) || class_low.contains(&p))
+                });
+                if matched {
+                    return Some(stem.to_string());
+                }
+            } else if stem.len() >= 3 {
+                let s = stem.to_ascii_lowercase();
+                if title_low.contains(&s) || class_low.contains(&s) {
+                    return Some(stem.to_string());
+                }
             }
-        } else if stem.len() >= 3 {
-            let s = stem.to_ascii_lowercase();
-            if title_low.contains(&s) || class_low.contains(&s) {
-                return Some(stem.to_string());
-            }
+        }
+    }
+    for (name, data) in builtin_profiles() {
+        let matched = data.window_match.iter().any(|pat| {
+            let p = pat.to_ascii_lowercase();
+            !p.is_empty() && (title_low.contains(&p) || class_low.contains(&p))
+        });
+        if matched {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Match the first window `(title, class)` in priority order (focused window first,
+/// then other open windows) against user or built-in game profiles.
+pub fn find_profile_for_windows(
+    windows: &[(String, String)],
+    profiles_dir: Option<&Path>,
+) -> Option<String> {
+    for (title, class) in windows {
+        if let Some(profile) = find_profile_for_window(title, class, profiles_dir) {
+            return Some(profile);
         }
     }
     None
@@ -698,15 +941,20 @@ pub fn detect_block_roles_and_speakers(
     let mut speaker_indices = Vec::new();
     for i in 0..blocks.len() {
         let sp = metas[i].text.clone();
-        let char_len = sp.chars().count();
-        if sp.is_empty() || sp.contains('\n') || char_len > 8 {
+        let stripped_sp = strip_decorative_vn_brackets(&sp);
+        let char_len = stripped_sp.chars().count();
+        if stripped_sp.is_empty() || stripped_sp.contains('\n') || char_len > 16 {
             continue;
         }
-        if sp
-            .chars()
-            .last()
-            .map(|c| matches!(c, '。' | '！' | '？' | '!' | '?' | '…'))
-            .unwrap_or(false)
+        let is_mystery_speaker = stripped_sp.chars().all(|c| matches!(c, '？' | '?'));
+        if !is_mystery_speaker
+            && (stripped_sp.contains('、')
+                || stripped_sp.contains('，')
+                || stripped_sp
+                    .chars()
+                    .last()
+                    .map(|c| matches!(c, '。' | '！' | '？' | '!' | '?' | '…'))
+                    .unwrap_or(false))
         {
             continue;
         }
@@ -717,9 +965,11 @@ pub fn detect_block_roles_and_speakers(
                 continue;
             }
             let gap = blocks[j].top - blocks[i].bottom;
+            let speaker_narrow = (blocks[i].width() as f64) < (blocks[j].width() as f64) * 0.55;
             if blocks[j].top > blocks[i].top
-                && (0..=max_vert_gap).contains(&gap)
+                && (-16..=max_vert_gap).contains(&gap)
                 && (blocks[j].left - blocks[i].left).abs() <= 120
+                && speaker_narrow
                 && (metas[j].text.chars().count() > char_len
                     || (blocks[j].width() as f64) > (blocks[i].width() as f64) * 1.3)
             {
@@ -766,28 +1016,40 @@ pub fn parse_llm_json_array(raw_text: &str, expected_len: usize) -> Option<Vec<S
         return None;
     }
     let mut cleaned = raw_text.trim().to_string();
-    if cleaned.starts_with("```") {
-        if let Some(nl) = cleaned.find('\n') {
-            cleaned = cleaned[nl + 1..].to_string();
-        }
-        if let Some(end) = cleaned.rfind("```") {
-            cleaned = cleaned[..end].trim().to_string();
+    if let Some(fence_start) = cleaned.find("```") {
+        let after_fence = &cleaned[fence_start + 3..];
+        if let Some(nl) = after_fence.find('\n') {
+            let body = &after_fence[nl + 1..];
+            if let Some(end) = body.rfind("```") {
+                cleaned = body[..end].trim().to_string();
+            }
         }
     }
 
     let mut parsed: Option<Value> = serde_json::from_str(&cleaned).ok();
     if parsed.is_none() {
-        if let Some(m) = JSON_EXTRACT_RE.find(&cleaned) {
+        if let Some(m) = JSON_OBJECT_EXTRACT_RE.find(&cleaned) {
+            parsed = serde_json::from_str(m.as_str()).ok();
+        }
+    }
+    if parsed.is_none() {
+        if let Some(m) = JSON_ARRAY_EXTRACT_RE.find(&cleaned) {
             parsed = serde_json::from_str(m.as_str()).ok();
         }
     }
 
     let arr = match parsed? {
         Value::Array(a) => a,
-        Value::Object(mut obj) => match obj.remove("translations") {
-            Some(Value::Array(a)) => a,
-            _ => return None,
-        },
+        Value::Object(mut obj) => {
+            let candidate = obj
+                .remove("translations")
+                .or_else(|| obj.remove("items"))
+                .or_else(|| obj.remove("lines"));
+            match candidate {
+                Some(Value::Array(a)) => a,
+                _ => return None,
+            }
+        }
         _ => return None,
     };
 
@@ -868,7 +1130,11 @@ pub fn sanitize_and_validate_translation(
 
 fn parse_cache_key_langs(key: &str) -> (&str, &str) {
     let mut parts = key.split(':');
-    let first = parts.next().unwrap_or("");
+    let mut first = parts.next().unwrap_or("");
+    if first == "p" {
+        let _profile = parts.next();
+        first = parts.next().unwrap_or("");
+    }
     if matches!(first, "openai" | "gemini" | "google") {
         let sl = parts.next().unwrap_or("");
         let tl = parts.next().unwrap_or("");
@@ -1035,6 +1301,23 @@ impl TranslatorService {
         }
     }
 
+    fn cache_prefix(&self, engine: Engine) -> String {
+        let eng = if engine == Engine::Google {
+            String::new()
+        } else {
+            format!("{}:", engine.as_str())
+        };
+        match self
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            Some(profile) => format!("p:{profile}:{eng}"),
+            None => eng,
+        }
+    }
+
     fn store_translation(
         &self,
         engine: Engine,
@@ -1052,11 +1335,7 @@ impl TranslatorService {
         let Some(valid_trans) = sanitize_and_validate_translation(trans_txt, source_lang, target_lang) else {
             return;
         };
-        let prefix = if engine == Engine::Google {
-            String::new()
-        } else {
-            format!("{}:", engine.as_str())
-        };
+        let prefix = self.cache_prefix(engine);
         if let Some(sig) = scene_sig {
             self.cache.set(
                 format!("{prefix}{source_lang}:{target_lang}:ctx:{sig}:{cleaned}"),
@@ -1099,11 +1378,7 @@ impl TranslatorService {
         let Some(valid_trans) = sanitize_and_validate_translation(trans_txt, source_lang, target_lang) else {
             return;
         };
-        let prefix = if engine == Engine::Google {
-            String::new()
-        } else {
-            format!("{}:", engine.as_str())
-        };
+        let prefix = self.cache_prefix(engine);
         self.cache.set(
             format!("{prefix}{source_lang}:{target_lang}:speaker:{norm}"),
             valid_trans,
@@ -1121,11 +1396,7 @@ impl TranslatorService {
         if norm.is_empty() {
             return None;
         }
-        let prefix = if engine == Engine::Google {
-            String::new()
-        } else {
-            format!("{}:", engine.as_str())
-        };
+        let prefix = self.cache_prefix(engine);
         self.cache
             .get(&format!("{prefix}{source_lang}:{target_lang}:speaker:{norm}"))
             .and_then(|hit| sanitize_and_validate_translation(&hit, source_lang, target_lang))
@@ -1144,11 +1415,7 @@ impl TranslatorService {
         if cleaned.is_empty() {
             return None;
         }
-        let prefix = if engine == Engine::Google {
-            String::new()
-        } else {
-            format!("{}:", engine.as_str())
-        };
+        let prefix = self.cache_prefix(engine);
         if let Some(sig) = scene_sig {
             if let Some(hit) = self
                 .cache
@@ -1406,14 +1673,18 @@ pub fn build_llm_prompts(
     glossary_lines.sort_by(|a, b| a.0.cmp(&b.0));
 
     let system_prompt = format!(
-        "You localize numbered {source_lang} game lines into natural, idiomatic {target_lang} dialogue. \
+        "You localize numbered {source_lang} visual novel and game lines into natural, idiomatic {target_lang} dialogue. \
          Use Glossary, Recent Dialogue, and any [Speaker] tag to resolve omitted pronouns (I, you, he, she, we, they). \
-         Follow each character's listed pronouns strictly when resolving omitted Japanese subjects. \
-         Translate casual spoken slang and sentence-ending particles naturally into conversational {target_lang}, not stiffly or literally. \
+         Follow each character's listed pronouns strictly and preserve exact Glossary spellings. \
+         Keep every Japanese/source character name faithfully romanized across dialogue, choices, prompts, and speaker nameplates (using Glossary if listed; never substitute or invent an unrelated name). \
+         Translate casual spoken slang, stutters, sentence-ending particles, and idiomatic intensifiers by their real conversational meaning, never literally (for example, 一体 in questions means \"on earth\" / \"what in the world\", never \"one body\" or \"my body\"). \
+         For player [choice] menu options with an omitted subject (such as 部屋で見てみる or まだ戻らない), translate them as concise first-person player actions or decisions (e.g. \"Check in my room\", \"Don't go back yet\"), never inventing an unrelated third-person subject like \"He hasn't come back yet\". \
          For [speaker name] entries, output only the faithful romanized character name (using Glossary if listed; never invent an unrelated name). \
+         For [choice] entries, keep phrasing concise and parallel so it fits cleanly inside choice buttons. \
+         For [thought] entries, render as natural inner thought/monologue without adding narration labels. \
          If a line contains a minor 1-character OCR glitch, infer the intended word from context rather than translating nonsense literally. \
          Return ONLY valid JSON of the form {{\"translations\": [\"...\"]}} with exactly {} translated strings. \
-         Never include {source_lang} text, JSON keys, or explanations inside the strings.",
+         Never include {source_lang} text, JSON keys, role labels, or explanations inside the strings.",
         metas.len()
     );
 
@@ -1447,11 +1718,19 @@ pub fn build_llm_prompts(
         } else {
             MULTI_NL_RE.replace_all(&m.text, " ")
         };
+        let trimmed_line = clean_line.trim();
+        let is_thought = m.role == "dialogue"
+            && ((trimmed_line.starts_with('（') && trimmed_line.ends_with('）'))
+                || (trimmed_line.starts_with('(') && trimmed_line.ends_with(')')));
         let mut prefix = String::new();
         if m.role == "speaker" {
             prefix.push_str("[speaker name] ");
         } else if m.role == "choice" {
             prefix.push_str("[choice] ");
+        } else if m.role == "prompt" {
+            prefix.push_str("[prompt] ");
+        } else if is_thought {
+            prefix.push_str("[thought] ");
         }
         if !m.speaker.is_empty() {
             prefix.push_str(&format!("[{}] ", m.speaker));
@@ -1787,6 +2066,9 @@ impl TranslatorService {
         let mut prompt_indices = Vec::new();
         let mut choice_indices = Vec::new();
         for (i, b) in blocks.iter().enumerate() {
+            if metas.get(i).map(|m| m.role == "speaker").unwrap_or(false) {
+                continue;
+            }
             if b.top >= bottom_threshold || b.width() > 580 {
                 prompt_indices.push(i);
             } else {
@@ -2139,6 +2421,85 @@ mod tests {
         assert!(usr.contains("花村陽介 = Yosuke Hanamura (pronouns: he/him)"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_matches_p4g_builtin_profile_resolves_names_and_guards_ittai_idiom() {
+        let empty_dir = std::env::temp_dir().join(format!(
+            "waytrans-empty-prof-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&empty_dir);
+
+        assert_eq!(
+            find_profile_for_window(
+                "ペルソナ4 ザ・ゴールデン [REV: 4519]  61fps, (1.00)",
+                "steam_app_1113000",
+                Some(&empty_dir)
+            )
+            .as_deref(),
+            Some("persona4")
+        );
+        let windows = vec![
+            ("Google Gemini — Mozilla Firefox".into(), "firefox".into()),
+            (
+                "ペルソナ4 ザ・ゴールデン [REV: 4519]".into(),
+                "steam_app_1113000".into(),
+            ),
+        ];
+        assert_eq!(
+            find_profile_for_windows(&windows, Some(&empty_dir)).as_deref(),
+            Some("persona4")
+        );
+
+        let data = load_glossary_profile_data("persona4", Some(&empty_dir));
+        let flat = data.to_flat_map();
+        assert_eq!(
+            pure_glossary_translation("花村 陽介", "ja", "en", &flat).as_deref(),
+            Some("Yosuke Hanamura")
+        );
+        assert!(apply_glossary("雪子に連絡を", &flat).contains("Yukiko"));
+        assert!(apply_glossary("千枝に連絡を", &flat).contains("Chie"));
+        assert!(apply_glossary("菜々子だけだ。", &flat).contains("Nanako"));
+
+        let metas = vec![
+            BlockMeta {
+                index: 0,
+                text: "雪子に連絡を".into(),
+                role: "choice".into(),
+                speaker: String::new(),
+            },
+            BlockMeta {
+                index: 1,
+                text: "千枝に連絡を".into(),
+                role: "choice".into(),
+                speaker: String::new(),
+            },
+            BlockMeta {
+                index: 2,
+                text: "菜々子だけだ。".into(),
+                role: "dialogue".into(),
+                speaker: String::new(),
+            },
+            BlockMeta {
+                index: 3,
+                text: "どうなってんだ一体…？".into(),
+                role: "dialogue".into(),
+                speaker: "花村 陽介".into(),
+            },
+        ];
+        let (sys, usr) = build_llm_prompts(&metas, &[], &data, "ja", "en");
+        assert!(sys.contains("一体"), "system prompt must guard 一体 idiom");
+        assert!(
+            sys.contains("never substitute or invent an unrelated name"),
+            "system prompt must forbid name hallucination across dialogue/choices"
+        );
+        assert!(usr.contains("雪子 = Yukiko (pronouns: she/her)"));
+        assert!(usr.contains("千枝 = Chie (pronouns: she/her)"));
+        assert!(usr.contains("菜々子 = Nanako (pronouns: she/her; young cousin)"));
+        assert!(usr.contains("花村陽介 = Yosuke Hanamura (pronouns: he/him)"));
+
+        let _ = fs::remove_dir_all(&empty_dir);
     }
 
     #[test]
@@ -2563,5 +2924,67 @@ mod tests {
             "Google fallback must preserve already-resolved speaker cache hit"
         );
         assert_eq!(fallback_out[1], "Google cached dialogue");
+    }
+
+    #[test]
+    fn profiled_cache_keys_do_not_reuse_stale_unprofiled_entries() {
+        assert_eq!(
+            parse_cache_key_langs("p:persona4:openai:ja:en:ctx:foo:bar"),
+            ("ja", "en")
+        );
+        assert_eq!(
+            parse_cache_key_langs("p:persona4:ja:en:norm:baz"),
+            ("ja", "en")
+        );
+
+        let unprofiled = TranslatorService::new(Engine::OpenAi, None, None, None);
+        unprofiled.store_translation(
+            Engine::OpenAi,
+            "ja",
+            "en",
+            "マヨナカテレビを見てみようか",
+            "Shall we check out Mayonaka TV?",
+            Some("sig"),
+            None,
+        );
+        let shared_snapshot = unprofiled.cache.snapshot();
+
+        let profiled = TranslatorService::new(Engine::OpenAi, None, None, None)
+            .with_profile(Some("persona4".into()));
+        for (k, v) in shared_snapshot {
+            profiled.cache.set(k, v);
+        }
+        assert_eq!(
+            profiled.lookup_cached(
+                Engine::OpenAi,
+                "マヨナカテレビを見てみようか",
+                "ja",
+                "en",
+                Some("sig"),
+                None,
+            ),
+            None,
+            "profiled lookup must not return stale unprofiled Mayonaka TV entry"
+        );
+        profiled.store_translation(
+            Engine::OpenAi,
+            "ja",
+            "en",
+            "マヨナカテレビを見てみようか",
+            "Should I watch the Midnight Channel?",
+            Some("sig"),
+            None,
+        );
+        assert_eq!(
+            profiled.lookup_cached(
+                Engine::OpenAi,
+                "マヨナカテレビを見てみようか",
+                "ja",
+                "en",
+                Some("sig"),
+                None,
+            ),
+            Some("Should I watch the Midnight Channel?".to_string())
+        );
     }
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
 use std::fs;
@@ -85,7 +86,7 @@ impl OnnxModelPaths {
     }
 }
 
-fn download_file_atomic(url: &str, dest: &Path, min_bytes: u64) -> Result<()> {
+pub(crate) fn download_file_atomic(url: &str, dest: &Path, min_bytes: u64) -> Result<()> {
     if dest.is_file() {
         if let Ok(meta) = fs::metadata(dest) {
             if meta.len() >= min_bytes {
@@ -169,10 +170,11 @@ pub struct RecTensor {
     pub height: u32,
 }
 
-/// Erase masked regions (such as active overlay pills on self-capturing backends) from raw RGB bytes.
-pub fn apply_rgb_masks(frame: &Frame, mask_rects: &[Rect]) -> Frame {
+/// Erase masked regions (such as active overlay pills on self-capturing backends) from raw RGB bytes,
+/// borrowing the original frame with zero copies when `mask_rects` is empty.
+pub(crate) fn apply_rgb_masks_cow<'a>(frame: &'a Frame, mask_rects: &[Rect]) -> Cow<'a, Frame> {
     if mask_rects.is_empty() || frame.width == 0 || frame.height == 0 {
-        return frame.clone();
+        return Cow::Borrowed(frame);
     }
     let mut rgb = frame.rgb.clone();
     let w = frame.width as i32;
@@ -190,7 +192,12 @@ pub fn apply_rgb_masks(frame: &Frame, mask_rects: &[Rect]) -> Frame {
             }
         }
     }
-    Frame::new(frame.width, frame.height, rgb)
+    Cow::Owned(Frame::new(frame.width, frame.height, rgb))
+}
+
+/// Erase masked regions (such as active overlay pills on self-capturing backends) from raw RGB bytes.
+pub fn apply_rgb_masks(frame: &Frame, mask_rects: &[Rect]) -> Frame {
+    apply_rgb_masks_cow(frame, mask_rects).into_owned()
 }
 
 fn round_up_32(v: u32) -> u32 {
@@ -199,7 +206,7 @@ fn round_up_32(v: u32) -> u32 {
 
 /// Resize raw RGB frame to DBNet-compatible multiple-of-32 NCHW tensor with ImageNet normalization.
 pub fn preprocess_det_frame(frame: &Frame, mask_rects: &[Rect]) -> DetTensor {
-    let masked = apply_rgb_masks(frame, mask_rects);
+    let masked = apply_rgb_masks_cow(frame, mask_rects);
     let src_w = masked.width.max(1);
     let src_h = masked.height.max(1);
     let max_side = src_w.max(src_h);
@@ -309,9 +316,9 @@ pub fn extract_boxes_from_prob_map(
             let raw_top = (min_y as f32 * inv_sy).floor() as i32;
             let raw_bottom = ((max_y + 1) as f32 * inv_sy).ceil() as i32;
             let raw_h = (raw_bottom - raw_top).max(1);
-            let pad_x = ((raw_h as f32 * 0.36).round() as i32)
-                .clamp(4, ((raw_h as f32 * 0.55).round() as i32).max(24));
-            let pad_y = ((raw_h as f32 * 0.22).round() as i32).clamp(2, 12);
+            let pad_x = ((raw_h as f32 * 0.50).round() as i32)
+                .clamp(4, ((raw_h as f32 * 0.70).round() as i32).max(32));
+            let pad_y = ((raw_h as f32 * 0.60).round() as i32).clamp(4, 28);
             let left = ((min_x as f32 * inv_sx).floor() as i32 - pad_x).clamp(0, frame_w as i32 - 1);
             let top = (raw_top - pad_y).clamp(0, frame_h as i32 - 1);
             let right =
@@ -393,11 +400,26 @@ pub fn ctc_decode(logits: &[f32], steps: usize, classes: usize, dict: &[String])
 
         if best_idx != 0 && prev_idx != Some(best_idx) {
             if let Some(ch) = dict.get(best_idx - 1) {
-                let mut denom = 0.0f32;
+                let mut row_min = f32::INFINITY;
+                let mut row_sum = 0.0f32;
                 for &v in row {
-                    denom += (v - best_val).exp();
+                    if v < row_min {
+                        row_min = v;
+                    }
+                    row_sum += v;
                 }
-                let prob = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                let already_probs = row_min >= -1e-4
+                    && best_val <= 1.0 + 1e-4
+                    && (0.98..=1.02).contains(&row_sum);
+                let prob = if already_probs {
+                    best_val.clamp(0.0, 1.0)
+                } else {
+                    let mut denom = 0.0f32;
+                    for &v in row {
+                        denom += (v - best_val).exp();
+                    }
+                    if denom > 0.0 { 1.0 / denom } else { 0.0 }
+                };
                 out.push_str(ch);
                 conf_sum += prob * 100.0;
                 conf_count += 1;
@@ -425,7 +447,7 @@ pub fn load_dictionary(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-fn parse_det_prob_map_shape(shape: &[i64]) -> Result<(u32, u32)> {
+pub(crate) fn parse_det_prob_map_shape(shape: &[i64]) -> Result<(u32, u32)> {
     let (h, w) = match shape {
         [1, 1, h, w] => (*h, *w),
         [1, h, w] => (*h, *w),
@@ -444,7 +466,7 @@ fn parse_det_prob_map_shape(shape: &[i64]) -> Result<(u32, u32)> {
     Ok((w as u32, h as u32))
 }
 
-fn parse_rec_logits_shape(shape: &[i64]) -> Result<(usize, usize)> {
+pub(crate) fn parse_rec_logits_shape(shape: &[i64]) -> Result<(usize, usize)> {
     let (steps, classes) = match shape {
         [1, t, c] => (*t, *c),
         [t, c] => (*t, *c),
@@ -462,16 +484,259 @@ fn parse_rec_logits_shape(shape: &[i64]) -> Result<(usize, usize)> {
     Ok((steps as usize, classes as usize))
 }
 
+fn run_rec_single(
+    rec: &mut Session,
+    rec_input_name: &str,
+    rec_output_name: &str,
+    dict: &[String],
+    crop: RecTensor,
+    orig_rect: Rect,
+    min_line_confidence: f32,
+) -> Result<Option<OcrLine>> {
+    let rec_input = Tensor::from_array((
+        [1usize, 3, crop.height as usize, crop.width as usize],
+        crop.data,
+    ))
+    .map_err(|e| WaytransError::Ocr(format!("Failed building rec input tensor: {e}")))?;
+
+    let rec_outputs = rec
+        .run(ort::inputs![rec_input_name => rec_input])
+        .map_err(|e| WaytransError::Ocr(format!("ONNX recognizer inference failed: {e}")))?;
+
+    let rec_val = rec_outputs.get(rec_output_name).ok_or_else(|| {
+        WaytransError::Ocr(format!(
+            "Missing recognizer output tensor '{rec_output_name}'"
+        ))
+    })?;
+    let (rec_shape, rec_data) = rec_val
+        .try_extract_tensor::<f32>()
+        .map_err(|e| WaytransError::Ocr(format!("Failed extracting recognizer output: {e}")))?;
+    let (steps, classes) = parse_rec_logits_shape(rec_shape)?;
+    let (text, conf) = ctc_decode(rec_data, steps, classes, dict);
+    if !text.is_empty() && conf >= min_line_confidence {
+        Ok(Some(OcrLine {
+            text,
+            left: orig_rect.left,
+            top: orig_rect.top,
+            width: orig_rect.width(),
+            height: orig_rect.height(),
+            conf,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Detect and trim a standalone leading `>` narration chevron cursor from a recognition crop
+/// without altering the reported `OcrLine` bounding box (so `InkPatch` still masks the cursor).
+///
+/// Uses polarity-aware ink projection and strict right-pointing chevron geometry (vertical mirror
+/// symmetry, hollow center-left, empty top/bottom-right corners, solid middle-right apex) so real
+/// Japanese characters like `フ`, `く`, `日`, or `コ` are never trimmed.
+pub(crate) fn trim_leading_cursor_for_rec(frame: &Frame, rect: Rect) -> Rect {
+    let x0 = rect.left.clamp(0, frame.width as i32 - 1) as usize;
+    let y0 = rect.top.clamp(0, frame.height as i32 - 1) as usize;
+    let x1 = rect.right.clamp(x0 as i32 + 1, frame.width as i32) as usize;
+    let y1 = rect.bottom.clamp(y0 as i32 + 1, frame.height as i32) as usize;
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if cw < ch * 2 || ch < 14 || frame.rgb.len() < (frame.width * frame.height * 3) as usize {
+        return rect;
+    }
+
+    let fw = frame.width as usize;
+    let luma_at = |x: usize, y: usize| -> i32 {
+        let i = (y * fw + x) * 3;
+        (frame.rgb[i] as i32 * 77 + frame.rgb[i + 1] as i32 * 150 + frame.rgb[i + 2] as i32 * 29)
+            >> 8
+    };
+
+    // Estimate local background luma from top & bottom border rows of the crop.
+    let mut bg_sum = 0i64;
+    let mut bg_cnt = 0i64;
+    for x in x0..x1 {
+        bg_sum += luma_at(x, y0) as i64;
+        bg_sum += luma_at(x, y1 - 1) as i64;
+        bg_cnt += 2;
+    }
+    let bg_luma = (bg_sum / bg_cnt.max(1)) as i32;
+
+    // Inspect only the leading prefix where a cursor + gap + next glyph start can live.
+    let scan_w = cw.min((ch * 3).max(48));
+    let mut col_counts = vec![0usize; scan_w];
+    let mut ink = vec![false; scan_w * ch];
+    let contrast_thresh = 45;
+
+    for dy in 0..ch {
+        for dx in 0..scan_w {
+            let diff = (luma_at(x0 + dx, y0 + dy) - bg_luma).abs();
+            if diff >= contrast_thresh {
+                ink[dy * scan_w + dx] = true;
+                col_counts[dx] += 1;
+            }
+        }
+    }
+
+    let col_min_px = (ch / 18).max(2);
+    let Some(g_start) = col_counts.iter().position(|&c| c >= col_min_px) else {
+        return rect;
+    };
+    let mut g_end = g_start;
+    while g_end < scan_w && col_counts[g_end] >= col_min_px {
+        g_end += 1;
+    }
+    let g_w = g_end - g_start;
+    if g_w < (ch / 4).max(6) || g_w > (ch * 95) / 100 {
+        return rect;
+    }
+
+    // Must be followed by a clear vertical gap (>= 4 px) and then actual text ink.
+    let Some(next_rel) = col_counts[g_end..].iter().position(|&c| c >= col_min_px) else {
+        return rect;
+    };
+    if next_rel < 4 {
+        return rect;
+    }
+    let next_start = g_end + next_rel;
+
+    // Compute vertical ink bounds of the candidate leading glyph.
+    let mut ink_top = ch;
+    let mut ink_bottom = 0usize;
+    for dy in 0..ch {
+        for dx in g_start..g_end {
+            if ink[dy * scan_w + dx] {
+                ink_top = ink_top.min(dy);
+                ink_bottom = ink_bottom.max(dy);
+            }
+        }
+    }
+    if ink_bottom <= ink_top {
+        return rect;
+    }
+    let ink_h = ink_bottom - ink_top + 1;
+    if ink_h < (ch * 30) / 100 {
+        return rect;
+    }
+
+    // 1. Vertical mirror symmetry around the glyph's own midpoint.
+    let mut sym_inter = 0usize;
+    let mut sym_union = 0usize;
+    for dy in 0..ink_h {
+        let y_a = ink_top + dy;
+        let y_b = ink_bottom - dy;
+        for dx in g_start..g_end {
+            let a = ink[y_a * scan_w + dx];
+            let b = ink[y_b * scan_w + dx];
+            if a && b {
+                sym_inter += 1;
+            }
+            if a || b {
+                sym_union += 1;
+            }
+        }
+    }
+    if sym_union == 0 || (sym_inter as f32 / sym_union as f32) < 0.65 {
+        return rect;
+    }
+
+    // Helper: fraction of ink pixels in a normalized sub-box [rx0..rx1] x [ry0..ry1] of the glyph.
+    let region_density = |rx0: f32, rx1: f32, ry0: f32, ry1: f32| -> f32 {
+        let sx0 = g_start + ((g_w as f32 * rx0).floor() as usize).min(g_w - 1);
+        let sx1 = g_start + ((g_w as f32 * rx1).ceil() as usize).clamp(1, g_w);
+        let sy0 = ink_top + ((ink_h as f32 * ry0).floor() as usize).min(ink_h - 1);
+        let sy1 = ink_top + ((ink_h as f32 * ry1).ceil() as usize).clamp(1, ink_h);
+        if sx1 <= sx0 || sy1 <= sy0 {
+            return 0.0;
+        }
+        let mut hits = 0usize;
+        let mut total = 0usize;
+        for y in sy0..sy1 {
+            for x in sx0..sx1 {
+                total += 1;
+                if ink[y * scan_w + x] {
+                    hits += 1;
+                }
+            }
+        }
+        hits as f32 / total.max(1) as f32
+    };
+
+    // 2. Strict `>` chevron shape:
+    //    - top-right & bottom-right corners empty
+    //    - center-left hollow
+    //    - middle-right apex solid
+    //    - top-left & bottom-left arms solid
+    let top_right = region_density(0.60, 1.0, 0.0, 0.25);
+    let bot_right = region_density(0.60, 1.0, 0.75, 1.0);
+    let center_left = region_density(0.0, 0.35, 0.35, 0.65);
+    let mid_right = region_density(0.70, 1.0, 0.32, 0.68);
+    let top_left = region_density(0.0, 0.45, 0.0, 0.30);
+    let bot_left = region_density(0.0, 0.45, 0.70, 1.0);
+
+    if top_right < 0.15
+        && bot_right < 0.15
+        && center_left < 0.15
+        && mid_right >= 0.20
+        && top_left >= 0.15
+        && bot_left >= 0.15
+    {
+        let trim_left = (x0 + next_start.saturating_sub(4)) as i32;
+        if trim_left > rect.left && trim_left + 8 < rect.right {
+            return Rect {
+                left: trim_left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+        }
+    }
+
+    rect
+}
+
+/// Run CRNN recognition across detected text boxes sequentially at each box's native width
+/// (avoids padding short speaker/choice crops up to the widest dialogue line on CPU).
+pub(crate) fn run_rec_batch(
+    rec: &mut Session,
+    rec_input_name: &str,
+    rec_output_name: &str,
+    dict: &[String],
+    frame: &Frame,
+    boxes: &[(Rect, Rect)],
+    min_line_confidence: f32,
+) -> Result<Vec<OcrLine>> {
+    if boxes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut lines = Vec::with_capacity(boxes.len());
+    for &(orig_rect, crop_rect) in boxes {
+        let trimmed_crop = trim_leading_cursor_for_rec(frame, crop_rect);
+        let crop = preprocess_rec_crop(frame, trimmed_crop);
+        if let Some(line) = run_rec_single(
+            rec,
+            rec_input_name,
+            rec_output_name,
+            dict,
+            crop,
+            orig_rect,
+            min_line_confidence,
+        )? {
+            lines.push(line);
+        }
+    }
+    Ok(lines)
+}
+
 #[repr(C)]
 struct OrtApiBase {
     get_api: unsafe extern "C" fn(version: u32) -> *const c_void,
     get_version_string: unsafe extern "C" fn() -> *const c_char,
 }
 
-struct OrtRuntimeInfo {
-    dylib_path: String,
-    version: String,
-    env: Environment,
+pub(crate) struct OrtRuntimeInfo {
+    pub(crate) dylib_path: String,
+    pub(crate) version: String,
+    pub(crate) env: Environment,
 }
 
 static ORT_INIT: OnceLock<OrtRuntimeInfo> = OnceLock::new();
@@ -500,7 +765,7 @@ fn candidate_ort_libraries() -> Vec<String> {
     out
 }
 
-fn ensure_ort_runtime() -> Result<&'static OrtRuntimeInfo> {
+pub(crate) fn ensure_ort_runtime() -> Result<&'static OrtRuntimeInfo> {
     if let Some(info) = ORT_INIT.get() {
         return Ok(info);
     }
@@ -572,7 +837,7 @@ struct OnnxSessions {
     dict: Vec<String>,
 }
 
-fn load_onnx_session(
+pub(crate) fn load_onnx_session(
     env: &Environment,
     model_path: &Path,
     intra_threads: usize,
@@ -675,7 +940,7 @@ impl OcrEngine for OnnxOcr {
             return Ok(Vec::new());
         }
         self.ensure_sessions()?;
-        let masked_frame = apply_rgb_masks(frame, mask_rects);
+        let masked_frame = apply_rgb_masks_cow(frame, mask_rects);
         let det_tensor = preprocess_det_frame(&masked_frame, &[]);
 
         let mut guard = self
@@ -727,48 +992,16 @@ impl OcrEngine for OnnxOcr {
             return Ok(Vec::new());
         }
 
-        let mut lines = Vec::with_capacity(boxes.len());
-        for rect in boxes {
-            let rec_tensor = preprocess_rec_crop(&masked_frame, rect);
-            let rec_input = Tensor::from_array((
-                [1usize, 3, rec_tensor.height as usize, rec_tensor.width as usize],
-                rec_tensor.data,
-            ))
-            .map_err(|e| WaytransError::Ocr(format!("Failed building rec input tensor: {e}")))?;
-
-            let rec_outputs = sessions
-                .rec
-                .run(ort::inputs![sessions.rec_input_name.as_str() => rec_input])
-                .map_err(|e| WaytransError::Ocr(format!("ONNX recognizer inference failed: {e}")))?;
-
-            let rec_val = rec_outputs
-                .get(sessions.rec_output_name.as_str())
-                .ok_or_else(|| {
-                    WaytransError::Ocr(format!(
-                        "Missing recognizer output tensor '{}'",
-                        sessions.rec_output_name
-                    ))
-                })?;
-            let (rec_shape, rec_data) = rec_val
-                .try_extract_tensor::<f32>()
-                .map_err(|e| {
-                    WaytransError::Ocr(format!("Failed extracting recognizer output: {e}"))
-                })?;
-            let (steps, classes) = parse_rec_logits_shape(rec_shape)?;
-            let (text, conf) = ctc_decode(rec_data, steps, classes, &sessions.dict);
-            if !text.is_empty() && conf >= min_line_confidence {
-                lines.push(OcrLine {
-                    text,
-                    left: rect.left,
-                    top: rect.top,
-                    width: rect.width(),
-                    height: rect.height(),
-                    conf,
-                });
-            }
-        }
-
-        Ok(lines)
+        let box_pairs: Vec<(Rect, Rect)> = boxes.into_iter().map(|r| (r, r)).collect();
+        run_rec_batch(
+            &mut sessions.rec,
+            &sessions.rec_input_name,
+            &sessions.rec_output_name,
+            &sessions.dict,
+            &masked_frame,
+            &box_pairs,
+            min_line_confidence,
+        )
     }
 }
 
@@ -858,5 +1091,57 @@ mod tests {
         assert!(paths.validate().is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trims_leading_chevron_cursor_but_preserves_katakana_fu_shape() {
+        let (w, h) = (300u32, 60u32);
+        let mut chevron_frame = Frame::new(w, h, vec![20u8; (w * h * 3) as usize]);
+        let set_px = |f: &mut Frame, x: u32, y: u32| {
+            let idx = ((y * f.width + x) * 3) as usize;
+            f.rgb[idx..idx + 3].copy_from_slice(&[240, 240, 240]);
+        };
+        for dy in 0..=18u32 {
+            let x = 10 + (dy * 23) / 18;
+            for dx in 0..4u32 {
+                set_px(&mut chevron_frame, x + dx, 12 + dy);
+                set_px(&mut chevron_frame, x + dx, 48 - dy);
+            }
+        }
+        for y in 12..48u32 {
+            for x in 50..240u32 {
+                set_px(&mut chevron_frame, x, y);
+            }
+        }
+        let rect = Rect::from_xywh(4, 4, 260, 52);
+        let trimmed = trim_leading_cursor_for_rec(&chevron_frame, rect);
+        assert!(
+            trimmed.left >= 44 && trimmed.left <= 50,
+            "expected leading `>` chevron trimmed before x=50, got {:?}",
+            trimmed
+        );
+
+        let mut fu_frame = Frame::new(w, h, vec![20u8; (w * h * 3) as usize]);
+        for y in 12..17u32 {
+            for x in 10..34u32 {
+                set_px(&mut fu_frame, x, y);
+            }
+        }
+        for dy in 0..32u32 {
+            let x = 33 - (dy * 22) / 32;
+            for dx in 0..4u32 {
+                set_px(&mut fu_frame, x + dx, 16 + dy);
+            }
+        }
+        for y in 12..48u32 {
+            for x in 50..240u32 {
+                set_px(&mut fu_frame, x, y);
+            }
+        }
+        let preserved = trim_leading_cursor_for_rec(&fu_frame, rect);
+        assert_eq!(
+            preserved, rect,
+            "real asymmetric `フ`-like glyph must NOT be trimmed"
+        );
     }
 }

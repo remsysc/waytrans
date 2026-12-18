@@ -1,4 +1,9 @@
-use crate::layout::{cluster_text_lines, is_valid_japanese_dialogue, is_valid_text_line};
+use tracing::debug;
+
+use crate::layout::{
+    cluster_text_lines_with_frame, is_valid_japanese_dialogue, is_valid_text_line,
+    sanitize_japanese_ocr_line,
+};
 use crate::types::{DialogueBlock, Frame, OcrEngine, Rect, Result};
 
 /// Run OCR on a raw RGB frame with optional mask rectangles, filter non-dialogue noise,
@@ -29,21 +34,33 @@ pub fn read_blocks_from_frame(
         min_line_confidence,
     )?;
 
+    debug!(
+        raw_lines = ?lines.iter().map(|l| (&l.text, l.conf)).collect::<Vec<_>>(),
+        "OCR raw lines"
+    );
+
     let sl = source_lang.to_ascii_lowercase();
     let is_ja = matches!(sl.as_str(), "ja" | "jp" | "jpn");
 
     if is_ja {
+        for line in &mut lines {
+            line.text = sanitize_japanese_ocr_line(&line.text);
+        }
         lines.retain(|l| is_valid_japanese_dialogue(&l.text, false));
     } else {
         lines.retain(|l| is_valid_text_line(&l.text, source_lang));
     }
 
-    let mut blocks = cluster_text_lines(&lines);
+    let mut blocks = cluster_text_lines_with_frame(&lines, Some(frame));
     if is_ja {
         blocks.retain(|b| is_valid_japanese_dialogue(&b.combined_text, true));
     } else {
         blocks.retain(|b| is_valid_text_line(&b.combined_text, source_lang));
     }
+    debug!(
+        blocks = ?blocks.iter().map(|b| &b.combined_text).collect::<Vec<_>>(),
+        "OCR filtered blocks"
+    );
     Ok(blocks)
 }
 
@@ -95,5 +112,64 @@ mod tests {
         assert_eq!(*ocr.seen_masks.lock().unwrap(), masks);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].combined_text, "明日は日曜だし、集合な");
+    }
+
+    struct StaticLinesOcr(Vec<OcrLine>);
+
+    impl OcrEngine for StaticLinesOcr {
+        fn read_lines(
+            &self,
+            _frame: &Frame,
+            _mask_rects: &[Rect],
+            _lang: &str,
+            _psm: i32,
+            _min_confidence: f32,
+            _min_line_confidence: f32,
+        ) -> Result<Vec<OcrLine>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn sanitizes_ocr_edge_border_artifacts_without_admitting_ui_noise() {
+        let frame = Frame::new(1280, 720, vec![30u8; 1280 * 720 * 3]);
+        let ocr = StaticLinesOcr(vec![
+            OcrLine {
+                text: "[部屋で見てみる".into(),
+                left: 120,
+                top: 120,
+                width: 380,
+                height: 48,
+                conf: 95.0,
+            },
+            OcrLine {
+                text: "岡部倫太郎)".into(),
+                left: 120,
+                top: 260,
+                width: 240,
+                height: 48,
+                conf: 94.0,
+            },
+            OcrLine {
+                text: "[HP]".into(),
+                left: 900,
+                top: 40,
+                width: 80,
+                height: 24,
+                conf: 92.0,
+            },
+            OcrLine {
+                text: "ナルデン4519]61".into(),
+                left: 120,
+                top: 400,
+                width: 300,
+                height: 40,
+                conf: 80.0,
+            },
+        ]);
+
+        let blocks = read_blocks_from_frame(&ocr, &frame, "ja", 11, &[], 30.0, 62.0).unwrap();
+        let texts: Vec<&str> = blocks.iter().map(|b| b.combined_text.as_str()).collect();
+        assert_eq!(texts, vec!["部屋で見てみる", "岡部倫太郎"]);
     }
 }

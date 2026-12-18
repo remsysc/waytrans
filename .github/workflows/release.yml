@@ -70,7 +70,7 @@ jobs:
           ref: ${{ github.event_name == 'push' && github.ref_name || needs.bump.outputs.tag }}
           fetch-depth: 0
       - name: Install Linux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - id: version
@@ -110,7 +110,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev libxkbcommon-dev
       - name: Build and package Linux
         if: runner.os == 'Linux'
         env:
