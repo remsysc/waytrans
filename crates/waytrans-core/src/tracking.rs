@@ -429,7 +429,7 @@ impl SubtitleReconciler {
                     && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
             });
             let evict_immediately =
-                source_changed && (raw_blocks.is_empty() || replaced_in_raw);
+                source_changed && (raw_blocks.is_empty() || replaced_in_raw || sub.miss_count >= 2);
             if !evict_immediately && sub.miss_count < self.miss_limit {
                 surviving.push(sub);
             } else {
@@ -597,5 +597,63 @@ mod tests {
         );
         assert!(res.removed_any);
         assert!(res.surviving.is_empty());
+    }
+
+    #[test]
+    fn changed_source_patch_evicts_sticky_even_with_disjoint_raw_blocks() {
+        let rec = SubtitleReconciler::new(5);
+        let sticky = StickySubtitle {
+            bg_patch: None,
+            source_text: "前のシーンのセリフ".into(),
+            trans: "Line from previous scene".into(),
+            src_rect: Rect {
+                left: 80,
+                top: 760,
+                right: 520,
+                bottom: 825,
+            },
+            pos_x: 80,
+            pos_y: 760,
+            font_size: 22,
+            max_width: 440,
+            est_height: 65,
+            src_patch_sig: Some(vec![1; 256]),
+            border_sig: None,
+            bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            surface_palette: SurfacePalette::default(),
+            underlay_sig: None,
+            right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
+            miss_count: 0,
+        };
+        // Disjoint new raw block in a completely different part of the screen
+        let disjoint_raw = blk("新しいシーンの選択肢", 600, 120, 960, 165);
+        // Scan 1: single-frame OCR drop protection keeps it for 1 frame
+        let res1 = rec.reconcile(
+            &[sticky],
+            std::slice::from_ref(&disjoint_raw),
+            &[],
+            None::<fn(&StickySubtitle) -> bool>,
+            Some(|_: &StickySubtitle| false),
+            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+        );
+        assert_eq!(res1.surviving.len(), 1);
+        assert_eq!(res1.surviving[0].miss_count, 1);
+
+        // Scan 2 (next scan): changed source patch evicts immediately despite miss_limit=5 and disjoint raw blocks
+        let res2 = rec.reconcile(
+            &res1.surviving,
+            std::slice::from_ref(&disjoint_raw),
+            &[],
+            None::<fn(&StickySubtitle) -> bool>,
+            Some(|_: &StickySubtitle| false),
+            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+        );
+        assert!(
+            res2.removed_any && res2.surviving.is_empty(),
+            "changed source patch must evict sticky subtitle on next scan even with disjoint raw blocks and miss_limit=5"
+        );
     }
 }
