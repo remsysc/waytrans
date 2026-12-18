@@ -305,7 +305,11 @@ impl SelfCaptureGuard {
         let mut out = self.active_mask_rects.clone();
         if true && !out.is_empty() {
             for s in sticky {
-                out.push(s.src_rect);
+                let tight = s
+                    .text_style
+                    .and_then(|st| st.ink_rect)
+                    .unwrap_or(s.src_rect);
+                out.push(tight);
             }
         }
         out
@@ -759,6 +763,12 @@ fn build_overlay_item(
             surf.top += scan_offset.1;
             surf.bottom += scan_offset.1;
         }
+        if let Some(ref mut ink) = st.ink_rect {
+            ink.left += scan_offset.0;
+            ink.right += scan_offset.0;
+            ink.top += scan_offset.1;
+            ink.bottom += scan_offset.1;
+        }
         st
     });
     OverlayItem {
@@ -1035,6 +1045,7 @@ where
         }
 
         let mut applied_async_translation = false;
+        let mut sticky_followup = false;
         let frame_opt = self.capture.capture().ok();
 
         if let Some(resp) = self.worker.try_recv_latest() {
@@ -1091,9 +1102,7 @@ where
                             .any(|&m| boxes_overlap(block_rect, m, 8));
                         if !occluded {
                             let live_patch_sig = region_patch_signature(live_frame, block_rect);
-                            let live_border_sig = self.self_capture_guard.as_ref().and_then(|g| {
-                                g.border_sig_for_block(live_frame, block_rect)
-                            });
+                            let live_border_sig = border_ring_signature(live_frame, block_rect, 20, &[]);
                             let patch_changed = match (&patch_sig, &live_patch_sig) {
                                 (Some(prev), Some(curr)) => {
                                     has_significant_change(prev, curr, 200, 12, 6)
@@ -1208,12 +1217,9 @@ where
                 if rejected_stale {
                     self.state.needs_followup_scan = true;
                     self.state.last_img_sig = None;
+                    self.settle_gate.reset();
                 }
-                if !any_failed {
-                    if let Some(ref translator) = self.translator {
-                        translator.save_persistent_cache();
-                    }
-                }
+                sticky_followup = rejected_stale || any_failed;
                 applied_async_translation = true;
             }
         }
@@ -1734,15 +1740,13 @@ where
                             let mask_mode = MaskMode::from_role(role);
                             let sampled_style = sample_text_block_style(&frame, block.rect());
                             PendingTranslationBlock {
-                                bg_patch: if mask_mode == MaskMode::InkPatch {
+                                bg_patch: if mask_mode != MaskMode::Ignore {
                                     sample_background_patch(&frame, block.rect()).map(Arc::new)
                                 } else {
                                     None
                                 },
                                 patch_sig: region_patch_signature(&frame, block.rect()),
-                                border_sig: self.self_capture_guard.as_ref().and_then(|g| {
-                                    g.border_sig_for_block(&frame, block.rect())
-                                }),
+                                border_sig: border_ring_signature(&frame, block.rect(), 20, &[]),
                                 bg_rgba: sampled_style.map(|s| s.bg_rgba),
                                 bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
                                 text_style: sampled_style,
@@ -1765,7 +1769,7 @@ where
 
             self.state.update_after_reconcile(
                 p_scan,
-                rec.needs_followup_scan,
+                rec.needs_followup_scan || (sticky_followup && rec.new_blocks.is_empty()),
                 !self.sticky_subtitles.is_empty(),
             );
             self.last_raw_blocks = raw_blocks.clone();
@@ -2161,29 +2165,35 @@ struct WorkerSlot {
     shutdown: bool,
 }
 
+const TRANSLATION_WORKER_THREADS: usize = 3;
+
 pub struct TranslationWorker {
     shared: Arc<(Mutex<WorkerSlot>, Condvar)>,
     latest_gen: Arc<AtomicU64>,
     response_rx: mpsc::Receiver<TranslationResponse>,
-    handle: Option<JoinHandle<()>>,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl TranslationWorker {
     pub fn spawn(translator: Arc<TranslatorService>) -> Self {
         Self::spawn_with_fn(move |req| {
-            translator.translate_contextual_blocks(
+            let translations = translator.translate_contextual_blocks(
                 &req.context_blocks,
                 req.viewport_height,
                 &req.dialogue_history,
                 &req.source_lang,
                 &req.target_lang,
-            )
+            );
+            if !translations.is_empty() && !translations.iter().any(|t| t.trim().is_empty()) {
+                translator.save_persistent_cache();
+            }
+            translations
         })
     }
 
     pub fn spawn_with_fn<F>(translate_fn: F) -> Self
     where
-        F: Fn(&TranslationRequest) -> Vec<String> + Send + 'static,
+        F: Fn(&TranslationRequest) -> Vec<String> + Send + Sync + 'static,
     {
         let shared = Arc::new((
             Mutex::new(WorkerSlot {
@@ -2194,48 +2204,55 @@ impl TranslationWorker {
         ));
         let latest_gen = Arc::new(AtomicU64::new(0));
         let (response_tx, response_rx) = mpsc::channel();
+        let translate_fn = Arc::new(translate_fn);
+        let mut handles = Vec::with_capacity(TRANSLATION_WORKER_THREADS);
 
-        let thread_shared = Arc::clone(&shared);
-        let thread_gen = Arc::clone(&latest_gen);
-        let handle = thread::spawn(move || loop {
-            let req = {
-                let (lock, cvar) = &*thread_shared;
-                let mut slot = lock.lock().unwrap();
-                while slot.pending.is_none() && !slot.shutdown {
-                    slot = cvar.wait(slot).unwrap();
+        for _ in 0..TRANSLATION_WORKER_THREADS {
+            let thread_shared = Arc::clone(&shared);
+            let thread_gen = Arc::clone(&latest_gen);
+            let tx = response_tx.clone();
+            let func = Arc::clone(&translate_fn);
+            let handle = thread::spawn(move || loop {
+                let req = {
+                    let (lock, cvar) = &*thread_shared;
+                    let mut slot = lock.lock().unwrap();
+                    while slot.pending.is_none() && !slot.shutdown {
+                        slot = cvar.wait(slot).unwrap();
+                    }
+                    if slot.shutdown {
+                        return;
+                    }
+                    slot.pending.take().unwrap()
+                };
+
+                if req.scene_gen < thread_gen.load(Ordering::Acquire) {
+                    continue;
                 }
-                if slot.shutdown {
+
+                let translations = func(&req);
+                if req.scene_gen != thread_gen.load(Ordering::Acquire) {
+                    continue;
+                }
+
+                let resp = TranslationResponse {
+                    scene_gen: req.scene_gen,
+                    context_blocks: req.context_blocks,
+                    new_blocks: req.new_blocks,
+                    translations,
+                    viewport_height: req.viewport_height,
+                };
+                if tx.send(resp).is_err() {
                     return;
                 }
-                slot.pending.take().unwrap()
-            };
-
-            if req.scene_gen < thread_gen.load(Ordering::Acquire) {
-                continue;
-            }
-
-            let translations = translate_fn(&req);
-            if req.scene_gen != thread_gen.load(Ordering::Acquire) {
-                continue;
-            }
-
-            let resp = TranslationResponse {
-                scene_gen: req.scene_gen,
-                context_blocks: req.context_blocks,
-                new_blocks: req.new_blocks,
-                translations,
-                viewport_height: req.viewport_height,
-            };
-            if response_tx.send(resp).is_err() {
-                return;
-            }
-        });
+            });
+            handles.push(handle);
+        }
 
         Self {
             shared,
             latest_gen,
             response_rx,
-            handle: Some(handle),
+            handles,
         }
     }
 
@@ -2276,7 +2293,7 @@ impl TranslationWorker {
 
     pub fn shutdown_and_join(mut self) {
         self.signal_shutdown();
-        if let Some(handle) = self.handle.take() {
+        for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
     }
@@ -2806,5 +2823,139 @@ mod tests {
         assert_eq!(received[0].scene_gen, 3);
         assert_eq!(received[0].translations, vec!["gen-3"]);
         worker.shutdown_and_join();
+    }
+
+    #[test]
+    fn overlay_excluded_choice_polarity_flip_mid_translation_does_not_drop_choice() {
+        // Reproduces Persona 4 choice screen on overlay-excluded capture (e.g. PipeWire Portal):
+        // Choice 1 flips from white-pill to dark-bg while translation is in flight.
+        // Without border polarity detection on overlay-excluded frames + sticky followup,
+        // Choice 1 is rejected as stale and can be left untranslated while Choice 2 renders.
+        let choice1_rect = Rect::from_xywh(120, 140, 380, 50);
+        let choice2_rect = Rect::from_xywh(120, 224, 340, 50);
+        let prompt_rect = Rect::from_xywh(140, 420, 680, 50);
+
+        let make_frame = |first_selected: bool| {
+            let mut f = solid_frame(1000, 560, [28, 24, 20]);
+            let fill = |frame: &mut Frame, r: Rect, color: [u8; 3]| {
+                for y in r.top.max(0)..r.bottom.min(frame.height as i32) {
+                    for x in r.left.max(0)..r.right.min(frame.width as i32) {
+                        let idx = (y as usize * frame.width as usize + x as usize) * 3;
+                        frame.rgb[idx..idx + 3].copy_from_slice(&color);
+                    }
+                }
+            };
+            let (c1_bg, c1_fg, c2_bg, c2_fg) = if first_selected {
+                ([246, 246, 244], [45, 30, 20], [28, 24, 20], [244, 244, 244])
+            } else {
+                ([28, 24, 20], [244, 244, 244], [246, 246, 244], [45, 30, 20])
+            };
+            // Choice 1 box + glyphs
+            fill(&mut f, Rect::from_xywh(80, 128, 520, 74), c1_bg);
+            fill(&mut f, Rect::from_xywh(140, 152, 300, 24), c1_fg);
+            // Choice 2 box + glyphs
+            fill(&mut f, Rect::from_xywh(80, 212, 520, 74), c2_bg);
+            fill(&mut f, Rect::from_xywh(140, 236, 260, 24), c2_fg);
+            // Prompt box + glyphs
+            fill(&mut f, Rect::from_xywh(60, 396, 860, 110), [114, 98, 68]);
+            fill(&mut f, Rect::from_xywh(160, 434, 580, 24), [235, 230, 218]);
+            f
+        };
+
+        let frame = Arc::new(Mutex::new(make_frame(true)));
+        let lines = Arc::new(Mutex::new(vec![
+            OcrLine {
+                text: "部屋で見てみる".into(),
+                left: choice1_rect.left,
+                top: choice1_rect.top,
+                width: choice1_rect.width(),
+                height: choice1_rect.height(),
+                conf: 95.0,
+            },
+            OcrLine {
+                text: "まだ戻らない".into(),
+                left: choice2_rect.left,
+                top: choice2_rect.top,
+                width: choice2_rect.width(),
+                height: choice2_rect.height(),
+                conf: 95.0,
+            },
+            OcrLine {
+                text: "マヨナカテレビを見てみようか".into(),
+                left: prompt_rect.left,
+                top: prompt_rect.top,
+                width: prompt_rect.width(),
+                height: prompt_rect.height(),
+                conf: 95.0,
+            },
+        ]));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let worker = TranslationWorker::spawn_with_fn(move |req| {
+            if req.scene_gen == 1 {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            req.context_blocks
+                .iter()
+                .map(|b| format!("EN:{}", b.combined_text))
+                .collect()
+        });
+
+        let renders = Arc::new(Mutex::new(Vec::new()));
+        let vis = Arc::new(Mutex::new(Vec::new()));
+        let t0 = Instant::now();
+        let cfg = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(50))
+            .with_smart_vn_pipeline(2);
+        let mut session = LiveSession::with_worker(
+            FakeCapture {
+                frame: Arc::clone(&frame),
+                captures_overlay: false,
+                geom: (0, 0, 1000, 560),
+            },
+            FakeOcr {
+                lines: Arc::clone(&lines),
+                observed_dark_pixels: Arc::new(Mutex::new(Vec::new())),
+            },
+            FakeOverlay {
+                renders: Arc::clone(&renders),
+                visibility_events: Arc::clone(&vis),
+                mask_to_return: Rect::from_xywh(0, 0, 10, 10),
+            },
+            worker,
+            None,
+            cfg,
+            t0,
+        );
+
+        let mut now = t0;
+        // Tick 1 dispatches translation (scene_gen = 1)
+        session.tick(now);
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        // User presses DOWN while translation is in flight: choice 1 flips white->dark, choice 2 flips dark->white!
+        *frame.lock().unwrap() = make_frame(false);
+        release_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        // Next tick receives the translation on the flipped frame!
+        now += Duration::from_millis(50);
+        session.tick(now);
+
+        let rendered_immediately = renders.lock().unwrap().last().cloned().unwrap_or_default();
+        assert_eq!(
+            rendered_immediately.len(),
+            3,
+            "all 3 blocks must render immediately on polarity flip without dropping choices; got {:?}",
+            rendered_immediately
+        );
+        assert!(
+            rendered_immediately.iter().any(|s| s.contains("部屋で見てみる")),
+            "top choice must not be dropped on polarity flip; got {:?}",
+            rendered_immediately
+        );
+        session.shutdown();
     }
 }

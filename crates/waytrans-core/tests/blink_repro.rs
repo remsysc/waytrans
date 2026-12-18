@@ -1316,9 +1316,13 @@ fn stale_async_translation_is_rejected_when_source_text_vanishes_in_flight() {
 
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
     let worker = TranslationWorker::spawn_with_fn(move |req| {
         let _ = started_tx.send(());
-        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2));
         req.context_blocks
             .iter()
             .map(|b| translate_persona4(&b.combined_text))
