@@ -292,19 +292,29 @@ impl StableReadTracker {
     }
 }
 
+/// Number of consecutive scans where all raw OCR blocks are disjoint from every
+/// sticky subtitle rect before the scene-cut gate evicts all sticky subtitles at once.
+pub const SCENE_CUT_DISJOINT_SCAN_THRESHOLD: usize = 2;
+
 pub struct SubtitleReconciler {
     miss_limit: usize,
+    disjoint_scan_streak: usize,
 }
 
 impl SubtitleReconciler {
     pub fn new(miss_limit: usize) -> Self {
         Self {
             miss_limit: miss_limit.max(1),
+            disjoint_scan_streak: 0,
         }
     }
 
+    pub fn reset(&mut self) {
+        self.disjoint_scan_streak = 0;
+    }
+
     pub fn reconcile<FI, FS, FR>(
-        &self,
+        &mut self,
         sticky_subtitles: &[StickySubtitle],
         raw_blocks: &[DialogueBlock],
         stable_blocks: &[DialogueBlock],
@@ -317,6 +327,33 @@ impl SubtitleReconciler {
         FS: Fn(&StickySubtitle) -> bool,
         FR: Fn(&StickySubtitle) -> Option<Vec<u8>>,
     {
+        let any_sticky_inplace = inplace_unchanged_fn
+            .as_ref()
+            .is_some_and(|f| sticky_subtitles.iter().any(f));
+        let all_raw_disjoint = !sticky_subtitles.is_empty()
+            && !raw_blocks.is_empty()
+            && !any_sticky_inplace
+            && raw_blocks.iter().all(|rb| {
+                sticky_subtitles
+                    .iter()
+                    .all(|s| !significant_overlap(s.src_rect, rb.rect(), 0.30))
+            });
+        if all_raw_disjoint {
+            self.disjoint_scan_streak += 1;
+            if self.disjoint_scan_streak >= SCENE_CUT_DISJOINT_SCAN_THRESHOLD {
+                self.disjoint_scan_streak = 0;
+                return ReconcileResult {
+                    surviving: Vec::new(),
+                    new_blocks: stable_blocks.to_vec(),
+                    removed_any: true,
+                    needs_followup_scan: true,
+                    refreshed_indices: Vec::new(),
+                };
+            }
+        } else {
+            self.disjoint_scan_streak = 0;
+        }
+
         let mut surviving: Vec<StickySubtitle> = Vec::new();
         let mut patch_locked_indices: Vec<usize> = Vec::new();
         let mut refreshed_indices: Vec<usize> = Vec::new();
@@ -479,7 +516,7 @@ mod tests {
 
     #[test]
     fn grown_completed_sentence_replaces_truncated_subtitle() {
-        let rec = SubtitleReconciler::new(2);
+        let mut rec = SubtitleReconciler::new(2);
         let truncated = StickySubtitle {
             bg_patch: None,
             source_text: "しかもなんか、バラエティ".into(),
@@ -533,7 +570,7 @@ mod tests {
 
     #[test]
     fn unmasked_peek_evicts_partial_typewriter_pill_immediately() {
-        let rec = SubtitleReconciler::new(2);
+        let mut rec = SubtitleReconciler::new(2);
         let partial_left = StickySubtitle {
             bg_patch: None,
             source_text: "しかもなんか、バ".into(),
@@ -601,7 +638,7 @@ mod tests {
 
     #[test]
     fn changed_source_patch_evicts_sticky_even_with_disjoint_raw_blocks() {
-        let rec = SubtitleReconciler::new(5);
+        let mut rec = SubtitleReconciler::new(5);
         let sticky = StickySubtitle {
             bg_patch: None,
             source_text: "前のシーンのセリフ".into(),
@@ -654,6 +691,148 @@ mod tests {
         assert!(
             res2.removed_any && res2.surviving.is_empty(),
             "changed source patch must evict sticky subtitle on next scan even with disjoint raw blocks and miss_limit=5"
+        );
+    }
+
+    #[test]
+    fn scene_cut_gate_evicts_all_sticky_subtitles_after_consecutive_disjoint_scans() {
+        let mut rec = SubtitleReconciler::new(5);
+        let sub_a = StickySubtitle {
+            bg_patch: None,
+            source_text: "前のシーンのセリフA".into(),
+            trans: "Scene 1 line A".into(),
+            src_rect: Rect {
+                left: 80,
+                top: 760,
+                right: 520,
+                bottom: 825,
+            },
+            pos_x: 80,
+            pos_y: 760,
+            font_size: 22,
+            max_width: 440,
+            est_height: 65,
+            src_patch_sig: Some(vec![1; 256]),
+            border_sig: None,
+            bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            surface_palette: SurfacePalette::default(),
+            underlay_sig: None,
+            right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
+            miss_count: 0,
+        };
+        let sub_b = StickySubtitle {
+            source_text: "前のシーンのセリフB".into(),
+            trans: "Scene 1 line B".into(),
+            src_rect: Rect {
+                left: 80,
+                top: 680,
+                right: 400,
+                bottom: 725,
+            },
+            pos_y: 680,
+            est_height: 45,
+            ..sub_a.clone()
+        };
+        let scene2_raw = blk("次のシーンの選択肢", 640, 140, 980, 188);
+
+        // Scan 1: disjoint raw block does NOT trigger scene-cut gate yet
+        let res1 = rec.reconcile(
+            &[sub_a, sub_b],
+            std::slice::from_ref(&scene2_raw),
+            &[],
+            None::<fn(&StickySubtitle) -> bool>,
+            Some(|_: &StickySubtitle| true),
+            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+        );
+        assert_eq!(
+            res1.surviving.len(),
+            2,
+            "single disjoint scan must not trigger scene-cut gate"
+        );
+
+        // Scan 2: second consecutive disjoint scan triggers scene-cut gate and evicts all at once
+        let res2 = rec.reconcile(
+            &res1.surviving,
+            std::slice::from_ref(&scene2_raw),
+            std::slice::from_ref(&scene2_raw),
+            None::<fn(&StickySubtitle) -> bool>,
+            Some(|_: &StickySubtitle| true),
+            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+        );
+        assert!(
+            res2.removed_any && res2.surviving.is_empty(),
+            "consecutive disjoint scans must evict all sticky subtitles at once"
+        );
+        assert_eq!(res2.new_blocks.len(), 1);
+    }
+
+    #[test]
+    fn empty_ocr_drop_resets_scene_cut_gate_streak() {
+        let mut rec = SubtitleReconciler::new(5);
+        let sub = StickySubtitle {
+            bg_patch: None,
+            source_text: "前のシーンのセリフ".into(),
+            trans: "Scene 1 line".into(),
+            src_rect: Rect {
+                left: 80,
+                top: 760,
+                right: 520,
+                bottom: 825,
+            },
+            pos_x: 80,
+            pos_y: 760,
+            font_size: 22,
+            max_width: 440,
+            est_height: 65,
+            src_patch_sig: Some(vec![1; 256]),
+            border_sig: None,
+            bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            surface_palette: SurfacePalette::default(),
+            underlay_sig: None,
+            right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
+            miss_count: 0,
+        };
+        let disjoint_raw = blk("一瞬のノイズ", 640, 140, 900, 180);
+
+        let res1 = rec.reconcile(
+            &[sub],
+            std::slice::from_ref(&disjoint_raw),
+            &[],
+            None::<fn(&StickySubtitle) -> bool>,
+            Some(|_: &StickySubtitle| true),
+            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+        );
+        assert_eq!(res1.surviving.len(), 1);
+
+        let res2 = rec.reconcile(
+            &res1.surviving,
+            &[],
+            &[],
+            None::<fn(&StickySubtitle) -> bool>,
+            Some(|_: &StickySubtitle| true),
+            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+        );
+        assert_eq!(res2.surviving.len(), 1);
+
+        let res3 = rec.reconcile(
+            &res2.surviving,
+            std::slice::from_ref(&disjoint_raw),
+            &[],
+            None::<fn(&StickySubtitle) -> bool>,
+            Some(|_: &StickySubtitle| true),
+            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+        );
+        assert_eq!(
+            res3.surviving.len(),
+            1,
+            "empty OCR drop must reset disjoint scan streak below SCENE_CUT_DISJOINT_SCAN_THRESHOLD ({})",
+            SCENE_CUT_DISJOINT_SCAN_THRESHOLD
         );
     }
 }
