@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::types::{
-    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
-    ScreenCapture,
+    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result, ScreenCapture,
 };
 
 #[derive(Clone)]
@@ -204,7 +203,11 @@ impl OverlayRenderer for CompositingOverlay {
             items.iter().map(|i| i.mask_mode).collect();
         let centered: Vec<bool> = items
             .iter()
-            .map(|i| i.text_style.map(|ts| ts.centered_in_surface).unwrap_or(false))
+            .map(|i| {
+                i.text_style
+                    .map(|ts| ts.centered_in_surface)
+                    .unwrap_or(false)
+            })
             .collect();
         let has_bg_patch: Vec<bool> = items.iter().map(|i| i.bg_patch.is_some()).collect();
         st.renders.push(texts);
@@ -423,7 +426,8 @@ fn repro_self_capture_guard_must_not_blink_on_static_or_subtle_background_motion
         .filter(|r| r.len() < 3)
         .count();
     assert_eq!(
-        dropped_subtitles, 0,
+        dropped_subtitles,
+        0,
         "valid subtitles must never be dropped during subtle background motion; renders={:?}",
         &st.renders[renders_before..]
     );
@@ -819,7 +823,8 @@ fn foreground_only_highlight_swap_on_identical_text_triggers_redraw() {
     {
         let mut st = state.lock().unwrap();
         st.regions[0].fg = [240, 70, 50];
-        st.shimmer_rects.push((Rect::from_xywh(52, 124, 24, 80), [240, 70, 50]));
+        st.shimmer_rects
+            .push((Rect::from_xywh(52, 124, 24, 80), [240, 70, 50]));
     }
     now += Duration::from_millis(620);
     session.tick(now);
@@ -872,12 +877,24 @@ fn rapid_choice_down_up_toggle_has_zero_global_blinks_and_no_stale_bg_patch() {
         assert!(
             st.renders
                 .iter()
-                .all(|r| r.iter().any(|t| t.contains("Mayonaka") || t.contains("TV") || t.contains("watch") || t.contains("check") || r.len() >= 1)),
+                .all(|r| r.iter().any(|t| t.contains("Mayonaka")
+                    || t.contains("TV")
+                    || t.contains("watch")
+                    || t.contains("check")
+                    || r.len() >= 1)),
             "unchanged dialogue box must stay rendered during selective peek: {:?}",
             st.renders
         );
-        let bgs_down = st.render_bgs.last().cloned().expect("expected render after DOWN");
-        assert_eq!(bgs_down.len(), 3, "all 3 regions must be rendered after DOWN");
+        let bgs_down = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("expected render after DOWN");
+        assert_eq!(
+            bgs_down.len(),
+            3,
+            "all 3 regions must be rendered after DOWN"
+        );
         assert!(
             bgs_down[0].map(|c| c[0] < 80).unwrap_or(false),
             "top choice must resample dark bg immediately on DOWN; got {:?}",
@@ -910,7 +927,11 @@ fn rapid_choice_down_up_toggle_has_zero_global_blinks_and_no_stale_bg_patch() {
             "rapid UP choice toggle must use selective peek with ZERO global hide blinks: {:?}",
             st.visibility_events
         );
-        let bgs_up = st.render_bgs.last().cloned().expect("expected render after UP");
+        let bgs_up = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("expected render after UP");
         assert_eq!(bgs_up.len(), 3, "all 3 regions must be rendered after UP");
         assert!(
             bgs_up[0].map(|c| c[0] > 200).unwrap_or(false),
@@ -961,7 +982,10 @@ fn slow_llm_mid_flight_polarity_flip_never_commits_stale_bg_patch() {
         }
         now += Duration::from_millis(30);
     }
-    assert!(entered.load(Ordering::SeqCst), "worker should have received request");
+    assert!(
+        entered.load(Ordering::SeqCst),
+        "worker should have received request"
+    );
 
     // Mid-flight: user moves selection DOWN (top -> dark, bottom -> light) before LLM replies.
     {
@@ -991,7 +1015,11 @@ fn slow_llm_mid_flight_polarity_flip_never_commits_stale_bg_patch() {
     }
 
     let st = state.lock().unwrap();
-    let committed_bgs = st.render_bgs.last().cloned().expect("expected committed render");
+    let committed_bgs = st
+        .render_bgs
+        .last()
+        .cloned()
+        .expect("expected committed render");
     assert_eq!(committed_bgs.len(), 3, "expected all 3 regions committed");
     assert!(
         committed_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
@@ -1053,9 +1081,14 @@ fn cached_polarity_palette_swaps_with_zero_hide_and_zero_ocr() {
             st.ocr_calls, 0,
             "cached UP swap must perform zero OCR calls"
         );
-        let bgs = st.render_bgs.last().cloned().expect("expected cached UP render");
+        let bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("expected cached UP render");
         assert!(
-            bgs[0].map(|c| c[0] > 200).unwrap_or(false) && bgs[1].map(|c| c[0] < 80).unwrap_or(false),
+            bgs[0].map(|c| c[0] > 200).unwrap_or(false)
+                && bgs[1].map(|c| c[0] < 80).unwrap_or(false),
             "cached UP swap must restore light/dark bgs; got {:?}",
             bgs
         );
@@ -1085,9 +1118,14 @@ fn cached_polarity_palette_swaps_with_zero_hide_and_zero_ocr() {
             st.ocr_calls, 0,
             "cached DOWN swap must perform zero OCR calls"
         );
-        let bgs = st.render_bgs.last().cloned().expect("expected cached DOWN render");
+        let bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("expected cached DOWN render");
         assert!(
-            bgs[0].map(|c| c[0] < 80).unwrap_or(false) && bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+            bgs[0].map(|c| c[0] < 80).unwrap_or(false)
+                && bgs[1].map(|c| c[0] > 200).unwrap_or(false),
             "cached DOWN swap must restore dark/light bgs; got {:?}",
             bgs
         );
@@ -1095,8 +1133,6 @@ fn cached_polarity_palette_swaps_with_zero_hide_and_zero_ocr() {
     eprintln!("cached_palette_swap_timing: up={swap_up_us}us down={swap_down_us}us");
     session.shutdown();
 }
-
-
 
 #[test]
 fn selective_peek_reveal_timeout_skips_ocr_and_restores_overlay() {
@@ -1294,8 +1330,12 @@ fn persistent_reveal_timeout_breaks_livelock_evicts_ghost_and_translates_new_dia
         std::thread::sleep(Duration::from_millis(5));
         let st = state.lock().unwrap();
         if let Some(last) = st.renders.last() {
-            if last.iter().any(|t| t == &translate_persona4("別の会話に変わったよ！"))
-                && !last.iter().any(|t| t == &translate_persona4("部屋で見てみる"))
+            if last
+                .iter()
+                .any(|t| t == &translate_persona4("別の会話に変わったよ！"))
+                && !last
+                    .iter()
+                    .any(|t| t == &translate_persona4("部屋で見てみる"))
             {
                 saw_new_dialogue = true;
                 break;
@@ -1381,7 +1421,7 @@ fn single_frame_ocr_drop_during_background_shift_does_not_evict_unchanged_dialog
     // Reproduces 00:00-00:06: while choices + dialogue are on screen and background shifts
     // slightly (3D character movement or highlight move), a 1-frame OCR drop on dialogue
     // must NOT immediately evict the dialogue overlay.
-    let rec = waytrans_core::tracking::SubtitleReconciler::new(2);
+    let mut rec = waytrans_core::tracking::SubtitleReconciler::new(2);
     let dialogue_sub = waytrans_core::tracking::StickySubtitle {
         bg_patch: None,
         source_text: "どうなってんだ一体…？".into(),
@@ -1494,7 +1534,9 @@ fn partial_choice_overlay_triggers_intrusion_peek_and_replaces_with_full_choice(
         std::thread::sleep(Duration::from_millis(5));
         let st = state.lock().unwrap();
         if let Some(last) = st.renders.last() {
-            if last.iter().any(|t| t == &translate_persona4("雪子に連絡を"))
+            if last
+                .iter()
+                .any(|t| t == &translate_persona4("雪子に連絡を"))
                 && !last.iter().any(|t| t == &translate_persona4("連絡を"))
             {
                 replaced_with_full = true;
@@ -1643,7 +1685,10 @@ fn question_mark_choice_above_highlighted_choice_never_merges() {
     let _ = wait_for_initial_render(&mut session, &state, t0, 3);
 
     let st = state.lock().unwrap();
-    let texts = st.renders.last().expect("expected 3 separate rendered items");
+    let texts = st
+        .renders
+        .last()
+        .expect("expected 3 separate rendered items");
     let bgs = st.render_bgs.last().expect("expected bgs");
     assert_eq!(
         texts.len(),
@@ -1834,5 +1879,3 @@ fn self_capture_choice_highlight_toggle_resamples_even_on_transient_ocr_miss() {
     }
     session.shutdown();
 }
-
-
