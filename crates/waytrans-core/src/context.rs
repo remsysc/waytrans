@@ -723,7 +723,7 @@ mod tests {
 
     #[test]
     fn validator_substitutes_known_card_variation_and_retries_at_most_once() {
-        let mut store = ContextStore::for_profile("persona4");
+        let store = ContextStore::for_profile("persona4");
         let pack = store.assemble(&["花村 陽介".to_string()], 1, DEFAULT_CONTEXT_BUDGET_CHARS);
 
         // Invented romanization variation "Yousuke Hanamura" -> locked "Yosuke Hanamura"
@@ -741,6 +741,190 @@ mod tests {
         assert_eq!(attempts, 1);
         assert!(out.contains("Yosuke Hanamura"));
     }
+
+    #[test]
+    fn rolling_summary_triggers_every_50_turns_and_stays_within_200_words() {
+        let mut store = ContextStore::for_profile("persona4");
+        let mut job_count = 0usize;
+        for i in 0..55 {
+            store.observe(vec![TurnRecord {
+                scene_gen: 1,
+                speaker: Some("花村 陽介".into()),
+                role: Role::Dialogue,
+                source: format!("セリフ{i}"),
+                translation: format!(
+                    "In turn {i} Yosuke checks the midnight channel with Chie and Yukiko."
+                ),
+            }]);
+            if let Some(batch) = store.take_pending_summary_batch() {
+                job_count += 1;
+                let summary = summarize_turns_locally(&batch);
+                assert!(store.apply_summary(summary));
+            }
+        }
+        assert_eq!(job_count, 1);
+        let summary = store.summary().expect("summary must exist after 50 turns");
+        assert!(!summary.is_empty());
+        assert!(
+            summary.split_whitespace().count() <= MAX_SUMMARY_WORDS,
+            "summary exceeded {} words",
+            MAX_SUMMARY_WORDS
+        );
+    }
+
+    #[test]
+    fn background_summary_worker_does_not_block_tick() {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<Vec<TurnRecord>>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            if let Ok(batch) = job_rx.recv() {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let _ = done_tx.send(summarize_turns_locally(&batch));
+            }
+        });
+        let mut store = ContextStore::for_profile("persona4");
+        for i in 0..50 {
+            store.observe(vec![TurnRecord {
+                scene_gen: 1,
+                speaker: Some("花村 陽介".into()),
+                role: Role::Dialogue,
+                source: format!("line{i}"),
+                translation: format!("Translated line {i}"),
+            }]);
+        }
+        let batch = store.take_pending_summary_batch().expect("50-turn batch");
+        job_tx.send(batch).unwrap();
+
+        // Non-blocking poll returns immediately while worker is still sleeping.
+        let t0 = std::time::Instant::now();
+        assert!(done_rx.try_recv().is_err());
+        assert!(t0.elapsed() < std::time::Duration::from_millis(16));
+
+        let summary = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(store.apply_summary(summary));
+        assert!(store.summary().is_some());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn persistence_roundtrips_and_rejects_schema_version_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "waytrans-context-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("persona4.json");
+
+        let mut store = ContextStore::for_profile("persona4");
+        store.lock_term("マヨナカテレビ", "Midnight Channel");
+        store.observe(vec![TurnRecord {
+            scene_gen: 1,
+            speaker: Some("花村 陽介".into()),
+            role: Role::Dialogue,
+            source: "どうなってんだ一体…？".into(),
+            translation: "What on earth is going on...?".into(),
+        }]);
+        store.apply_summary("Yosuke checked the Midnight Channel.".into());
+        store.save_to_path(&path).unwrap();
+
+        let reloaded = ContextStore::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.profile(), "persona4");
+        assert_eq!(
+            reloaded
+                .term_locks()
+                .get("マヨナカテレビ")
+                .map(String::as_str),
+            Some("Midnight Channel")
+        );
+        assert!(reloaded
+            .characters()
+            .iter()
+            .any(|c| c.romanized.contains("Yosuke")));
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(
+            reloaded.summary(),
+            Some("Yosuke checked the Midnight Channel.")
+        );
+
+        // Schema version bump must be rejected cleanly without silent corruption.
+        let mut raw_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw_val["schema_version"] = serde_json::json!(CONTEXT_SCHEMA_VERSION + 99);
+        std::fs::write(&path, serde_json::to_string(&raw_val).unwrap()).unwrap();
+        let err = ContextStore::load_from_path(&path)
+            .expect_err("mismatched schema version must be rejected");
+        assert!(err.contains("schema_version"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Number of newly recorded turns before triggering a background rolling summary (FR6).
+pub const SUMMARY_TURN_INTERVAL: usize = 50;
+
+/// Maximum word count retained in a rolling story summary (FR6).
+pub const MAX_SUMMARY_WORDS: usize = 200;
+
+/// Current on-disk schema version for per-profile persisted context (FR7).
+pub const CONTEXT_SCHEMA_VERSION: u32 = 1;
+
+/// On-disk versioned snapshot of a profile's `ContextStore` (FR7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedContext {
+    schema_version: u32,
+    profile: String,
+    glossary_version: u64,
+    characters: Vec<CharacterCard>,
+    term_locks: HashMap<String, String>,
+    summary: Option<String>,
+    turns: VecDeque<TurnRecord>,
+}
+
+/// Default per-profile cache file path under the waytrans cache directory (FR7).
+pub fn default_context_cache_path(profile: &str) -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let safe_profile: String = profile
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = if safe_profile.is_empty() {
+        "default.json".to_string()
+    } else {
+        format!("{safe_profile}.json")
+    };
+    base.join("waytrans").join("context").join(filename)
+}
+
+/// Deterministically condense a batch of oldest turns into at most `MAX_SUMMARY_WORDS` words (FR6).
+pub fn summarize_turns_locally(turns: &[TurnRecord]) -> String {
+    let mut words = Vec::new();
+    for t in turns {
+        let line = match &t.speaker {
+            Some(sp) if !sp.trim().is_empty() => format!("{}: {}", sp.trim(), t.translation.trim()),
+            _ => t.translation.trim().to_string(),
+        };
+        for w in line.split_whitespace() {
+            if words.len() >= MAX_SUMMARY_WORDS {
+                return words.join(" ");
+            }
+            words.push(w.to_string());
+        }
+    }
+    words.join(" ")
 }
 
 /// Build a speaker-aware, glossary-versioned cache key (FR4).
@@ -779,6 +963,81 @@ impl ContextStore {
             self.term_locks.insert(key, val.clone());
         }
         val
+    }
+
+    /// If the ledger has reached `SUMMARY_TURN_INTERVAL` turns, return a copy of the oldest
+    /// turns so a background worker can summarize them without blocking a live tick (FR6).
+    pub fn take_pending_summary_batch(&self) -> Option<Vec<TurnRecord>> {
+        if self.turns.len() < SUMMARY_TURN_INTERVAL || self.summary.is_some() {
+            return None;
+        }
+        Some(
+            self.turns
+                .iter()
+                .take(SUMMARY_TURN_INTERVAL)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Apply a completed summary on the tick thread, truncating to `MAX_SUMMARY_WORDS` (FR6).
+    pub fn apply_summary(&mut self, raw_summary: String) -> bool {
+        let trimmed: Vec<&str> = raw_summary
+            .split_whitespace()
+            .take(MAX_SUMMARY_WORDS)
+            .collect();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.summary = Some(trimmed.join(" "));
+        true
+    }
+
+    /// Persist the store per profile with `CONTEXT_SCHEMA_VERSION` (FR7).
+    pub fn save_to_path(&self, path: &std::path::Path) -> std::result::Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create context cache dir {:?}: {e}", parent))?;
+        }
+        let payload = PersistedContext {
+            schema_version: CONTEXT_SCHEMA_VERSION,
+            profile: self.profile.clone(),
+            glossary_version: self.glossary_version,
+            characters: self.characters.clone(),
+            term_locks: self.term_locks.clone(),
+            summary: self.summary.clone(),
+            turns: self.turns.clone(),
+        };
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("serialize context store: {e}"))?;
+        std::fs::write(path, json).map_err(|e| format!("write context cache {:?}: {e}", path))
+    }
+
+    /// Load a persisted store, rejecting mismatched schema versions without silent corruption (FR7).
+    pub fn load_from_path(path: &std::path::Path) -> std::result::Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("read context cache {:?}: {e}", path))?;
+        let data: PersistedContext = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse context cache {:?}: {e}", path))?;
+        if data.schema_version != CONTEXT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported context schema_version {} (expected {}) in {:?}",
+                data.schema_version, CONTEXT_SCHEMA_VERSION, path
+            ));
+        }
+        let mut turns = data.turns;
+        while turns.len() > DEFAULT_LEDGER_CAPACITY {
+            turns.pop_front();
+        }
+        Ok(Self {
+            profile: data.profile,
+            glossary_version: data.glossary_version,
+            capacity: DEFAULT_LEDGER_CAPACITY,
+            characters: data.characters,
+            turns,
+            term_locks: data.term_locks,
+            summary: data.summary,
+        })
     }
 }
 
