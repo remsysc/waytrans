@@ -29,9 +29,11 @@ struct CompositorState {
     render_fgs: Vec<Vec<Option<[u8; 3]>>>,
     render_mask_modes: Vec<Vec<waytrans_core::types::MaskMode>>,
     render_centered: Vec<Vec<bool>>,
+    render_has_bg_patch: Vec<Vec<bool>>,
     visibility_events: Vec<bool>,
     ocr_calls: usize,
     block_reveal: bool,
+    skip_ocr_region_idx: Option<usize>,
 }
 
 impl CompositorState {
@@ -71,9 +73,11 @@ impl CompositorState {
             render_fgs: Vec::new(),
             render_mask_modes: Vec::new(),
             render_centered: Vec::new(),
+            render_has_bg_patch: Vec::new(),
             visibility_events: Vec::new(),
             ocr_calls: 0,
             block_reveal: false,
+            skip_ocr_region_idx: None,
         }
     }
 
@@ -202,11 +206,13 @@ impl OverlayRenderer for CompositingOverlay {
             .iter()
             .map(|i| i.text_style.map(|ts| ts.centered_in_surface).unwrap_or(false))
             .collect();
+        let has_bg_patch: Vec<bool> = items.iter().map(|i| i.bg_patch.is_some()).collect();
         st.renders.push(texts);
         st.render_bgs.push(bgs);
         st.render_fgs.push(fgs);
         st.render_mask_modes.push(modes);
         st.render_centered.push(centered);
+        st.render_has_bg_patch.push(has_bg_patch);
         let masks: Vec<Rect> = items
             .iter()
             .map(|i| {
@@ -248,8 +254,8 @@ impl OcrEngine for PixelAwareJapaneseOcr {
         st.ocr_calls += 1;
         let mut out = Vec::new();
 
-        for reg in &st.regions {
-            if !reg.visible_in_game {
+        for (reg_idx, reg) in st.regions.iter().enumerate() {
+            if !reg.visible_in_game || st.skip_ocr_region_idx == Some(reg_idx) {
                 continue;
             }
             let is_masked = mask_rects.iter().any(|m| {
@@ -1662,6 +1668,170 @@ fn question_mark_choice_above_highlighted_choice_never_merges() {
         bgs[c2]
     );
     drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn non_self_capture_choice_highlight_toggle_resamples_style_and_redraws() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let mut session = LiveSession::with_worker(
+        CompositingCapture {
+            state: Arc::clone(&state),
+            composites_overlay_in_stream: false,
+            reported_captures_own_overlay: false,
+            last_frame: None,
+        },
+        PixelAwareJapaneseOcr {
+            state: Arc::clone(&state),
+        },
+        CompositingOverlay {
+            state: Arc::clone(&state),
+        },
+        spawn_immediate_worker(),
+        None,
+        LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150)),
+        t0,
+    );
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    {
+        let st = state.lock().unwrap();
+        let initial_bgs = st.render_bgs.last().cloned().unwrap();
+        assert_eq!(initial_bgs.len(), 2);
+        assert!(initial_bgs[0].map(|c| c[0] > 200).unwrap_or(false));
+        assert!(initial_bgs[1].map(|c| c[0] < 80).unwrap_or(false));
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.render_has_bg_patch.clear();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    for _ in 0..4 {
+        now += Duration::from_millis(60);
+        session.tick(now);
+    }
+
+    {
+        let st = state.lock().unwrap();
+        let updated_bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("non-self-capture backend must redraw after choice highlight moves DOWN");
+        let updated_fgs = st.render_fgs.last().cloned().unwrap();
+        let has_patches = st.render_has_bg_patch.last().cloned().unwrap();
+        let modes = st.render_mask_modes.last().cloned().unwrap();
+        assert_eq!(updated_bgs.len(), 2);
+        assert!(
+            updated_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+            "deselected choice must drop stale white box and resample dark bg; got {:?}",
+            updated_bgs[0]
+        );
+        assert!(
+            updated_fgs[0].map(|c| c[0] > 180).unwrap_or(false),
+            "deselected choice must resample light fg; got {:?}",
+            updated_fgs[0]
+        );
+        assert!(
+            updated_bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+            "newly selected choice must drop stale dark box and resample white bg; got {:?}",
+            updated_bgs[1]
+        );
+        assert!(
+            updated_fgs[1].map(|c| c[0] < 100).unwrap_or(false),
+            "newly selected choice must resample dark fg; got {:?}",
+            updated_fgs[1]
+        );
+        for (i, (&has_patch, &mode)) in has_patches.iter().zip(modes.iter()).enumerate() {
+            if mode == waytrans_core::types::MaskMode::OpaqueFill {
+                assert!(
+                    !has_patch,
+                    "OpaqueFill choice {i} must not attach stray bg_patch on refresh"
+                );
+            }
+        }
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.render_bgs.clear();
+        st.regions[0].bg = [235, 235, 235];
+        st.regions[0].fg = [45, 28, 18];
+        st.regions[1].bg = [34, 30, 26];
+        st.regions[1].fg = [240, 240, 240];
+    }
+
+    for _ in 0..4 {
+        now += Duration::from_millis(60);
+        session.tick(now);
+    }
+
+    {
+        let st = state.lock().unwrap();
+        let bgs_up = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("non-self-capture backend must redraw after choice highlight moves UP");
+        assert!(bgs_up[0].map(|c| c[0] > 200).unwrap_or(false));
+        assert!(bgs_up[1].map(|c| c[0] < 80).unwrap_or(false));
+    }
+    session.shutdown();
+}
+
+#[test]
+fn self_capture_choice_highlight_toggle_resamples_even_on_transient_ocr_miss() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.render_bgs.clear();
+        st.render_has_bg_patch.clear();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+        st.skip_ocr_region_idx = Some(0);
+    }
+
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let updated_bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("expected redraw after choice highlight toggle");
+        assert_eq!(updated_bgs.len(), 3);
+        assert!(
+            updated_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+            "choice 0 must resample dark bg even when OCR transiently misses it on the revealed frame; got {:?}",
+            updated_bgs[0]
+        );
+        assert!(
+            updated_bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+            "choice 1 must resample light bg; got {:?}",
+            updated_bgs[1]
+        );
+    }
     session.shutdown();
 }
 

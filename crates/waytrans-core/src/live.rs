@@ -1123,9 +1123,15 @@ where
                                     _ => false,
                                 };
                             if patch_changed {
-                                let live_bg_patch =
-                                    sample_background_patch(live_frame, block_rect).map(Arc::new);
-                                if !polarity_flipped || live_bg_patch.is_none() {
+                                let live_bg_patch = if pending.mask_mode == MaskMode::InkPatch {
+                                    sample_background_patch(live_frame, block_rect).map(Arc::new)
+                                } else {
+                                    None
+                                };
+                                if !polarity_flipped
+                                    || (pending.mask_mode == MaskMode::InkPatch
+                                        && live_bg_patch.is_none())
+                                {
                                     rejected_stale = true;
                                     continue;
                                 }
@@ -1148,8 +1154,11 @@ where
                                     });
                                 }
                             } else if border_flipped {
-                                bg_patch =
-                                    sample_background_patch(live_frame, block_rect).map(Arc::new);
+                                bg_patch = if pending.mask_mode == MaskMode::InkPatch {
+                                    sample_background_patch(live_frame, block_rect).map(Arc::new)
+                                } else {
+                                    None
+                                };
                                 let sampled_style =
                                     sample_text_block_style(live_frame, block_rect);
                                 bg_rgba = sampled_style.map(|s| s.bg_rgba);
@@ -1298,6 +1307,7 @@ where
         let mut peek_outcome = PeekOutcome::None;
         let mut unmasked_scan = false;
         let mut style_refreshed = false;
+        let mut paired_polarity_flip = false;
 
         let raw_blocks = if let Some(mut frame) = maybe_frame
             .take()
@@ -1323,6 +1333,7 @@ where
                         }
                     }
                     let high_confidence_flip = has_pos_flip && has_neg_flip;
+                    paired_polarity_flip = high_confidence_flip;
                     if !dirty_indices.is_empty()
                         && !eviction_peek_due
                         && (high_confidence_flip || has_pos_flip || has_neg_flip)
@@ -1624,10 +1635,46 @@ where
             }
 
             self.sticky_subtitles = rec.surviving;
-            if unmasked_scan && !rec.refreshed_indices.is_empty() {
-                for &idx in &rec.refreshed_indices {
+            let frame_is_clean = self.self_capture_guard.is_none() || unmasked_scan;
+            if frame_is_clean {
+                let selective_dirty_rects: Option<&[Rect]> = match &peek_outcome {
+                    PeekOutcome::SelectiveRevealed { dirty_rects, .. } => {
+                        Some(dirty_rects.as_slice())
+                    }
+                    _ => None,
+                };
+                let mut indices_to_refresh = rec.refreshed_indices.clone();
+                if paired_polarity_flip {
+                    for (idx, sub) in self.sticky_subtitles.iter().enumerate() {
+                        if indices_to_refresh.contains(&idx) {
+                            continue;
+                        }
+                        let allowed_in_frame = selective_dirty_rects
+                            .map(|rects| rects.iter().any(|&r| r == sub.src_rect))
+                            .unwrap_or(true);
+                        if !allowed_in_frame {
+                            continue;
+                        }
+                        let polarity_flipped =
+                            match (&sub.border_sig, self.self_capture_guard.as_ref()) {
+                                (Some(prev_border), Some(guard)) => guard
+                                    .border_sig_for_block(&frame, sub.src_rect)
+                                    .map(|curr| border_ring_polarity_delta(prev_border, &curr) != 0)
+                                    .unwrap_or(false),
+                                _ => false,
+                            };
+                        if polarity_flipped {
+                            indices_to_refresh.push(idx);
+                        }
+                    }
+                }
+                for idx in indices_to_refresh {
                     if let Some(sub) = self.sticky_subtitles.get_mut(idx) {
-                        let new_patch = sample_background_patch(&frame, sub.src_rect).map(Arc::new);
+                        let new_patch = if sub.mask_mode == MaskMode::InkPatch {
+                            sample_background_patch(&frame, sub.src_rect).map(Arc::new)
+                        } else {
+                            None
+                        };
                         if new_patch.is_some() || sub.bg_patch.is_some() {
                             sub.bg_patch = new_patch;
                             style_refreshed = true;
@@ -1653,7 +1700,7 @@ where
                                 self.mon_w as i32,
                                 self.mon_h as i32,
                                 self.scan_offset,
-                                                            );
+                            );
                             sub.pos_x = pos_x;
                             sub.pos_y = pos_y;
                             sub.font_size = font_size;
