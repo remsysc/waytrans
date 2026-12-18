@@ -724,3 +724,363 @@ fn e2e_fate_nvl_full_page_incremental_paragraphs_and_page_turn() {
     drop(st);
     session.shutdown();
 }
+
+#[test]
+fn e2e_real_multi_vn_png_fixtures_render_legibly_and_mask_narration_cursor() {
+    use std::path::PathBuf;
+    use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
+
+    let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures");
+
+    let cases: &[(&str, Rect, &str)] = &[
+        (
+            "p4g_question_choices.png",
+            Rect::from_xywh(636, 326, 296, 56),
+            "Where's Dad?",
+        ),
+        (
+            "p4g_narration_cursor.png",
+            Rect::from_xywh(260, 866, 680, 56),
+            "I promised to meet Yosuke tomorrow.",
+        ),
+        (
+            "steins_gate_adv.png",
+            Rect::from_xywh(144, 816, 660, 148),
+            "It's a conspiracy of the Organization... Activate the PhoneWave!",
+        ),
+        (
+            "danganronpa_adv.png",
+            Rect::from_xywh(164, 862, 1020, 58),
+            "Calm down. It's too soon to jump to conclusions.",
+        ),
+        (
+            "fate_nvl_page.png",
+            Rect::from_xywh(216, 208, 660, 58),
+            "A quiet rain tapped against the window.",
+        ),
+    ];
+
+    let mut font_system = FontSystem::new();
+    let mut swash_cache = SwashCache::new();
+    let appearance = OverlayAppearance::default();
+
+    for &(filename, src_rect, translation) in cases {
+        let path = fixtures_dir.join(filename);
+        let img = image::open(&path)
+            .unwrap_or_else(|e| panic!("open {filename}: {e}"))
+            .to_rgb8();
+        let frame = Frame::new(img.width(), img.height(), img.clone().into_raw());
+        let patch = sample_background_patch(&frame, src_rect)
+            .unwrap_or_else(|| panic!("{filename}: expected valid background patch"));
+        let sampled_style = sample_text_block_style(&frame, src_rect);
+
+        if filename == "p4g_narration_cursor.png" {
+            // Confirm leading `>` at x=196..228 was swept into the InkPatch even though src_rect starts at x=260.
+            assert!(
+                patch.left <= 196,
+                "p4g_narration_cursor.png patch must reach left of leading `>` cursor; got left={}",
+                patch.left
+            );
+            let mut masked = 0usize;
+            let py0 = 866.max(patch.top);
+            let py1 = 924.min(patch.top + patch.height as i32);
+            let px0 = 192.max(patch.left);
+            let px1 = 232.min(patch.left + patch.width as i32);
+            for y in py0..py1 {
+                for x in px0..px1 {
+                    let li = (y - patch.top) as usize * patch.width as usize
+                        + (x - patch.left) as usize;
+                    if patch.mask[li] >= 180 {
+                        masked += 1;
+                    }
+                }
+            }
+            assert!(
+                masked > 80,
+                "p4g_narration_cursor.png must mask the leading `>` glyph; masked={masked}"
+            );
+        }
+
+        let mut items = vec![OverlayItem {
+            trans: translation.into(),
+            pos_x: src_rect.left,
+            pos_y: src_rect.top,
+            font_size: 26,
+            max_width: (frame.width as i32 - src_rect.left - 40).max(200),
+            src_left_mon: src_rect.left,
+            src_w: src_rect.width(),
+            src_top_mon: src_rect.top,
+            src_bottom_mon: src_rect.bottom,
+            actual_w: 0,
+            est_height: 0,
+            bg_rgba: None,
+            bg_gradient: None,
+            bg_patch: Some(Arc::new(patch)),
+            text_style: sampled_style,
+            mask_mode: MaskMode::InkPatch,
+        }];
+        let (prepared, _masks) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            frame.width as i32,
+            frame.height as i32,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1, "{filename}: expected 1 prepared draw item");
+
+        let mut pixmap = Pixmap::new(frame.width, frame.height).unwrap();
+        pixmap.fill(Color::TRANSPARENT);
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            &prepared[0],
+            &appearance,
+        );
+        let non_empty = pixmap.data().chunks_exact(4).any(|px| px[3] > 0);
+        assert!(non_empty, "{filename}: rendered overlay must contain visible pixels");
+    }
+}
+
+#[test]
+fn e2e_p4g_choices_second_selected_fixes_bleed_wrap_and_uncovered_punct() {
+    use std::path::PathBuf;
+    use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
+    use waytrans_core::layout::compute_smart_placement;
+    use waytrans_core::types::DialogueBlock;
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("choices_second_selected.png");
+    let img = image::open(&path)
+        .expect("open choices_second_selected.png")
+        .to_rgb8();
+    let frame = Frame::new(img.width(), img.height(), img.clone().into_raw());
+
+    // Exact Tesseract OCR rects observed on choices_second_selected.png
+    let c1_rect = Rect::from_xywh(131, 496, 398, 100);
+    let c2_rect = Rect::from_xywh(69, 583, 386, 89);
+    let prompt_rect = Rect::from_xywh(193, 817, 763, 72);
+
+    let c1_style = sample_text_block_style(&frame, c1_rect);
+    let c2_style = sample_text_block_style(&frame, c2_rect);
+    let prompt_style = sample_text_block_style(&frame, prompt_rect);
+    let prompt_patch = sample_background_patch(&frame, prompt_rect)
+        .expect("narration prompt must produce a valid background patch");
+
+    // 1. Bottom narration patch must cover BOTH leading `>` (x=127..167) AND trailing `・・・` (x=960..1017)
+    assert!(
+        prompt_patch.left <= 130,
+        "narration patch must sweep leading `>` cursor; got left={}",
+        prompt_patch.left
+    );
+    let patch_right = prompt_patch.left + prompt_patch.width as i32;
+    assert!(
+        patch_right >= 1015,
+        "narration patch must sweep all three trailing `・・・` dots (x..1017); got right={}",
+        patch_right
+    );
+
+    let make_item = |rect: Rect,
+                     jp: &str,
+                     en: &str,
+                     style: Option<waytrans_core::types::TextBlockStyle>,
+                     patch: Option<waytrans_core::types::BackgroundPatch>,
+                     mask_mode: MaskMode| {
+        let block = DialogueBlock {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            combined_text: jp.to_string(),
+            lines: Vec::new(),
+            avg_line_height: rect.height(),
+        };
+        let (pos_x, pos_y, font_size, max_width, est_height) =
+            compute_smart_placement(&block, en, frame.width as i32, frame.height as i32, (0, 0));
+        OverlayItem {
+            bg_patch: patch.map(Arc::new),
+            pos_x,
+            pos_y,
+            font_size,
+            max_width,
+            est_height,
+            actual_w: max_width,
+            trans: en.to_string(),
+            src_left_mon: rect.left,
+            src_w: rect.width(),
+            src_top_mon: rect.top,
+            src_bottom_mon: rect.bottom,
+            bg_rgba: style.map(|s| s.bg_rgba),
+            bg_gradient: style.and_then(|s| s.bg_gradient),
+            text_style: style,
+            mask_mode,
+        }
+    };
+
+    let c1_patch = sample_background_patch(&frame, c1_rect);
+    let c2_patch = sample_background_patch(&frame, c2_rect);
+
+    let mut items = vec![
+        make_item(
+            c1_rect,
+            "部屋で見てみる",
+            "Check it in my room",
+            c1_style,
+            c1_patch,
+            MaskMode::OpaqueFill,
+        ),
+        make_item(
+            c2_rect,
+            "まだ戻らない",
+            "Don't go back yet",
+            c2_style,
+            c2_patch,
+            MaskMode::OpaqueFill,
+        ),
+        make_item(
+            prompt_rect,
+            "マヨナカテレビを見てみようか",
+            "Should I watch the Midnight Channel...?",
+            prompt_style,
+            Some(prompt_patch),
+            MaskMode::InkPatch,
+        ),
+    ];
+
+    let mut font_system = FontSystem::new();
+    let mut swash_cache = SwashCache::new();
+    let appearance = OverlayAppearance::default();
+    let (prepared, _masks) = prepare_draw_items(
+        &mut items,
+        &[],
+        (0, 0),
+        frame.width as i32,
+        frame.height as i32,
+        &mut font_system,
+        &appearance,
+    );
+    assert_eq!(prepared.len(), 3, "all 3 items (both choices + prompt) must render");
+
+    // 2. Both choices must stay on a single line (never wrap into 2 lines)
+    assert!(
+        !prepared[0].text.contains('\n'),
+        "choice 1 must stay single-line, got {:?}",
+        prepared[0].text
+    );
+    assert!(
+        !prepared[1].text.contains('\n'),
+        "choice 2 must stay single-line, got {:?}",
+        prepared[1].text
+    );
+
+    // 3. Selected choice 2 must stay strictly inside the white bar (y=584..661) with zero bleed
+    assert!(
+        prepared[1].y >= 584 && prepared[1].y + prepared[1].h <= 661 && prepared[1].h <= 76,
+        "selected choice pill must fit tightly inside white bar y=584..661; got y={}..{} (h={})",
+        prepared[1].y,
+        prepared[1].y + prepared[1].h,
+        prepared[1].h
+    );
+    // Choice 1 must cover clipped left radical of `部` (x <= 118) and stay cleanly above choice 2
+    assert!(
+        prepared[0].x <= 118,
+        "choice 1 must cover clipped left stroke of `部`; got x={}",
+        prepared[0].x
+    );
+    assert!(
+        prepared[0].y + prepared[0].h + 8 <= prepared[1].y,
+        "choice 1 bottom ({}) must leave clean gap above choice 2 top ({})",
+        prepared[0].y + prepared[0].h,
+        prepared[1].y
+    );
+
+    // 4. Even with an OCR rect overshooting the white pill by 12px on top/bottom/left,
+    // surface_rect + tight ink_rect must keep the mask strictly inside the pill (zero bleed).
+    let bloated_c2 = Rect {
+        left: (c2_rect.left - 12).max(0),
+        top: (c2_rect.top - 12).max(0),
+        right: c2_rect.right + 8,
+        bottom: c2_rect.bottom + 12,
+    };
+    let bloated_style = sample_text_block_style(&frame, bloated_c2)
+        .expect("bloated choice rect must still sample style");
+    assert!(
+        bloated_style.surface_rect.is_some(),
+        "bloated choice rect must still detect white pill surface_rect"
+    );
+    let bloated_ink = bloated_style
+        .ink_rect
+        .expect("bloated choice rect must compute tight ink_rect");
+    assert!(
+        bloated_ink.top >= 584 && bloated_ink.bottom <= 661,
+        "tight ink_rect must stay inside white pill y=584..661; got {:?}",
+        bloated_ink
+    );
+    let mut bloated_item = vec![make_item(
+        bloated_c2,
+        "まだ戻らない",
+        "Don't go back yet.",
+        Some(bloated_style),
+        None,
+        MaskMode::OpaqueFill,
+    )];
+    let (bloated_prepared, _) = prepare_draw_items(
+        &mut bloated_item,
+        &[],
+        (0, 0),
+        frame.width as i32,
+        frame.height as i32,
+        &mut font_system,
+        &appearance,
+    );
+    assert!(
+        bloated_prepared[0].y >= 584
+            && bloated_prepared[0].y + bloated_prepared[0].h <= 661
+            && bloated_prepared[0].x >= 66,
+        "overshooting OCR rect must never bleed outside white pill; got {:?}",
+        (
+            bloated_prepared[0].x,
+            bloated_prepared[0].y,
+            bloated_prepared[0].w,
+            bloated_prepared[0].h
+        )
+    );
+
+    // Composite onto the real screenshot and write a visual verification artifact
+    let mut pixmap = Pixmap::new(frame.width, frame.height).unwrap();
+    pixmap.fill(Color::TRANSPARENT);
+    for item in &prepared {
+        render_item_to_pixmap(&mut pixmap, &mut font_system, &mut swash_cache, item, &appearance);
+    }
+    let mut out_img = img.clone();
+    let ov = pixmap.data();
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            let oi = ((y * frame.width + x) * 4) as usize;
+            let a = ov[oi + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let inv = 255 - a;
+            let px = out_img.get_pixel_mut(x, y);
+            px[0] = (ov[oi] as u32 + (px[0] as u32 * inv + 127) / 255).min(255) as u8;
+            px[1] = (ov[oi + 1] as u32 + (px[1] as u32 * inv + 127) / 255).min(255) as u8;
+            px[2] = (ov[oi + 2] as u32 + (px[2] as u32 * inv + 127) / 255).min(255) as u8;
+        }
+    }
+    let _ = out_img.save("/tmp/fixed_choices_second_selected.png");
+}

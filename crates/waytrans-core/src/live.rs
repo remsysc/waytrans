@@ -2089,6 +2089,7 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
                 fg_rgb: Some([245, 246, 250]),
                 outline_rgba: None,
                 surface_rect: Some(pending.block.rect()),
+                ink_rect: None,
                 centered_in_surface: false,
                 busy_background: false,
             });

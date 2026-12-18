@@ -78,9 +78,10 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
     }
     let core_h = (y1 - y0).max(1);
     let sweep_left_pad = ((core_h as f32 * 0.75).round() as usize).clamp(16, 48);
-    let sweep_right_pad = ((core_h as f32 * 1.15).round() as usize).clamp(16, 52);
+    let marker_left_pad = ((core_h as f32 * 1.9).round() as usize).clamp(44, 112);
+    let sweep_right_pad = ((core_h as f32 * 1.45).round() as usize).clamp(20, 96);
     let (wx0, wy0, wx1, wy1) = (
-        x0.saturating_sub(sweep_left_pad + 8),
+        x0.saturating_sub(marker_left_pad + 8),
         y0.saturating_sub(10),
         (x1 + sweep_right_pad + 8).min(fw),
         (y1 + 10).min(fh),
@@ -167,8 +168,10 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
                 let sx1 = (cx + 20).min(cx1 - 1);
                 if sx0 <= sx1 {
                     (sx0, sx1)
+                } else if cx < cx0 {
+                    (cx0, (cx0 + 120).min(cx1 - 1))
                 } else {
-                    (cx0, cx1 - 1)
+                    (cx1.saturating_sub(120).max(cx0), cx1 - 1)
                 }
             } else {
                 (cx.saturating_sub(20), (cx + 20).min(cw - 1))
@@ -318,9 +321,13 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
         };
         let mut swept_left = cx0;
         let mut gap = 0usize;
+        let mut hit_left_border = false;
         for x in (left_limit..cx0).rev() {
             match col_ink_kind(x) {
-                -1 => break,
+                -1 => {
+                    hit_left_border = true;
+                    break;
+                }
                 1 => {
                     swept_left = x;
                     gap = 0;
@@ -329,6 +336,65 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
                     gap += 1;
                     if gap > max_gap {
                         break;
+                    }
+                }
+            }
+        }
+        // Probe further left for an isolated narrow VN narration cursor (e.g. `>`, `＞`, `▶`)
+        // separated by a space when OCR drops/strips the leading marker.
+        if !hit_left_border && swept_left > 0 {
+            let marker_left_limit = cx0.saturating_sub(marker_left_pad);
+            let marker_max_gap = ((band_h as f32 * 1.15).round() as usize).clamp(24, 64);
+            let marker_max_w = ((band_h as f32 * 0.85).round() as usize).clamp(14, 42);
+            let mut probe_x = swept_left;
+            let mut space_gap = 0usize;
+            let mut marker_right: Option<usize> = None;
+            while probe_x > marker_left_limit && space_gap <= marker_max_gap {
+                probe_x -= 1;
+                match col_ink_kind(probe_x) {
+                    -1 => break,
+                    1 => {
+                        marker_right = Some(probe_x);
+                        break;
+                    }
+                    _ => {
+                        space_gap += 1;
+                    }
+                }
+            }
+            if let Some(m_right) = marker_right {
+                let mut m_left = m_right;
+                let mut inner_gap = 0usize;
+                let mut invalid_marker = false;
+                let mut x = m_right;
+                while x > marker_left_limit {
+                    x -= 1;
+                    match col_ink_kind(x) {
+                        -1 => {
+                            invalid_marker = true;
+                            break;
+                        }
+                        1 => {
+                            m_left = x;
+                            inner_gap = 0;
+                            if m_right - m_left + 1 > marker_max_w {
+                                invalid_marker = true;
+                                break;
+                            }
+                        }
+                        _ => {
+                            inner_gap += 1;
+                            if inner_gap > 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let marker_w = m_right - m_left + 1;
+                if !invalid_marker && marker_w >= 3 && marker_w <= marker_max_w {
+                    let clean_left = (1..=3).all(|d| m_left >= d && col_ink_kind(m_left - d) == 0);
+                    if clean_left {
+                        swept_left = m_left;
                     }
                 }
             }
@@ -989,6 +1055,7 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
             fg_rgb: None,
             outline_rgba: None,
             surface_rect: None,
+            ink_rect: None,
             centered_in_surface: false,
             busy_background: false,
         });
@@ -1205,37 +1272,48 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
         let y0 = (probed_top + ph / 6).clamp(0, fh - 1);
         let y1 = (probed_bottom - ph / 6).clamp(0, fh - 1);
         let ys: Vec<i32> = (0..5).map(|i| y0 + (y1 - y0) * i / 4).collect();
-        let mut probed_left = left;
+        let cx = (left + right) / 2;
+        let mut probed_left = cx;
         let mut running_left = [initial[0] as i32, initial[1] as i32, initial[2] as i32];
+        let mut misses_left = 0usize;
         let mut offset = 2;
-        while offset <= 640 {
-            let x = left - offset;
+        while offset <= w / 2 + 640 {
+            let x = cx - offset;
             if x < 0 {
                 break;
             }
             let points: Vec<(i32, i32)> = ys.iter().map(|&y| (x, y)).collect();
             if probe_samples(&mut running_left, &points) >= 2 {
                 probed_left = x;
-                offset += 2;
+                misses_left = 0;
             } else {
-                break;
+                misses_left += 1;
+                if x < left || misses_left >= 6 {
+                    break;
+                }
             }
+            offset += 2;
         }
-        let mut probed_right = right;
+        let mut probed_right = cx + 1;
         let mut running_right = [initial[0] as i32, initial[1] as i32, initial[2] as i32];
+        let mut misses_right = 0usize;
         let mut offset = 2;
-        while offset <= 640 {
-            let x = right + offset - 1;
+        while offset <= w / 2 + 640 {
+            let x = cx + offset - 1;
             if x >= fw {
                 break;
             }
             let points: Vec<(i32, i32)> = ys.iter().map(|&y| (x, y)).collect();
             if probe_samples(&mut running_right, &points) >= 2 {
                 probed_right = x + 1;
-                offset += 2;
+                misses_right = 0;
             } else {
-                break;
+                misses_right += 1;
+                if x >= right || misses_right >= 6 {
+                    break;
+                }
             }
+            offset += 2;
         }
 
         let surf = Rect {
@@ -1244,10 +1322,12 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
             right: probed_right,
             bottom: probed_bottom,
         };
-        if probed_top <= rect.top + 4
-            && probed_bottom >= rect.bottom - (rect.height() / 3).max(16)
-            && probed_left <= rect.left + 4
-            && probed_right >= rect.right - 4
+        let v_slack = (rect.height() / 3).max(16);
+        let h_slack = (rect.width() / 6).max(24);
+        if probed_top <= rect.top + v_slack
+            && probed_bottom >= rect.bottom - v_slack
+            && probed_left <= rect.left + h_slack
+            && probed_right >= rect.right - h_slack
             && surf.width() >= (rect.width() * 3) / 4
             && surf.height() >= (rect.height() / 2).max(16)
         {
@@ -1263,12 +1343,139 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
         }
     }
 
+    // Compute pixel-tight foreground ink bounds inside `rect`, clipped to `surface_rect`
+    // when detected so backdrop pixels outside a tight pill are never treated as glyph ink.
+    // Also sweep up to a small horizontal halo (contiguous ink, stopping at >=6px blank gaps)
+    // so OCR-clipped leading/trailing kanji strokes (e.g. left radical of `部`) stay covered
+    // without pulling the mask across wide gaps or UI borders.
+    let ink_rect = if !busy_background {
+        let h_halo = (rect.height() / 3).clamp(8, 28);
+        let expanded = Rect {
+            left: (rect.left - h_halo).max(0),
+            top: rect.top,
+            right: (rect.right + h_halo).min(fw),
+            bottom: rect.bottom,
+        };
+        let scan = if let Some(surf) = surface_rect {
+            let sl = expanded.left.max(surf.left + 1);
+            let st = expanded.top.max(surf.top + 1);
+            let sr = expanded.right.min(surf.right - 1);
+            let sb = expanded.bottom.min(surf.bottom - 1);
+            if sr > sl + 4 && sb > st + 4 {
+                Rect {
+                    left: sl,
+                    top: st,
+                    right: sr,
+                    bottom: sb,
+                }
+            } else {
+                rect
+            }
+        } else {
+            expanded
+        };
+        let sw = (scan.right - scan.left) as usize;
+        let sh = (scan.bottom - scan.top) as usize;
+        let step = if sw * sh > 120_000 { 2usize } else { 1usize };
+        let mut col_hits = vec![0u16; sw];
+        let mut row_hits = vec![0u16; sh];
+        let rw_f = (rect.width() - 1).max(1) as f32;
+        let rh_f = (rect.height() - 1).max(1) as f32;
+        let corner_inset = surface_rect
+            .map(|surf| (surf.height() / 5).clamp(4, 16))
+            .unwrap_or(0);
+        let row_x_min = surface_rect
+            .map(|surf| (surf.left + corner_inset).max(rect.left))
+            .unwrap_or(rect.left);
+        let row_x_max = surface_rect
+            .map(|surf| (surf.right - corner_inset).min(rect.right))
+            .unwrap_or(rect.right);
+        let mut y = scan.top;
+        while y < scan.bottom {
+            let ry = (y - scan.top) as usize;
+            let v = ((y - rect.top) as f32 / rh_f).clamp(0.0, 1.0);
+            let mut x = scan.left;
+            while x < scan.right {
+                let c = sample_at(x, y);
+                let bg = match bg_gradient {
+                    Some(g) => g.sample(((x - rect.left) as f32 / rw_f).clamp(0.0, 1.0), v),
+                    None => bg_rgb,
+                };
+                if rgb_chebyshev(c, bg) > 32 && rgb_euclid_sq(c, bg) >= 42 * 42 {
+                    col_hits[(x - scan.left) as usize] =
+                        col_hits[(x - scan.left) as usize].saturating_add(1);
+                    if x >= row_x_min && x < row_x_max {
+                        row_hits[ry] = row_hits[ry].saturating_add(1);
+                    }
+                }
+                x += step as i32;
+            }
+            y += step as i32;
+        }
+        let min_col_hits: u16 = if step == 1 { 2 } else { 1 };
+        let min_row_hits: u16 = if step == 1 { 4 } else { 2 };
+        let core_l = (row_x_min - scan.left).clamp(0, sw as i32) as usize;
+        let core_r = (row_x_max - scan.left).clamp(core_l as i32, sw as i32) as usize;
+        let core_first_x = (core_l..core_r).find(|&i| col_hits[i] >= min_col_hits);
+        let core_last_x = (core_l..core_r).rev().find(|&i| col_hits[i] >= min_col_hits);
+        let first_x = core_first_x.map(|mut fx| {
+            let max_gap = (6 / step).max(1);
+            let mut gap = 0usize;
+            let mut i = fx;
+            while i > 0 {
+                i -= 1;
+                if col_hits[i] >= min_col_hits {
+                    fx = i;
+                    gap = 0;
+                } else {
+                    gap += 1;
+                    if gap > max_gap {
+                        break;
+                    }
+                }
+            }
+            fx
+        });
+        let last_x = core_last_x.map(|mut lx| {
+            let max_gap = (6 / step).max(1);
+            let mut gap = 0usize;
+            let mut i = lx;
+            while i + 1 < sw {
+                i += 1;
+                if col_hits[i] >= min_col_hits {
+                    lx = i;
+                    gap = 0;
+                } else {
+                    gap += 1;
+                    if gap > max_gap {
+                        break;
+                    }
+                }
+            }
+            lx
+        });
+        let first_y = row_hits.iter().position(|&h| h >= min_row_hits);
+        let last_y = row_hits.iter().rposition(|&h| h >= min_row_hits);
+        match (first_x, last_x, first_y, last_y) {
+            (Some(fx), Some(lx), Some(fy), Some(ly)) if lx >= fx + 4 && ly >= fy + 4 => Some(Rect {
+                left: scan.left + fx as i32,
+                top: scan.top + fy as i32,
+                right: (scan.left + lx as i32 + step as i32).min(scan.right),
+                bottom: (scan.top + ly as i32 + step as i32).min(scan.bottom),
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     Some(TextBlockStyle {
         bg_rgba: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 255],
         bg_gradient,
         fg_rgb,
         outline_rgba,
         surface_rect,
+        ink_rect,
         centered_in_surface,
         busy_background,
     })
@@ -1930,6 +2137,96 @@ mod tests {
         // Real dark UI border outside the pill must never be masked.
         if let Some((_, border_mask)) = patch_pixel(&patch, 16, 30) {
             assert_eq!(border_mask, 0, "solid UI border at x=16 must not be masked");
+        }
+    }
+
+    #[test]
+    fn background_patch_sweeps_leading_narration_cursor_across_space_gap() {
+        // Dark P4G narration box (x=20..340, y=10..62) on bright scene background.
+        // Core OCR rect is x=100..280, y=18..50 (height=32), starting at `菜々子だけだ。`.
+        // Leading `>` narration cursor sits 28px to the left at x=58..72 (width=14).
+        let mut frame = test_frame(360, 72, |x, y| {
+            if (20..340).contains(&x) && (10..62).contains(&y) {
+                [22, 24, 30]
+            } else {
+                [210, 215, 220]
+            }
+        });
+        // Draw `>` chevron at x=58..72, y=24..44
+        for step in 0..10usize {
+            for dy in 0..3usize {
+                let x = 58 + step;
+                let y_top = 24 + step + dy;
+                let y_bot = 42 - step + dy;
+                for y in [y_top, y_bot] {
+                    let i = (y * 360 + x) * 3;
+                    frame.rgb[i..i + 3].copy_from_slice(&[242, 244, 248]);
+                }
+            }
+        }
+        // Core text strokes inside OCR rect
+        for gx in (104..272).step_by(18) {
+            for y in 22..46 {
+                for x in gx..(gx + 5) {
+                    let i = (y * 360 + x) * 3;
+                    frame.rgb[i..i + 3].copy_from_slice(&[242, 244, 248]);
+                }
+            }
+        }
+
+        let patch = sample_background_patch(&frame, Rect::from_xywh(100, 18, 180, 32))
+            .expect("narration box patch");
+
+        let (cursor_rgb, cursor_mask) = patch_pixel(&patch, 64, 31)
+            .expect("leading narration cursor must be covered by patch");
+        assert!(
+            cursor_mask >= 200,
+            "leading `>` narration cursor across space gap must be masked; got mask={cursor_mask}"
+        );
+        assert!(
+            cursor_rgb[0] <= 34 && cursor_rgb[1] <= 36 && cursor_rgb[2] <= 42,
+            "masked `>` cursor must reconstruct as dark narration box bg; got {cursor_rgb:?}"
+        );
+        if let Some((_, border_mask)) = patch_pixel(&patch, 15, 34) {
+            assert_eq!(
+                border_mask, 0,
+                "bright scene outside narration box must not be masked"
+            );
+        }
+    }
+
+    #[test]
+    fn background_patch_does_not_sweep_distant_wide_text_column_on_left() {
+        let mut frame = test_frame(360, 72, |x, y| {
+            if (10..350).contains(&x) && (10..62).contains(&y) {
+                [22, 24, 30]
+            } else {
+                [210, 215, 220]
+            }
+        });
+        // Wide unrelated text column at x=22..72 (50px wide > marker_max_w) 28px left of OCR rect
+        for y in 24..44 {
+            for x in 22..72 {
+                let i = (y * 360 + x) * 3;
+                frame.rgb[i..i + 3].copy_from_slice(&[242, 244, 248]);
+            }
+        }
+        for gx in (104..272).step_by(18) {
+            for y in 22..46 {
+                for x in gx..(gx + 5) {
+                    let i = (y * 360 + x) * 3;
+                    frame.rgb[i..i + 3].copy_from_slice(&[242, 244, 248]);
+                }
+            }
+        }
+
+        let patch = sample_background_patch(&frame, Rect::from_xywh(100, 18, 180, 32))
+            .expect("patch");
+        if let Some((_, col_mask)) = patch_pixel(&patch, 50, 34) {
+            assert_eq!(
+                col_mask, 0,
+                "wide unrelated text column on the left must not be swept as a narration cursor"
+            );
         }
     }
 }
