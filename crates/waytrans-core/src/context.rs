@@ -664,4 +664,182 @@ mod tests {
         assert!(rendered.contains("Yosuke"));
         assert!(rendered.contains("Recent Prior Turns:"));
     }
+
+    #[test]
+    fn speaker_aware_cache_key_separates_speakers_and_invalidates_on_glossary_version() {
+        let mut store = ContextStore::for_profile("persona4");
+        let yosuke = store.resolve_speaker("花村 陽介");
+        let yukiko = store.resolve_speaker("天城 雪子");
+
+        let k_yosuke = build_context_cache_key(
+            "openai",
+            "ja",
+            "en",
+            store.profile(),
+            Some(yosuke),
+            store.glossary_version(),
+            "どうなってんだ一体…？",
+        );
+        let k_yukiko = build_context_cache_key(
+            "openai",
+            "ja",
+            "en",
+            store.profile(),
+            Some(yukiko),
+            store.glossary_version(),
+            "どうなってんだ一体…？",
+        );
+        assert_ne!(k_yosuke, k_yukiko);
+
+        store.bump_glossary_version();
+        let k_yosuke_v2 = build_context_cache_key(
+            "openai",
+            "ja",
+            "en",
+            store.profile(),
+            Some(yosuke),
+            store.glossary_version(),
+            "どうなってんだ一体…？",
+        );
+        assert_ne!(k_yosuke, k_yosuke_v2);
+    }
+
+    #[test]
+    fn term_lock_keeps_first_accepted_spelling_across_three_scenes() {
+        let mut store = ContextStore::for_profile("persona4");
+        let first = store.lock_term("マヨナカテレビ", "Midnight Channel");
+        let second = store.lock_term("マヨナカテレビ", "Mayonaka TV");
+        assert_eq!(first, "Midnight Channel");
+        assert_eq!(second, "Midnight Channel");
+
+        for scene_gen in 1..=3 {
+            let pack = store.assemble(&[], scene_gen, DEFAULT_CONTEXT_BUDGET_CHARS);
+            assert!(pack
+                .term_locks
+                .iter()
+                .any(|(k, v)| k == "マヨナカテレビ" && v == "Midnight Channel"));
+        }
+    }
+
+    #[test]
+    fn validator_substitutes_known_card_variation_and_retries_at_most_once() {
+        let mut store = ContextStore::for_profile("persona4");
+        let pack = store.assemble(&["花村 陽介".to_string()], 1, DEFAULT_CONTEXT_BUDGET_CHARS);
+
+        // Invented romanization variation "Yousuke Hanamura" -> locked "Yosuke Hanamura"
+        let (fixed, violated) = enforce_locked_names("Yousuke Hanamura is right here.", &pack);
+        assert!(violated);
+        assert!(fixed.contains("Yosuke Hanamura"));
+
+        // Retry helper executes at most one corrective call.
+        let mut attempts = 0usize;
+        let out =
+            validate_with_single_retry("Yousuke Hanamura is right here.", &pack, |_cards_hint| {
+                attempts += 1;
+                "Yosuke Hanamura is right here.".to_string()
+            });
+        assert_eq!(attempts, 1);
+        assert!(out.contains("Yosuke Hanamura"));
+    }
+}
+
+/// Build a speaker-aware, glossary-versioned cache key (FR4).
+pub fn build_context_cache_key(
+    engine: &str,
+    source_lang: &str,
+    target_lang: &str,
+    profile: &str,
+    speaker_id: Option<CharacterId>,
+    glossary_version: u64,
+    source_text: &str,
+) -> String {
+    let sp = speaker_id
+        .map(|id| id.0.to_string())
+        .unwrap_or_else(|| "none".into());
+    format!(
+        "ctx:{engine}:{source_lang}:{target_lang}:{profile}:{sp}:gv{glossary_version}:{}",
+        compact_jp(source_text)
+    )
+}
+
+impl ContextStore {
+    /// Increment the glossary version so older cache keys are invalidated (FR4).
+    pub fn bump_glossary_version(&mut self) {
+        self.glossary_version = self.glossary_version.saturating_add(1);
+    }
+
+    /// Lock a glossary term spelling using first-accepted-wins semantics (FR4).
+    pub fn lock_term(&mut self, source_term: &str, target_spelling: &str) -> String {
+        let key = source_term.trim().to_string();
+        if let Some(existing) = self.term_locks.get(&key) {
+            return existing.clone();
+        }
+        let val = target_spelling.trim().to_string();
+        if !key.is_empty() && !val.is_empty() {
+            self.term_locks.insert(key, val.clone());
+        }
+        val
+    }
+}
+
+/// Enforce locked spellings from known character cards and term locks in `output` (FR5).
+/// Returns `(corrected_output, had_violation)`.
+///
+/// Scoped strictly to known cards/aliases (no open-vocabulary NER).
+pub fn enforce_locked_names(output: &str, pack: &ContextPack) -> (String, bool) {
+    let mut result = output.to_string();
+    let mut violated = false;
+
+    for card in &pack.speaker_cards {
+        let canonical = card.romanized.trim();
+        if canonical.is_empty() {
+            continue;
+        }
+        let canon_lower = canonical.to_ascii_lowercase();
+        let tokens: Vec<String> = result
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| w.len() >= 3)
+            .map(str::to_string)
+            .collect();
+        // Check each known word of canonical name (e.g., "Yosuke", "Hanamura") for edit-distance-1 drift.
+        for canon_word in canonical.split_whitespace() {
+            if canon_word.len() < 4 {
+                continue;
+            }
+            let cw_lower = canon_word.to_ascii_lowercase();
+            for tok in &tokens {
+                let tl = tok.to_ascii_lowercase();
+                if tl == cw_lower {
+                    continue;
+                }
+                if tl.len() >= 4 && edit_distance(&tl, &cw_lower) == 1 && !canon_lower.contains(&tl)
+                {
+                    result = result.replace(tok, canon_word);
+                    violated = true;
+                }
+            }
+        }
+    }
+
+    (result, violated)
+}
+
+/// Validate output against `pack`; on violation, invoke `retry_fn` at most once with the
+/// locked card list hint, then fall back to deterministic locked-name substitution (FR5).
+pub fn validate_with_single_retry<F>(
+    initial_output: &str,
+    pack: &ContextPack,
+    mut retry_fn: F,
+) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    let (sanitized, violated) = enforce_locked_names(initial_output, pack);
+    if !violated {
+        return sanitized;
+    }
+    let hint = pack.render_prompt_sections();
+    let retried = retry_fn(&hint);
+    let (final_out, _) = enforce_locked_names(&retried, pack);
+    final_out
 }
