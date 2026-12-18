@@ -805,11 +805,50 @@ pub fn detect_local_ollama_model(preferred: Option<&str>) -> Option<String> {
     pick_best_ollama_model(&names, preferred)
 }
 
+pub const OLLAMA_SESSION_KEEP_ALIVE: i64 = -1;
+
 pub fn is_local_ollama_url(api_url: Option<&str>) -> bool {
     let Some(url) = api_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
     url.starts_with("http://127.0.0.1:11434") || url.starts_with("http://localhost:11434")
+}
+
+pub fn build_openai_chat_payload(
+    url: &str,
+    model: &str,
+    system_prompt: &str,
+    user_payload: &str,
+) -> Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_payload }
+        ],
+        "temperature": 0.1,
+        "response_format": { "type": "json_object" }
+    });
+    if is_local_ollama_url(Some(url)) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "keep_alive".to_string(),
+                Value::from(OLLAMA_SESSION_KEEP_ALIVE),
+            );
+        }
+    }
+    body
+}
+
+pub fn unload_local_ollama_model_at(endpoint: &str, model_name: &str) {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(300))
+        .timeout_read(Duration::from_millis(1000))
+        .build();
+    let _ = agent.post(endpoint).send_json(serde_json::json!({
+        "model": model_name,
+        "keep_alive": 0
+    }));
 }
 
 pub fn unload_local_ollama_model(api_url: Option<&str>, model: Option<&str>) {
@@ -827,16 +866,7 @@ pub fn unload_local_ollama_model(api_url: Option<&str>, model: Option<&str>) {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "qwen2.5:3b".to_string());
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(300))
-        .timeout_read(Duration::from_millis(1000))
-        .build();
-    let _ = agent
-        .post("http://127.0.0.1:11434/api/generate")
-        .send_json(serde_json::json!({
-            "model": model_name,
-            "keep_alive": 0
-        }));
+    unload_local_ollama_model_at("http://127.0.0.1:11434/api/generate", &model_name);
 }
 
 pub fn find_profile_for_window(
@@ -1587,15 +1617,7 @@ impl TranslatorService {
                     .map(|s| s.trim().to_string())
             }
             Engine::OpenAi => {
-                let body = serde_json::json!({
-                    "model": model,
-                    "messages": [
-                        { "role": "system", "content": system_prompt },
-                        { "role": "user", "content": user_payload }
-                    ],
-                    "temperature": 0.1,
-                    "response_format": { "type": "json_object" }
-                });
+                let body = build_openai_chat_payload(&url, &model, system_prompt, user_payload);
                 let mut req = self
                     .agent
                     .post(&url)
@@ -2528,6 +2550,110 @@ mod tests {
         assert!(!is_local_ollama_url(Some(
             "https://api.openai.com/v1/chat/completions"
         )));
+    }
+
+    #[test]
+    fn local_ollama_payload_sets_keep_alive_while_hosted_openai_omits_it() {
+        let local = build_openai_chat_payload(
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "qwen2.5:7b",
+            "sys",
+            "user",
+        );
+        assert_eq!(
+            local.get("keep_alive").and_then(|v| v.as_i64()),
+            Some(OLLAMA_SESSION_KEEP_ALIVE)
+        );
+
+        let localhost = build_openai_chat_payload(
+            "http://localhost:11434/v1/chat/completions",
+            "qwen2.5:7b",
+            "sys",
+            "user",
+        );
+        assert_eq!(
+            localhost.get("keep_alive").and_then(|v| v.as_i64()),
+            Some(OLLAMA_SESSION_KEEP_ALIVE)
+        );
+
+        let hosted = build_openai_chat_payload(
+            "https://api.openai.com/v1/chat/completions",
+            "gpt-4o-mini",
+            "sys",
+            "user",
+        );
+        assert!(hosted.get("keep_alive").is_none());
+    }
+
+    #[test]
+    fn mock_ollama_stays_loaded_across_idle_gap_and_unloads_on_exit() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ollama");
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut recorded_keep_alives = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdrs = String::from_utf8_lossy(&raw[..hdr_end]).to_ascii_lowercase();
+                                let cl = hdrs
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if raw.len() >= hdr_end + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                if let Some(idx) = req.find("\r\n\r\n") {
+                    if let Ok(json) = serde_json::from_str::<Value>(&req[idx + 4..]) {
+                        recorded_keep_alives.push(json.get("keep_alive").and_then(|v| v.as_i64()));
+                    }
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            recorded_keep_alives
+        });
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(500))
+            .timeout_read(Duration::from_millis(1000))
+            .build();
+        let chat_payload = build_openai_chat_payload(
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "qwen2.5:7b",
+            "sys",
+            "user",
+        );
+        let _ = agent
+            .post(&format!("http://{addr}/v1/chat/completions"))
+            .send_json(chat_payload);
+        // Simulate exit unload path
+        unload_local_ollama_model_at(&format!("http://{addr}/api/generate"), "qwen2.5:7b");
+
+        let keep_alives = server.join().expect("mock ollama thread");
+        assert_eq!(
+            keep_alives,
+            vec![Some(OLLAMA_SESSION_KEEP_ALIVE), Some(0)],
+            "session request must keep model loaded (-1) and exit path must unload (0)"
+        );
     }
 
     #[test]
