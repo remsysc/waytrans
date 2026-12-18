@@ -14,7 +14,7 @@ use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
 use waytrans_core::layout::compute_smart_placement;
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TextPipeSession};
 use waytrans_core::translator::{
-    detect_local_ollama_model, find_profile_for_window, unload_local_ollama_model,
+    detect_local_ollama_model, find_profile_for_windows, unload_local_ollama_model,
     TranslatorService,
 };
 use waytrans_core::{
@@ -28,13 +28,13 @@ use waytrans_ocr::{
 #[cfg(target_os = "linux")]
 use waytrans_wayland::{
     check_slurp_dependency, copy_to_clipboard, get_active_monitor_geometry,
-    get_active_window_identity, notify_fallback, select_region_slurp, CaptureBackendPreference,
+    get_open_window_identities, notify_fallback, select_region_slurp, CaptureBackendPreference,
     GrimCapture, WaylandCapture, WaylandLayerOverlay,
 };
 
 #[cfg(target_os = "windows")]
 use waytrans_windows::{
-    copy_to_clipboard, get_active_monitor_geometry, get_active_window_identity, notify_fallback,
+    copy_to_clipboard, get_active_monitor_geometry, get_open_window_identities, notify_fallback,
     signal_stop_live, WindowsCapture, WindowsLiveInstance, WindowsOverlay,
 };
 
@@ -93,6 +93,7 @@ impl From<CliContrast> for ContrastMode {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum CliOcrEngine {
+    Auto,
     Tesseract,
     Onnx,
     Meiki,
@@ -101,6 +102,7 @@ enum CliOcrEngine {
 impl From<CliOcrEngine> for OcrBackendKind {
     fn from(e: CliOcrEngine) -> Self {
         match e {
+            CliOcrEngine::Auto => OcrBackendKind::Auto,
             CliOcrEngine::Tesseract => OcrBackendKind::Tesseract,
             CliOcrEngine::Onnx => OcrBackendKind::Onnx,
             CliOcrEngine::Meiki => OcrBackendKind::Meiki,
@@ -298,8 +300,8 @@ struct Args {
         long,
         env = "WAYTRANS_OCR_ENGINE",
         value_enum,
-        default_value_t = CliOcrEngine::Tesseract,
-        help = "OCR backend engine ('tesseract', 'onnx', or 'meiki')"
+        default_value_t = CliOcrEngine::Auto,
+        help = "OCR backend engine ('auto', 'meiki', 'onnx', or 'tesseract')"
     )]
     ocr_engine: CliOcrEngine,
 
@@ -508,10 +510,10 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
 
-    let resolved_profile = args.profile.clone().or_else(|| {
-        get_active_window_identity()
-            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
-    });
+    let resolved_profile = args
+        .profile
+        .clone()
+        .or_else(|| find_profile_for_windows(&get_open_window_identities(), None));
     let translator = Arc::new(
         TranslatorService::new(
             engine,
@@ -776,10 +778,10 @@ fn run_live_loop(args: &Args) -> i32 {
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
 
-    let resolved_profile = args.profile.clone().or_else(|| {
-        get_active_window_identity()
-            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
-    });
+    let resolved_profile = args
+        .profile
+        .clone()
+        .or_else(|| find_profile_for_windows(&get_open_window_identities(), None));
     if args.profile.is_none() {
         if let Some(ref p) = resolved_profile {
             info!("Matched window profile: {p}");
@@ -911,10 +913,10 @@ fn run_oneshot(args: &Args) -> i32 {
         .map(|b| b.combined_text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let resolved_profile = args.profile.clone().or_else(|| {
-        get_active_window_identity()
-            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
-    });
+    let resolved_profile = args
+        .profile
+        .clone()
+        .or_else(|| find_profile_for_windows(&get_open_window_identities(), None));
     let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
     let translator = TranslatorService::new(
@@ -1366,7 +1368,7 @@ fn main() {
         let result = match args.ocr_engine {
             CliOcrEngine::Tesseract => setup_japanese_models(),
             CliOcrEngine::Onnx => setup_onnx_models(args.onnx_model_dir.as_deref()).map(|_| ()),
-            CliOcrEngine::Meiki => {
+            CliOcrEngine::Auto | CliOcrEngine::Meiki => {
                 waytrans_ocr::setup_meiki_models(args.onnx_model_dir.as_deref()).map(|_| ())
             }
         };
@@ -1393,6 +1395,7 @@ mod tests {
     fn parses_capture_backend_flag_with_auto_default() {
         let default_args = Args::try_parse_from(["waytrans", "--live"]).unwrap();
         assert_eq!(default_args.capture_backend, CliCaptureBackend::Auto);
+        assert_eq!(default_args.ocr_engine, CliOcrEngine::Auto);
 
         let portal_args =
             Args::try_parse_from(["waytrans", "--live", "--capture-backend", "portal"]).unwrap();

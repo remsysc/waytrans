@@ -83,6 +83,46 @@ pub fn is_cjk_keep_token(c: char) -> bool {
         )
 }
 
+/// Strip stray OCR border/edge punctuation (such as pill-edge `[`, `|`, `"`, or unmatched outer
+/// parentheses like `岡部倫太郎)`) when the remaining core is clearly Japanese dialogue (>= 3 CJK
+/// characters). Balanced pairs and internal punctuation are preserved untouched so UI/code noise
+/// like `[HP]` or `ナルデン4519]61` continues to be rejected by `is_valid_japanese_dialogue`.
+pub fn sanitize_japanese_ocr_line(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let is_always_edge_noise = |c: char| matches!(c, '[' | ']' | '{' | '}' | '|' | '<' | '>' | '"' | '\'');
+    let mut s = trimmed;
+    loop {
+        let before = s;
+        s = s.trim_start_matches(|c: char| c.is_whitespace() || is_always_edge_noise(c));
+        s = s.trim_end_matches(|c: char| c.is_whitespace() || is_always_edge_noise(c));
+
+        for (open, close) in [('(', ')'), ('（', '）'), ('【', '】'), ('「', '」'), ('『', '』')] {
+            let opens = s.matches(open).count();
+            let closes = s.matches(close).count();
+            if opens > closes && s.starts_with(open) {
+                s = &s[open.len_utf8()..];
+            } else if closes > opens && s.ends_with(close) {
+                s = &s[..s.len() - close.len_utf8()];
+            }
+        }
+
+        if s == before {
+            break;
+        }
+    }
+
+    let cjk_count = s.chars().filter(|&c| is_cjk_char(c)).count();
+    if cjk_count >= 3 {
+        s.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Filter out OCR noise, 3D background wire hallucinations, UI date stamps, and incomplete fragments.
 pub fn is_valid_japanese_dialogue(text: &str, require_complete: bool) -> bool {
     let cleaned = text.trim();
@@ -355,8 +395,10 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine], frame: Option<
 
     let u_width = u_right - u_left;
 
-    // Never merge a speaker nameplate (short, unpunctuated) into dialogue below it.
-    if !u_ends_sentence && u_chars < 6 && (u_width as f64) < avg_h * 5.0 {
+    // Never merge a speaker nameplate (short, unpunctuated, or bracketed like `【岡部倫太郎】`)
+    // into dialogue below it.
+    let is_bracketed_speaker = u_text.starts_with('【') && u_text.ends_with('】') && u_chars <= 16;
+    if is_bracketed_speaker || (!u_ends_sentence && u_chars < 6 && (u_width as f64) < avg_h * 5.0) {
         return false;
     }
 
@@ -372,9 +414,14 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine], frame: Option<
         return lower_is_dialogue;
     }
 
-    // Short unpunctuated lines without a continuation comma are usually stacked menu choices.
+    // Short unpunctuated lines without a continuation comma are usually stacked menu choices,
+    // unless the lower line is clearly a full dialogue continuation on the same surface polarity
+    // (e.g. neural OCR dropping a trailing comma on "明日は日曜だし" above "朝イチで、ジュネスに集合な!").
     if u_chars <= 10 && !matches!(u_last, '、' | ',') {
-        return false;
+        let lower_is_dialogue = l_chars >= 12 || (l_chars >= 8 && l_ends_sentence);
+        if !lower_is_dialogue || u_chars < 6 {
+            return false;
+        }
     }
 
     true
@@ -1164,5 +1211,63 @@ mod tests {
             blocks[1].combined_text,
             "しかもなんか、バラエティ番組みたいな・\n何だコレ、今までのもこうだったのか?"
         );
+    }
+
+    #[test]
+    fn merges_unpunctuated_short_dialogue_line_with_full_continuation_without_merging_choices() {
+        let dialogue = vec![
+            OcrLine {
+                text: "花村陽介".into(),
+                left: 65,
+                top: 123,
+                width: 293,
+                height: 55,
+                conf: 99.0,
+            },
+            OcrLine {
+                text: "明日は日曜だし".into(),
+                left: 90,
+                top: 214,
+                width: 431,
+                height: 50,
+                conf: 99.0,
+            },
+            OcrLine {
+                text: "朝イチで、ジュネスに集合な!".into(),
+                left: 90,
+                top: 282,
+                width: 754,
+                height: 52,
+                conf: 96.0,
+            },
+        ];
+        let blocks = cluster_text_lines(&dialogue);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].combined_text, "花村陽介");
+        assert_eq!(
+            blocks[1].combined_text,
+            "明日は日曜だし\n朝イチで、ジュネスに集合な!"
+        );
+
+        let choices = vec![
+            OcrLine {
+                text: "部屋で見てみる".into(),
+                left: 113,
+                top: 517,
+                width: 416,
+                height: 52,
+                conf: 99.0,
+            },
+            OcrLine {
+                text: "まだ戻らない".into(),
+                left: 111,
+                top: 601,
+                width: 346,
+                height: 49,
+                conf: 99.0,
+            },
+        ];
+        let choice_blocks = cluster_text_lines(&choices);
+        assert_eq!(choice_blocks.len(), 2, "stacked short choices must not merge");
     }
 }

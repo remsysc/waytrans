@@ -2460,6 +2460,7 @@ dependencies = [
  "cosmic-text",
  "dirs",
  "futures-lite",
+ "image",
  "pipewire",
  "serde",
  "serde_json",

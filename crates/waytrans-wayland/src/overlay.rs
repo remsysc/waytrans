@@ -589,12 +589,28 @@ pub fn render_item_to_pixmap(
             );
         }
     } else {
+        let (fx, fy, fw, fh) =
+            if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+                let is_tight_pill =
+                    surf.height() <= (item.h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
+                if is_tight_pill {
+                    let x0 = item.x.max(surf.left + 2);
+                    let y0 = item.y.max(surf.top + 1);
+                    let x1 = (item.x + item.w).min(surf.right - 2).max(x0 + 1);
+                    let y1 = (item.y + item.h).min(surf.bottom - 1).max(y0 + 1);
+                    (x0, y0, x1 - x0, y1 - y0)
+                } else {
+                    (item.x, item.y, item.w, item.h)
+                }
+            } else {
+                (item.x, item.y, item.w, item.h)
+            };
         fill_inplace_patch(
             pixmap,
-            item.x,
-            item.y,
-            item.w,
-            item.h,
+            fx,
+            fy,
+            fw,
+            fh,
             [
                 resolved.bg_rgba[0],
                 resolved.bg_rgba[1],
@@ -605,11 +621,10 @@ pub fn render_item_to_pixmap(
             resolved.busy_background,
         );
     }
-    let centered = item.mask_mode == MaskMode::OpaqueFill
-        || item
-            .text_style
-            .map(|s| s.centered_in_surface)
-            .unwrap_or(false);
+    let centered = item
+        .text_style
+        .map(|s| s.centered_in_surface)
+        .unwrap_or(false);
     let text_x = if centered {
         item.x + ((item.w as f32 - _tw) / 2.0).max(pad_x).round() as i32
     } else {
@@ -674,82 +689,162 @@ pub fn prepare_draw_items(
         let src_w = item.src_w.max(0);
 
         if item.mask_mode != MaskMode::Ignore {
+            let tight_ink = if item.mask_mode == MaskMode::OpaqueFill {
+                item.text_style.and_then(|s| s.ink_rect)
+            } else {
+                None
+            };
+            let (eff_left, eff_top, eff_right, eff_bottom) = match tight_ink {
+                Some(ink) if ink.width() >= 4 && ink.height() >= 4 => {
+                    (ink.left, ink.top, ink.right, ink.bottom)
+                }
+                _ => (
+                    item.src_left_mon,
+                    item.src_top_mon,
+                    item.src_left_mon + src_w,
+                    item.src_bottom_mon,
+                ),
+            };
+            let eff_w = (eff_right - eff_left).max(1);
+            let eff_h = (eff_bottom - eff_top).max(1);
+
             let pad_x: i32 = 4;
             let pad_y: i32 = 2;
-            let cover_pad_x = inplace_bleed_x(src_h);
-            let cover_pad_y = inplace_bleed_y(src_h);
+            let cover_pad_x = if tight_ink.is_some() {
+                2
+            } else {
+                inplace_bleed_x(src_h)
+            };
+            let cover_pad_y = if tight_ink.is_some() {
+                2
+            } else {
+                inplace_bleed_y(src_h)
+            };
 
-            let item_x0 = item.src_left_mon;
-            let item_x1 = item_x0 + src_w.max(item.max_width);
+            let item_x0 = eff_left;
+            let item_x1 = item_x0 + eff_w.max(item.max_width);
 
             let prev_above_bottom = items_snapshot
                 .iter()
                 .filter(|other| {
-                    other.src_top_mon < item.src_top_mon - 8
-                        && other.src_bottom_mon <= item.src_top_mon + 4
+                    let ot = other
+                        .text_style
+                        .and_then(|s| s.ink_rect)
+                        .map(|r| r.top)
+                        .unwrap_or(other.src_top_mon);
+                    let ob = other
+                        .text_style
+                        .and_then(|s| s.ink_rect)
+                        .map(|r| r.bottom)
+                        .unwrap_or(other.src_bottom_mon);
+                    ot < eff_top - 8
+                        && ob <= eff_top + 4
                         && {
                             let ox0 = other.src_left_mon;
                             let ox1 = ox0 + other.src_w.max(other.max_width);
                             item_x0 < ox1 && ox0 < item_x1
                         }
                 })
-                .map(|other| other.src_bottom_mon)
+                .map(|other| {
+                    other
+                        .text_style
+                        .and_then(|s| s.ink_rect)
+                        .map(|r| r.bottom)
+                        .unwrap_or(other.src_bottom_mon)
+                })
                 .max();
 
             let next_below_top = items_snapshot
                 .iter()
                 .filter(|other| {
-                    other.src_top_mon > item.src_top_mon + 8
-                        && other.src_top_mon >= item.src_bottom_mon - 4
+                    let ot = other
+                        .text_style
+                        .and_then(|s| s.ink_rect)
+                        .map(|r| r.top)
+                        .unwrap_or(other.src_top_mon);
+                    ot > eff_top + (eff_h / 2).max(16)
                         && {
                             let ox0 = other.src_left_mon;
                             let ox1 = ox0 + other.src_w.max(other.max_width);
                             item_x0 < ox1 && ox0 < item_x1
                         }
                 })
-                .map(|other| other.src_top_mon)
+                .map(|other| {
+                    let ot = other
+                        .text_style
+                        .and_then(|s| s.ink_rect)
+                        .map(|r| r.top)
+                        .unwrap_or(other.src_top_mon);
+                    let surf_top = other
+                        .text_style
+                        .and_then(|s| s.surface_rect)
+                        .filter(|sr| {
+                            let oh = (other.src_bottom_mon - other.src_top_mon).max(1);
+                            sr.height() <= (oh as f32 * 3.0) as i32 && sr.bottom - sr.top >= 20
+                        })
+                        .map(|sr| sr.top);
+                    surf_top.map(|st| st.min(ot)).unwrap_or(ot)
+                })
                 .min();
 
             let prev_left_right = items_snapshot
                 .iter()
                 .filter(|other| {
-                    other.src_top_mon < item.src_bottom_mon + 4
-                        && other.src_bottom_mon > item.src_top_mon - 4
-                        && other.src_left_mon + other.src_w <= item.src_left_mon + 4
+                    other.src_top_mon < eff_bottom + 4
+                        && other.src_bottom_mon > eff_top - 4
+                        && other.src_left_mon + other.src_w <= eff_left + 4
                 })
                 .map(|other| other.src_left_mon + other.src_w)
                 .max();
 
-            let mut cover_left = (item.src_left_mon - cover_pad_x).max(4);
-            if let Some(ref patch) = item.bg_patch {
-                if patch.left < cover_left {
-                    let min_allowed = item
-                        .text_style
-                        .and_then(|s| s.surface_rect)
-                        .map(|sr| sr.left + 2)
-                        .unwrap_or(4)
-                        .max(4);
-                    cover_left = cover_left.min(patch.left.max(min_allowed));
+            let mut cover_left = (eff_left - cover_pad_x).max(4);
+            if item.mask_mode == MaskMode::InkPatch {
+                if let Some(ref patch) = item.bg_patch {
+                    if patch.left < cover_left {
+                        let min_allowed = item
+                            .text_style
+                            .and_then(|s| s.surface_rect)
+                            .map(|sr| sr.left + 2)
+                            .unwrap_or(4)
+                            .max(4);
+                        cover_left = cover_left.min(patch.left.max(min_allowed));
+                    }
                 }
             }
             if let Some(lr) = prev_left_right {
-                cover_left = cover_left.max(lr + 2).min(item.src_left_mon.max(4));
+                cover_left = cover_left.max(lr + 2).min(eff_left.max(4));
             }
-            let cover_right = (item.src_left_mon + src_w + cover_pad_x).min(mon_w - 4);
+            let mut cover_right = (eff_right + cover_pad_x).min(mon_w - 4);
+            if item.mask_mode == MaskMode::InkPatch {
+                if let Some(ref patch) = item.bg_patch {
+                    let patch_right = patch.left + patch.width as i32;
+                    if patch_right > cover_right {
+                        let max_allowed = item
+                            .text_style
+                            .and_then(|s| s.surface_rect)
+                            .map(|sr| sr.right - 2)
+                            .unwrap_or(mon_w - 4)
+                            .min(mon_w - 4);
+                        cover_right = cover_right.max(patch_right.min(max_allowed));
+                    }
+                }
+            }
 
-            let mut cover_top = (item.src_top_mon - cover_pad_y).max(4);
+            let mut cover_top = (eff_top - cover_pad_y).max(4);
             if let Some(ab) = prev_above_bottom {
-                cover_top = cover_top.max(ab + 2).min(item.src_top_mon.max(4));
+                cover_top = cover_top.max(ab + 2).min(eff_top.max(4));
             }
-            let mut cover_bottom = (item.src_bottom_mon + cover_pad_y).min(mon_h - 4);
+            let mut cover_bottom = (eff_bottom + cover_pad_y).min(mon_h - 4);
             if let Some(nt) = next_below_top {
-                cover_bottom = cover_bottom.min((nt - 2).max(cover_top));
+                cover_bottom = cover_bottom.min((nt - 2).max(cover_top + 16));
             }
             if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
                 let is_tight_pill =
-                    surf.height() <= (src_h as f32 * 2.5) as i32 && surf.bottom - surf.top >= 20;
-                if is_tight_pill && surf.bottom - 1 > cover_top + 14 {
-                    cover_top = cover_top.min(item.src_top_mon);
+                    surf.height() <= (eff_h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
+                if is_tight_pill && surf.bottom - 1 > surf.top + 14 {
+                    cover_left = cover_left.max(surf.left + 2);
+                    cover_right = cover_right.min(surf.right - 2).max(cover_left + 1);
+                    cover_top = cover_top.max(surf.top + 1).min(surf.bottom - 15);
                     cover_bottom = cover_bottom.min(surf.bottom - 1).max(cover_top + 1);
                 }
             }
@@ -820,7 +915,9 @@ pub fn prepare_draw_items(
                         + pad_y * 2;
                     wrap_w = (natural_w + pad_x * 2).max(base_w).min(max_room);
                 }
-            } else if src_h as f32 <= font_px * 2.4 && !item.trans.contains('\n') {
+            } else if !item.trans.contains('\n')
+                && (item.mask_mode == MaskMode::OpaqueFill || src_h as f32 <= font_px * 2.4)
+            {
                 let orig_font_px = font_px;
                 let min_single_line_px = (orig_font_px * 0.72).max(13.0);
                 let mut try_px = orig_font_px;
@@ -912,9 +1009,12 @@ pub fn prepare_draw_items(
             };
             if let Some(surf) = surf {
                 let is_tight_pill =
-                    surf.height() <= (src_h as f32 * 2.5) as i32 && surf.bottom - surf.top >= 20;
-                if is_tight_pill {
-                    cover_top = cover_top.min(item.src_top_mon);
+                    surf.height() <= (eff_h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
+                if is_tight_pill && surf.bottom - 1 > surf.top + 14 {
+                    cover_left = cover_left.max(surf.left + 2);
+                    let max_w_in_pill = (surf.right - 2 - cover_left).max(16);
+                    render_w = render_w.min(max_w_in_pill);
+                    cover_top = cover_top.max(surf.top + 1).min(surf.bottom - 15);
                     label_h = label_h.min((surf.bottom - 1 - cover_top).max(20));
                 }
             }
@@ -984,13 +1084,15 @@ pub fn prepare_draw_items(
             text_style: item.text_style,
         });
         let mut mask = Rect::from_xywh(item.pos_x, item.pos_y, item.actual_w, item.est_height);
-        if let Some(patch) = &item.bg_patch {
-            mask = Rect {
-                left: mask.left.min(patch.left),
-                top: mask.top.min(patch.top),
-                right: mask.right.max(patch.left + patch.width as i32),
-                bottom: mask.bottom.max(patch.top + patch.height as i32),
-            };
+        if item.mask_mode == MaskMode::InkPatch {
+            if let Some(patch) = &item.bg_patch {
+                mask = Rect {
+                    left: mask.left.min(patch.left),
+                    top: mask.top.min(patch.top),
+                    right: mask.right.max(patch.left + patch.width as i32),
+                    bottom: mask.bottom.max(patch.top + patch.height as i32),
+                };
+            }
         }
         masks.push(Rect {
             left: mask.left - scan_offset.0,
@@ -1774,6 +1876,7 @@ mod tests {
                     right: 200,
                     bottom: 120,
                 }),
+                ink_rect: None,
                 centered_in_surface: false,
                 busy_background: false,
             }),
@@ -2611,6 +2714,7 @@ mod tests {
             fg_rgb: Some([28, 28, 32]),
             outline_rgba: None,
             surface_rect: Some(surface_rect),
+            ink_rect: None,
             centered_in_surface: false,
             busy_background: false,
         });

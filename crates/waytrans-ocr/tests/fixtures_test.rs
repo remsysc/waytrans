@@ -46,10 +46,11 @@ fn real_game_frames_match_expected_json() {
 
     for (name, spec) in specs {
         let img_path = fixtures_dir.join(format!("{name}.png"));
-        if !img_path.exists() {
-            eprintln!("Skipping missing local fixture: {}", img_path.display());
-            continue;
-        }
+        assert!(
+            img_path.exists(),
+            "missing tracked fixture {}: every expected.json entry must have its PNG committed (see .gitignore fixture exceptions)",
+            img_path.display()
+        );
         let dyn_img = image::open(&img_path).expect("open fixture png").to_rgb8();
         let frame = Frame::new(dyn_img.width(), dyn_img.height(), dyn_img.into_raw());
         let masks: Vec<Rect> = spec
@@ -374,14 +375,14 @@ fn smart_vn_pipeline_never_merges_persona4_choices() {
             let archetype = layout.classify(filtered, frame.width as i32, frame.height as i32);
             visited += 1;
 
-            if name == "choices_second_selected" {
+            if name == "choices_second_selected" || name == "p4g_question_choices" {
                 checked_choices = true;
                 assert!(
                     matches!(
                         &archetype,
                         VnSceneArchetype::ChoiceMenu { choices, .. } if choices.len() >= 2
                     ),
-                    "choices_second_selected must classify as a choice menu, not a merged ADV block: {:?}",
+                    "{name} must classify as a choice menu, not a merged ADV block: {:?}",
                     archetype
                 );
             }
@@ -392,6 +393,72 @@ fn smart_vn_pipeline_never_merges_persona4_choices() {
     if !checked_choices {
         eprintln!("choices_second_selected.png not found in any fixture dir; skipping its assertion");
     }
+}
+
+#[test]
+fn real_narration_fixture_sweeps_leading_cursor_in_background_patch() {
+    use waytrans_core::diff::sample_background_patch;
+
+    let ocr = TesseractOcr::new(true, true);
+    if ocr.check_available().is_err() {
+        eprintln!("Skipping narration cursor fixture test: libtesseract not available");
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let img_path = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("p4g_narration_cursor.png");
+    let img = image::open(&img_path)
+        .expect("open p4g_narration_cursor.png")
+        .to_rgb8();
+    let frame = Frame::new(img.width(), img.height(), img.into_raw());
+    let blocks = read_blocks_from_frame(&ocr, &frame, "ja", 11, &[], 30.0, 62.0)
+        .expect("read_blocks_from_frame");
+    let blk = blocks
+        .iter()
+        .find(|b| b.combined_text.contains("明日"))
+        .expect("narration block detected");
+    let patch = sample_background_patch(&frame, blk.rect())
+        .expect("narration background patch");
+
+    // Verify bright ink pixels of the leading `>` glyph around x=196..228, y=866..924 are masked.
+    let mut bright_cursor_px = 0usize;
+    let mut masked_cursor_px = 0usize;
+    for y in 866..924usize {
+        for x in 192..232usize {
+            let fi = (y * frame.width as usize + x) * 3;
+            let luma = (frame.rgb[fi] as u32 + frame.rgb[fi + 1] as u32 + frame.rgb[fi + 2] as u32) / 3;
+            if luma > 120 {
+                bright_cursor_px += 1;
+                let px = x as i32;
+                let py = y as i32;
+                if px >= patch.left
+                    && py >= patch.top
+                    && px < patch.left + patch.width as i32
+                    && py < patch.top + patch.height as i32
+                {
+                    let li = (py - patch.top) as usize * patch.width as usize
+                        + (px - patch.left) as usize;
+                    if patch.mask[li] >= 180 {
+                        masked_cursor_px += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        bright_cursor_px > 20 && masked_cursor_px * 100 >= bright_cursor_px * 90,
+        "leading `>` cursor pixels must be masked by InkPatch: masked {masked_cursor_px}/{bright_cursor_px} (ocr rect={:?}, patch left={} w={})",
+        blk.rect(),
+        patch.left,
+        patch.width
+    );
 }
 
 fn char_error_rate(reference: &str, hypothesis: &str) -> f64 {
@@ -524,5 +591,184 @@ fn ab_benchmark_ocr_engines_on_fixtures() {
         );
     }
 }
+
+#[derive(Deserialize)]
+struct VnManifest {
+    schema_version: u32,
+    defect_categories: HashMap<String, String>,
+    fixtures: Vec<VnFixtureEntry>,
+}
+
+#[derive(Deserialize)]
+struct VnFixtureEntry {
+    file: String,
+    id: String,
+    role: String,
+    #[serde(default)]
+    source_reference: Option<String>,
+    #[serde(default)]
+    paired_bug_capture: Option<String>,
+    #[serde(default)]
+    observed_defects: Vec<String>,
+    expected: VnExpectedSpec,
+}
+
+#[derive(Deserialize)]
+struct VnExpectedSpec {
+    #[serde(default)]
+    ocr_contains: Vec<String>,
+    max_blocks: Option<usize>,
+    #[serde(default)]
+    visual_invariants: Vec<String>,
+    #[serde(default)]
+    subsystems: Vec<String>,
+}
+
+#[test]
+fn vn_bug_manifest_is_valid_and_raw_references_match_expectations() {
+    use std::collections::HashSet;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let vn_dir = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("vn");
+
+    let manifest_path = vn_dir.join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path).expect("read tests/fixtures/vn/manifest.json");
+    let manifest: VnManifest =
+        serde_json::from_str(&raw).expect("parse tests/fixtures/vn/manifest.json");
+
+    assert_eq!(manifest.schema_version, 1, "unsupported VN manifest schema_version");
+    assert!(!manifest.fixtures.is_empty(), "VN manifest must not be empty");
+
+    let mut seen_ids = HashSet::new();
+    let mut mapped_files = HashSet::new();
+    for entry in &manifest.fixtures {
+        assert!(!entry.id.trim().is_empty(), "fixture id must not be empty");
+        assert!(
+            seen_ids.insert(entry.id.clone()),
+            "duplicate fixture id in VN manifest: {}",
+            entry.id
+        );
+        assert!(
+            matches!(entry.role.as_str(), "bug_capture" | "raw_source_reference"),
+            "{}: invalid role {:?}",
+            entry.id,
+            entry.role
+        );
+        assert!(
+            !entry.expected.visual_invariants.is_empty(),
+            "{}: expected.visual_invariants must not be empty",
+            entry.id
+        );
+        assert!(
+            !entry.expected.subsystems.is_empty(),
+            "{}: expected.subsystems must not be empty",
+            entry.id
+        );
+        for defect in &entry.observed_defects {
+            assert!(
+                manifest.defect_categories.contains_key(defect),
+                "{}: unknown defect category {:?}",
+                entry.id,
+                defect
+            );
+        }
+
+        let img_path = vn_dir.join(&entry.file);
+        assert!(
+            img_path.exists(),
+            "{}: missing fixture image {}",
+            entry.id,
+            img_path.display()
+        );
+        let dyn_img = image::open(&img_path)
+            .unwrap_or_else(|e| panic!("{}: failed to decode {}: {e}", entry.id, entry.file));
+        assert!(
+            dyn_img.width() > 0 && dyn_img.height() > 0,
+            "{}: empty image dimensions",
+            entry.id
+        );
+
+        if let Some(ref src_ref) = entry.source_reference {
+            assert!(
+                vn_dir.join(src_ref).exists(),
+                "{}: missing source_reference {:?}",
+                entry.id,
+                src_ref
+            );
+        }
+        if let Some(ref paired) = entry.paired_bug_capture {
+            assert!(
+                vn_dir.join(paired).exists(),
+                "{}: missing paired_bug_capture {:?}",
+                entry.id,
+                paired
+            );
+        }
+
+        mapped_files.insert(entry.file.clone());
+    }
+
+    for dir_entry in fs::read_dir(&vn_dir).expect("read tests/fixtures/vn") {
+        let path = dir_entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("png") {
+            let file_name = path.file_name().unwrap().to_string_lossy().to_string();
+            assert!(
+                mapped_files.contains(&file_name),
+                "unmapped PNG in tests/fixtures/vn: {file_name:?} (add it to manifest.json)"
+            );
+        }
+    }
+
+    let ocr = waytrans_ocr::DynamicOcr::new(waytrans_ocr::OcrBackendKind::Auto, true, true, None);
+    if ocr.check_available().is_err() {
+        eprintln!("Skipping raw_source_reference OCR checks: no OCR backend available");
+        return;
+    }
+
+    for entry in manifest
+        .fixtures
+        .iter()
+        .filter(|e| e.role == "raw_source_reference")
+    {
+        let img_path = vn_dir.join(&entry.file);
+        let rgb = image::open(&img_path).expect("open raw reference").to_rgb8();
+        let frame = Frame::new(rgb.width(), rgb.height(), rgb.into_raw());
+        let blocks = read_blocks_from_frame(&ocr, &frame, "ja", 11, &[], 30.0, 62.0)
+            .expect("read_blocks_from_frame on raw_source_reference");
+        let texts: Vec<String> = blocks.into_iter().map(|b| b.combined_text).collect();
+
+        if !entry.expected.ocr_contains.is_empty() {
+            let expected_joined = entry.expected.ocr_contains.join("");
+            let got_joined = texts.join("");
+            let cer = char_error_rate(&expected_joined, &got_joined);
+            assert!(
+                cer < 0.15,
+                "{} ({}) [{}]: CER {cer:.3} >= 0.15; expected {:?}, got {:?}",
+                entry.id,
+                entry.file,
+                ocr.backend_name(),
+                entry.expected.ocr_contains,
+                texts
+            );
+        }
+        if let Some(max_blocks) = entry.expected.max_blocks {
+            assert!(
+                texts.len() <= max_blocks,
+                "{} ({}) [{}]: expected <= {max_blocks} blocks, got {texts:?}",
+                entry.id,
+                entry.file,
+                ocr.backend_name()
+            );
+        }
+    }
+}
+
 
 

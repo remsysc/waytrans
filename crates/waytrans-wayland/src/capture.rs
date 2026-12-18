@@ -29,6 +29,28 @@ struct HyprMonitor {
 struct HyprActiveWindow {
     title: Option<String>,
     class: Option<String>,
+    #[serde(rename = "initialTitle")]
+    initial_title: Option<String>,
+    #[serde(rename = "initialClass")]
+    initial_class: Option<String>,
+}
+
+fn hypr_window_identity(win: HyprActiveWindow) -> Option<(String, String)> {
+    let title = match (win.title.unwrap_or_default(), win.initial_title.unwrap_or_default()) {
+        (t, it) if !t.is_empty() && !it.is_empty() && t != it => format!("{t} | {it}"),
+        (t, _it) if !t.is_empty() => t,
+        (_, it) => it,
+    };
+    let class = match (win.class.unwrap_or_default(), win.initial_class.unwrap_or_default()) {
+        (c, ic) if !c.is_empty() && !ic.is_empty() && c != ic => format!("{c} | {ic}"),
+        (c, _ic) if !c.is_empty() => c,
+        (_, ic) => ic,
+    };
+    if title.is_empty() && class.is_empty() {
+        None
+    } else {
+        Some((title, class))
+    }
 }
 
 pub fn get_active_window_identity() -> Option<(String, String)> {
@@ -43,13 +65,38 @@ pub fn get_active_window_identity() -> Option<(String, String)> {
         return None;
     }
     let win: HyprActiveWindow = serde_json::from_slice(&out.stdout).ok()?;
-    let title = win.title.unwrap_or_default();
-    let class = win.class.unwrap_or_default();
-    if title.is_empty() && class.is_empty() {
-        None
-    } else {
-        Some((title, class))
+    hypr_window_identity(win)
+}
+
+/// Return open window `(title, class)` pairs with the focused window first,
+/// followed by other open Hyprland clients so game profile auto-detection still
+/// works when waytrans is started from a terminal or another workspace.
+pub fn get_open_window_identities() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(active) = get_active_window_identity() {
+        out.push(active);
     }
+    if !which_exists("hyprctl") {
+        return out;
+    }
+    let Ok(cmd) = Command::new("hyprctl").args(["clients", "-j"]).output() else {
+        return out;
+    };
+    if !cmd.status.success() {
+        return out;
+    }
+    let Ok(clients) = serde_json::from_slice::<Vec<HyprActiveWindow>>(&cmd.stdout) else {
+        return out;
+    };
+    for win in clients {
+        let Some(pair) = hypr_window_identity(win) else {
+            continue;
+        };
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

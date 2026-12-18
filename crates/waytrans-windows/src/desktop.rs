@@ -173,6 +173,10 @@ pub fn get_active_window_identity() -> Option<(String, String)> {
     None
 }
 
+pub fn get_open_window_identities() -> Vec<(String, String)> {
+    get_active_window_identity().into_iter().collect()
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn copy_to_clipboard(_text: &str) {}
 
