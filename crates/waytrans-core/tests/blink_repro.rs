@@ -1595,7 +1595,7 @@ fn speaker_plus_dialogue_never_marks_dialogue_as_ignore() {
         .position(|t| t == &translate_persona4("マヨナカテレビを見てみようか…"))
         .expect("dialogue body item present");
 
-    assert_eq!(modes[speaker_idx], MaskMode::Ignore);
+    assert_eq!(modes[speaker_idx], MaskMode::InkPatch);
     assert_eq!(
         modes[body_idx],
         MaskMode::InkPatch,

@@ -147,7 +147,7 @@ impl MaskMode {
     pub fn from_role(role: &str) -> Self {
         match role {
             "choice" => Self::OpaqueFill,
-            "speaker" | "hud" => Self::Ignore,
+            "hud" => Self::Ignore,
             _ => Self::InkPatch,
         }
     }
