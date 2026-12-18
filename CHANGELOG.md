@@ -6,6 +6,8 @@ The format follows Keep a Changelog, and releases follow Semantic Versioning tra
 
 ## [Unreleased]
 
+## [1.0.0-alpha.3] - 2026-12-18
+
 ### Added
 - Overlay-excluding Wayland live capture via `xdg-desktop-portal` ScreenCast and PipeWire (`PipeWirePortalCapture` with `captures_own_overlay() == false`), `WaylandCapture` automatic fallback to `grim`, restore-token caching, and `--capture-backend auto|portal|grim` (`PR #21`, issue `#14`).
 - Product Requirements Document (`docs/PRD.md`), versioning guide (`docs/versioning.md`), `CHANGELOG.md`, and `scripts/bump-version.py` with unit tests.
