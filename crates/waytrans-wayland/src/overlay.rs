@@ -28,8 +28,8 @@ use waytrans_core::layout::{
     compute_inplace_wrap_width, inplace_bleed_x, inplace_bleed_y, resolve_subtitle_collisions,
 };
 use waytrans_core::{
-    BackgroundGradient, MaskMode, OverlayAppearance, OverlayItem, OverlayRenderer, Rect,
-    Result, TextBlockStyle, WaytransError,
+    BackgroundGradient, MaskMode, OverlayAppearance, OverlayItem, OverlayRenderer, Rect, Result,
+    TextBlockStyle, WaytransError,
 };
 
 enum OverlayCmd {
@@ -460,7 +460,10 @@ fn balanced_wrap_text(
     if words.len() < 2 {
         return text.to_string();
     }
-    let space_w = font_size * 0.32;
+    let space_w = (measure_text(font_system, "a b", font_size, None, font_family).1
+        - measure_text(font_system, "a", font_size, None, font_family).1
+        - measure_text(font_system, "b", font_size, None, font_family).1)
+        .max(1.0);
     let widths: Vec<f32> = words
         .iter()
         .map(|w| measure_text(font_system, w, font_size, None, font_family).1)
@@ -545,7 +548,7 @@ pub fn render_item_to_pixmap(
         return;
     }
     let pad_x = 4.0;
-    let text_max_w = (item.w as f32 - pad_x * 2.0).max(20.0);
+    let text_max_w = (item.w as f32 - pad_x * 2.0).max(8.0);
     let (buf, _tw, th, _) = measure_text(
         font_system,
         &item.text,
@@ -562,16 +565,16 @@ pub fn render_item_to_pixmap(
         if let Some(patch) = &item.bg_patch {
             blit_background_patch(pixmap, patch, resolved.bg_rgba[3]);
         } else {
-            let (fx, fy, fw, fh) =
-                if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-                    let x0 = item.x.max(surf.left + 1);
-                    let y0 = item.y.max(surf.top + 1);
-                    let x1 = (item.x + item.w).min(surf.right - 1).max(x0 + 1);
-                    let y1 = (item.y + item.h).min(surf.bottom - 1).max(y0 + 1);
-                    (x0, y0, x1 - x0, y1 - y0)
-                } else {
-                    (item.x, item.y, item.w, item.h)
-                };
+            let (fx, fy, fw, fh) = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect)
+            {
+                let x0 = item.x.max(surf.left + 1);
+                let y0 = item.y.max(surf.top + 1);
+                let x1 = (item.x + item.w).min(surf.right - 1).max(x0 + 1);
+                let y1 = (item.y + item.h).min(surf.bottom - 1).max(y0 + 1);
+                (x0, y0, x1 - x0, y1 - y0)
+            } else {
+                (item.x, item.y, item.w, item.h)
+            };
             fill_inplace_patch(
                 pixmap,
                 fx,
@@ -589,22 +592,21 @@ pub fn render_item_to_pixmap(
             );
         }
     } else {
-        let (fx, fy, fw, fh) =
-            if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-                let is_tight_pill =
-                    surf.height() <= (item.h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
-                if is_tight_pill {
-                    let x0 = item.x.max(surf.left + 2);
-                    let y0 = item.y.max(surf.top + 1);
-                    let x1 = (item.x + item.w).min(surf.right - 2).max(x0 + 1);
-                    let y1 = (item.y + item.h).min(surf.bottom - 1).max(y0 + 1);
-                    (x0, y0, x1 - x0, y1 - y0)
-                } else {
-                    (item.x, item.y, item.w, item.h)
-                }
+        let (fx, fy, fw, fh) = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+            let is_tight_pill =
+                surf.height() <= (item.h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
+            if is_tight_pill {
+                let x0 = item.x.max(surf.left + 2);
+                let y0 = item.y.max(surf.top + 1);
+                let x1 = (item.x + item.w).min(surf.right - 2).max(x0 + 1);
+                let y1 = (item.y + item.h).min(surf.bottom - 1).max(y0 + 1);
+                (x0, y0, x1 - x0, y1 - y0)
             } else {
                 (item.x, item.y, item.w, item.h)
-            };
+            }
+        } else {
+            (item.x, item.y, item.w, item.h)
+        };
         fill_inplace_patch(
             pixmap,
             fx,
@@ -630,41 +632,41 @@ pub fn render_item_to_pixmap(
     } else {
         item.x + pad_x as i32
     };
-    let text_y = item.y + ((item.h as f32 - th) / 2.0).max(2.0).round() as i32;
-        if let Some([out_r, out_g, out_b, out_a]) = resolved.outline_rgba {
-            if out_a > 0 {
-                let outline = TextColor::rgba(out_r, out_g, out_b, out_a);
-                for (ox, oy) in [
-                    (-1, 0),
-                    (1, 0),
-                    (0, -1),
-                    (0, 1),
-                    (-1, -1),
-                    (1, 1),
-                    (-1, 1),
-                    (1, -1),
-                ] {
-                    render_text_glyphs(
-                        pixmap,
-                        font_system,
-                        swash_cache,
-                        &buf,
-                        text_x + ox,
-                        text_y + oy,
-                        outline,
-                    );
-                }
+    let text_y = item.y + ((item.h as f32 - th) / 2.0).max(0.0).round() as i32;
+    if let Some([out_r, out_g, out_b, out_a]) = resolved.outline_rgba {
+        if out_a > 0 {
+            let outline = TextColor::rgba(out_r, out_g, out_b, out_a);
+            for (ox, oy) in [
+                (-1, 0),
+                (1, 0),
+                (0, -1),
+                (0, 1),
+                (-1, -1),
+                (1, 1),
+                (-1, 1),
+                (1, -1),
+            ] {
+                render_text_glyphs(
+                    pixmap,
+                    font_system,
+                    swash_cache,
+                    &buf,
+                    text_x + ox,
+                    text_y + oy,
+                    outline,
+                );
             }
         }
-        render_text_glyphs(
-            pixmap,
-            font_system,
-            swash_cache,
-            &buf,
-            text_x,
-            text_y,
-            TextColor::rgb(resolved.fg_rgb[0], resolved.fg_rgb[1], resolved.fg_rgb[2]),
-        );
+    }
+    render_text_glyphs(
+        pixmap,
+        font_system,
+        swash_cache,
+        &buf,
+        text_x,
+        text_y,
+        TextColor::rgb(resolved.fg_rgb[0], resolved.fg_rgb[1], resolved.fg_rgb[2]),
+    );
 }
 
 /// Lay out subtitle items so `Inplace` replacement patches fully cover original text strokes
@@ -737,13 +739,11 @@ pub fn prepare_draw_items(
                         .and_then(|s| s.ink_rect)
                         .map(|r| r.bottom)
                         .unwrap_or(other.src_bottom_mon);
-                    ot < eff_top - 8
-                        && ob <= eff_top + 4
-                        && {
-                            let ox0 = other.src_left_mon;
-                            let ox1 = ox0 + other.src_w.max(other.max_width);
-                            item_x0 < ox1 && ox0 < item_x1
-                        }
+                    ot < eff_top - 8 && ob <= eff_top + 4 && {
+                        let ox0 = other.src_left_mon;
+                        let ox1 = ox0 + other.src_w.max(other.max_width);
+                        item_x0 < ox1 && ox0 < item_x1
+                    }
                 })
                 .map(|other| {
                     other
@@ -762,12 +762,11 @@ pub fn prepare_draw_items(
                         .and_then(|s| s.ink_rect)
                         .map(|r| r.top)
                         .unwrap_or(other.src_top_mon);
-                    ot > eff_top + (eff_h / 2).max(16)
-                        && {
-                            let ox0 = other.src_left_mon;
-                            let ox1 = ox0 + other.src_w.max(other.max_width);
-                            item_x0 < ox1 && ox0 < item_x1
-                        }
+                    ot > eff_top + (eff_h / 2).max(16) && {
+                        let ox0 = other.src_left_mon;
+                        let ox1 = ox0 + other.src_w.max(other.max_width);
+                        item_x0 < ox1 && ox0 < item_x1
+                    }
                 })
                 .map(|other| {
                     let ot = other
@@ -1017,6 +1016,25 @@ pub fn prepare_draw_items(
                     cover_top = cover_top.max(surf.top + 1).min(surf.bottom - 15);
                     label_h = label_h.min((surf.bottom - 1 - cover_top).max(20));
                 }
+            }
+            // Final shaped-glyph fit check: if clamping shrunk render_w or label_h below the
+            // measured text bounds, re-wrap and shrink font_px so text ink stays inside cover.
+            let final_inner_w = (render_w - pad_x * 2).max(8) as f32;
+            let final_inner_h = (label_h - pad_y * 2).max(8) as f32;
+            loop {
+                let (_, tw, th, _) = measure_text(
+                    font_system,
+                    &wrapped_text,
+                    font_px,
+                    Some(final_inner_w),
+                    font_name,
+                );
+                if (tw <= final_inner_w + 0.5 && th <= final_inner_h + 0.5) || font_px <= 8.0 {
+                    break;
+                }
+                font_px = (font_px * 0.9).max(8.0);
+                wrapped_text =
+                    balanced_wrap_text(font_system, &item.trans, font_px, final_inner_w, font_name);
             }
             item.est_height = label_h;
             item.actual_w = render_w;
@@ -1791,7 +1809,14 @@ mod tests {
                     font_size: est_font,
                     text: text.into(),
                     mask_mode: MaskMode::InkPatch,
-                    bg_rgba: text_style.map(|s| [s.bg_rgba[0], s.bg_rgba[1], s.bg_rgba[2], waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA]),
+                    bg_rgba: text_style.map(|s| {
+                        [
+                            s.bg_rgba[0],
+                            s.bg_rgba[1],
+                            s.bg_rgba[2],
+                            waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA,
+                        ]
+                    }),
                     bg_gradient: text_style.and_then(|s| s.bg_gradient),
                     text_style,
                 };
@@ -1954,13 +1979,8 @@ mod tests {
                 combined_text: label.to_string(),
                 avg_line_height: line_height,
             };
-            let (pos_x, pos_y, font_size, max_w, est_h) = compute_smart_placement(
-                &block,
-                trans,
-                w as i32,
-                h as i32,
-                (0, 0),
-            );
+            let (pos_x, pos_y, font_size, max_w, est_h) =
+                compute_smart_placement(&block, trans, w as i32, h as i32, (0, 0));
             let rect = Rect::from_xywh(left, top, right - left, bottom - top);
             items.push(OverlayItem {
                 pos_x,
@@ -2586,7 +2606,8 @@ mod tests {
             if let Some(lx) = sc.clipped_left_x {
                 draw_stroke(&mut frame, lx);
             }
-            for sx in ((sc.ocr_rect.left + 8) as usize..(sc.ocr_rect.right - 6) as usize).step_by(14)
+            for sx in
+                ((sc.ocr_rect.left + 8) as usize..(sc.ocr_rect.right - 6) as usize).step_by(14)
             {
                 draw_stroke(&mut frame, sx);
             }
@@ -2648,13 +2669,8 @@ mod tests {
                 lines: Vec::new(),
                 avg_line_height: sc.ocr_rect.height(),
             };
-            let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
-                &block,
-                sc.translation,
-                sc.w as i32,
-                sc.h as i32,
-                (0, 0),
-            );
+            let (pos_x, pos_y, font_size, max_width, est_height) =
+                compute_smart_placement(&block, sc.translation, sc.w as i32, sc.h as i32, (0, 0));
             let mut item = OverlayItem {
                 bg_patch: Some(std::sync::Arc::new(patch)),
                 pos_x,
@@ -2735,13 +2751,8 @@ mod tests {
             avg_line_height: ocr_rect.height(),
         };
         let translation = "He hasn't come back yet";
-        let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
-            &block,
-            translation,
-            640,
-            320,
-            (0, 0),
-        );
+        let (pos_x, pos_y, font_size, max_width, est_height) =
+            compute_smart_placement(&block, translation, 640, 320, (0, 0));
         let mut item = OverlayItem {
             bg_patch: None,
             pos_x,
@@ -2874,14 +2885,24 @@ mod tests {
             &mut font_system,
             &appearance,
         );
-        assert_eq!(prepared.len(), 2, "Ignore item must be omitted from prepared draws");
+        assert_eq!(
+            prepared.len(),
+            2,
+            "Ignore item must be omitted from prepared draws"
+        );
         assert_eq!(masks.len(), 2, "Ignore item must be omitted from masks");
         assert_eq!(prepared[0].mask_mode, MaskMode::OpaqueFill);
         assert_eq!(prepared[1].mask_mode, MaskMode::InkPatch);
 
         let mut pixmap = Pixmap::new(400, 260).unwrap();
         for item in &prepared {
-            render_item_to_pixmap(&mut pixmap, &mut font_system, &mut swash_cache, item, &appearance);
+            render_item_to_pixmap(
+                &mut pixmap,
+                &mut font_system,
+                &mut swash_cache,
+                item,
+                &appearance,
+            );
         }
         let data = pixmap.data();
         // OpaqueFill region (around y=42, x=50) must be opaque
@@ -3007,7 +3028,10 @@ mod tests {
         if let Some(surf) = speaker_style.and_then(|s| s.surface_rect) {
             let p = &prepared[0];
             assert!(
-                p.x >= surf.left && p.x + p.w <= surf.right && p.y >= surf.top && p.y + p.h <= surf.bottom,
+                p.x >= surf.left
+                    && p.x + p.w <= surf.right
+                    && p.y >= surf.top
+                    && p.y + p.h <= surf.bottom,
                 "speaker cover ({},{},{},{}) must stay bounded by sampled nameplate surface {:?}",
                 p.x,
                 p.y,
@@ -3035,7 +3059,96 @@ mod tests {
             covered_px
         );
     }
+
+    /// Scans a rendered pixmap and returns the count of text-ink pixels outside `cover`
+    /// (allowing 1px anti-aliased edge bleed with alpha <= 32).
+    fn count_ink_outside_cover_rect(pixmap: &Pixmap, cover: Rect) -> usize {
+        let w = pixmap.width() as i32;
+        let h = pixmap.height() as i32;
+        let data = pixmap.data();
+        let mut outside = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let inside =
+                    x >= cover.left && x < cover.right && y >= cover.top && y < cover.bottom;
+                if inside {
+                    continue;
+                }
+                let a = data[((y * w + x) * 4 + 3) as usize];
+                let on_aa_edge = x >= cover.left - 1
+                    && x <= cover.right
+                    && y >= cover.top - 1
+                    && y <= cover.bottom;
+                if a > 32 || (!on_aa_edge && a > 0) {
+                    outside += 1;
+                }
+            }
+        }
+        outside
+    }
+
+    #[test]
+    fn rendered_text_ink_stays_inside_cover_rects_on_tight_pills_and_fixtures() {
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+
+        // Case 1: Tight choice pill where English translation is much longer than the pill width.
+        let pill_surf = Rect::from_xywh(120, 140, 220, 36);
+        let pill_src = Rect::from_xywh(140, 148, 160, 22);
+        let mut items = vec![OverlayItem {
+            pos_x: pill_src.left,
+            pos_y: pill_src.top,
+            font_size: 20,
+            max_width: pill_src.width(),
+            est_height: pill_src.height(),
+            actual_w: pill_src.width(),
+            trans: "Check the bulletin board near the south entrance right now".into(),
+            src_top_mon: pill_src.top,
+            src_bottom_mon: pill_src.bottom,
+            src_left_mon: pill_src.left,
+            src_w: pill_src.width(),
+            mask_mode: MaskMode::OpaqueFill,
+            bg_patch: None,
+            bg_rgba: Some([28, 30, 36, 255]),
+            bg_gradient: None,
+            text_style: Some(waytrans_core::TextBlockStyle {
+                fg_rgb: Some([248, 248, 250]),
+                outline_rgba: Some([0, 0, 0, 220]),
+                bg_rgba: [28, 30, 36, 255],
+                bg_gradient: None,
+                busy_background: false,
+                surface_rect: Some(pill_surf),
+                ink_rect: Some(pill_src),
+                centered_in_surface: true,
+            }),
+        }];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        let p = &prepared[0];
+        let mut pixmap = Pixmap::new(1280, 720).unwrap();
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            p,
+            &appearance,
+        );
+        let cover = Rect::from_xywh(p.x, p.y, p.w, p.h);
+        let leaked = count_ink_outside_cover_rect(&pixmap, cover);
+        assert_eq!(
+            leaked, 0,
+            "tight pill text ink leaked {} pixels outside cover rect {:?}",
+            leaked, cover
+        );
+    }
 }
-
-
-
