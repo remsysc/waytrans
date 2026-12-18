@@ -528,14 +528,24 @@ fn e2e_steins_gate_bracketed_speaker_and_multiline_adv_box() {
     let st = state.lock().unwrap();
     assert_eq!(
         st.prepared.len(),
-        1,
-        "Steins;Gate speaker should be Ignored and 2-line dialogue merged into 1 rendered InkPatch item; got {:?}",
+        2,
+        "Steins;Gate speaker and merged 2-line dialogue should both render as InkPatch; got {:?}",
         st.prepared.iter().map(|p| (&p.text, p.mask_mode)).collect::<Vec<_>>()
     );
-    assert_eq!(st.prepared[0].mask_mode, MaskMode::InkPatch);
-    assert!(st.prepared[0].text.contains("PhoneWave"));
+    let speaker = st
+        .prepared
+        .iter()
+        .find(|p| p.text.contains("Okabe"))
+        .expect("Steins;Gate translated speaker nameplate rendered");
+    let dialogue = st
+        .prepared
+        .iter()
+        .find(|p| p.text.contains("PhoneWave"))
+        .expect("Steins;Gate merged dialogue rendered");
+    assert_eq!(speaker.mask_mode, MaskMode::InkPatch);
+    assert_eq!(dialogue.mask_mode, MaskMode::InkPatch);
     assert!(
-        st.measured_item_contrast(&st.prepared[0]) >= 4.5,
+        st.measured_item_contrast(dialogue) >= 4.5,
         "Steins;Gate dialogue must render with >= 4.5 contrast"
     );
     drop(st);
@@ -575,14 +585,24 @@ fn e2e_danganronpa_overlapping_speaker_tab_and_bright_dialogue_box() {
     let st = state.lock().unwrap();
     assert_eq!(
         st.prepared.len(),
-        1,
-        "Danganronpa overlapping speaker tab must stay Ignored while dialogue renders; got {:?}",
+        2,
+        "Danganronpa speaker tab and dialogue should both render as InkPatch; got {:?}",
         st.prepared.iter().map(|p| &p.text).collect::<Vec<_>>()
     );
-    assert_eq!(st.prepared[0].mask_mode, MaskMode::InkPatch);
-    assert!(st.prepared[0].text.contains("conclusions"));
+    let speaker = st
+        .prepared
+        .iter()
+        .find(|p| p.text.contains("Kyoko"))
+        .expect("Danganronpa translated speaker nameplate rendered");
+    let dialogue = st
+        .prepared
+        .iter()
+        .find(|p| p.text.contains("conclusions"))
+        .expect("Danganronpa dialogue rendered");
+    assert_eq!(speaker.mask_mode, MaskMode::InkPatch);
+    assert_eq!(dialogue.mask_mode, MaskMode::InkPatch);
     assert!(
-        st.measured_item_contrast(&st.prepared[0]) >= 4.5,
+        st.measured_item_contrast(dialogue) >= 4.5,
         "Danganronpa dark-on-light dialogue must render with >= 4.5 contrast"
     );
     drop(st);

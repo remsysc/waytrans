@@ -2890,6 +2890,151 @@ mod tests {
         let ignored_px_a = data[(198 * 400 + 60) * 4 + 3];
         assert_eq!(ignored_px_a, 0);
     }
+
+    #[test]
+    fn speaker_nameplate_on_dialogue_banner_renders_with_ink_patch_and_stays_bounded() {
+        use std::path::PathBuf;
+        use waytrans_core::diff::{
+            sample_background_patch, sample_local_background_gradient,
+            sample_local_background_rgba, sample_text_block_style,
+        };
+        use waytrans_core::layout::compute_smart_placement;
+        use waytrans_core::{DialogueBlock, Frame};
+
+        let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests")
+            .join("fixtures");
+        let banner_path = fixtures_dir.join("dialogue_banner.png");
+        assert!(
+            banner_path.exists(),
+            "dialogue_banner.png fixture must exist at {}",
+            banner_path.display()
+        );
+        let pm = Pixmap::load_png(&banner_path).expect("open dialogue_banner fixture");
+        let (w, h) = (pm.width(), pm.height());
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in pm.pixels() {
+            rgb.push(px.red());
+            rgb.push(px.green());
+            rgb.push(px.blue());
+        }
+        let frame = Frame::new(w, h, rgb);
+
+        let speaker_rect = Rect::from_xywh(73, 125, 356 - 73, 177 - 125);
+        let speaker_block = DialogueBlock {
+            lines: Vec::new(),
+            left: speaker_rect.left,
+            top: speaker_rect.top,
+            right: speaker_rect.right,
+            bottom: speaker_rect.bottom,
+            combined_text: "花村陽介".to_string(),
+            avg_line_height: 52,
+        };
+        let (pos_x, pos_y, font_size, max_w, est_h) = compute_smart_placement(
+            &speaker_block,
+            "Yosuke Hanamura",
+            w as i32,
+            h as i32,
+            (0, 0),
+        );
+        let speaker_style = sample_text_block_style(&frame, speaker_rect);
+        let mut items = vec![
+            OverlayItem {
+                pos_x,
+                pos_y,
+                font_size,
+                max_width: max_w,
+                est_height: est_h,
+                actual_w: max_w,
+                trans: "Yosuke Hanamura".to_string(),
+                src_left_mon: speaker_rect.left,
+                src_w: speaker_rect.width(),
+                src_top_mon: speaker_rect.top,
+                src_bottom_mon: speaker_rect.bottom,
+                mask_mode: MaskMode::from_role("speaker"),
+                bg_patch: sample_background_patch(&frame, speaker_rect).map(std::sync::Arc::new),
+                bg_rgba: sample_local_background_rgba(&frame, speaker_rect),
+                bg_gradient: sample_local_background_gradient(&frame, speaker_rect),
+                text_style: speaker_style,
+            },
+            OverlayItem {
+                pos_x: 10,
+                pos_y: 10,
+                font_size: 16,
+                max_width: 120,
+                est_height: 24,
+                actual_w: 120,
+                trans: "HUD 12:00".to_string(),
+                src_left_mon: 10,
+                src_w: 120,
+                src_top_mon: 10,
+                src_bottom_mon: 34,
+                mask_mode: MaskMode::from_role("hud"),
+                bg_patch: None,
+                bg_rgba: Some([0, 0, 0, 255]),
+                bg_gradient: None,
+                text_style: None,
+            },
+        ];
+
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+        let (prepared, masks) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            w as i32,
+            h as i32,
+            &mut font_system,
+            &appearance,
+        );
+
+        assert_eq!(
+            prepared.len(),
+            1,
+            "speaker nameplate must render while hud remains ignored"
+        );
+        assert_eq!(masks.len(), 1);
+        assert_eq!(prepared[0].mask_mode, MaskMode::InkPatch);
+        assert_eq!(prepared[0].text, "Yosuke Hanamura");
+
+        if let Some(surf) = speaker_style.and_then(|s| s.surface_rect) {
+            let p = &prepared[0];
+            assert!(
+                p.x >= surf.left && p.x + p.w <= surf.right && p.y >= surf.top && p.y + p.h <= surf.bottom,
+                "speaker cover ({},{},{},{}) must stay bounded by sampled nameplate surface {:?}",
+                p.x,
+                p.y,
+                p.x + p.w,
+                p.y + p.h,
+                surf
+            );
+        }
+
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            &prepared[0],
+            &appearance,
+        );
+        let covered_px = (speaker_rect.top..speaker_rect.bottom)
+            .flat_map(|y| (speaker_rect.left..speaker_rect.right).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixmap.data()[((y as u32 * w + x as u32) * 4 + 3) as usize] > 200)
+            .count();
+        assert!(
+            covered_px > 500,
+            "speaker banner must have opaque rendered pixels, got {}",
+            covered_px
+        );
+    }
 }
+
 
 
