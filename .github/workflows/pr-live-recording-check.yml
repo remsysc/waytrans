@@ -22,7 +22,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           printf '%s\n' "$PR_BODY" > /tmp/pr_body.md
-          git diff --name-only "$BASE_SHA" "$HEAD_SHA" > /tmp/changed_files.txt
+          git diff --name-only "$BASE_SHA...$HEAD_SHA" > /tmp/changed_files.txt
           python3 scripts/check-live-recording-gate.py \
             --body-file /tmp/pr_body.md \
             --files-file /tmp/changed_files.txt
