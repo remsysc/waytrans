@@ -768,7 +768,7 @@ fn mask_mode_matches_zone_archetype() {
     assert_eq!(MaskMode::from_role("choice"), MaskMode::OpaqueFill);
     assert_eq!(MaskMode::from_role("dialogue"), MaskMode::InkPatch);
     assert_eq!(MaskMode::from_role("prompt"), MaskMode::InkPatch);
-    assert_eq!(MaskMode::from_role("speaker"), MaskMode::Ignore);
+    assert_eq!(MaskMode::from_role("speaker"), MaskMode::InkPatch);
     assert_eq!(MaskMode::from_role("hud"), MaskMode::Ignore);
 }
 
