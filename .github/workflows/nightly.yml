@@ -1,0 +1,75 @@
+name: Nightly Integration & Smoke
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nightly-verify-and-smoke:
+    name: Nightly Gate & Binary Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: test
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev \
+            pkg-config \
+            libwayland-dev \
+            tesseract-ocr \
+            tesseract-ocr-jpn
+
+      - name: Run Python workflow and gate unit tests
+        run: |
+          python3 -m unittest \
+            tests.test_bump_version \
+            tests.test_live_recording_gate \
+            tests.test_release_workflow \
+            tests.test_nightly_workflow
+
+      - name: Run full verification gate
+        run: |
+          ./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures
+          cargo test -p waytrans-wayland --test e2e_multi_vn_pipeline
+          cargo test -p waytrans-cli
+
+      - name: Build release binary and run smoke checks
+        run: |
+          cargo build --release -p waytrans-cli --bin waytrans
+          VERSION_OUT="$(./target/release/waytrans --version)"
+          echo "Built binary version: ${VERSION_OUT}"
+          cargo test -p waytrans-core --test soak_replay -- --nocapture > soak-smoke.log
+          {
+            echo "# Waytrans Nightly Smoke Report"
+            echo "binary_version: ${VERSION_OUT}"
+            echo "branch: test"
+            echo "commit: $(git rev-parse --short HEAD)"
+            echo "mock_live_drive: soak_replay (20 loops)"
+            echo ""
+            grep -E 'latency_report:|soak loop=20' soak-smoke.log || true
+          } > nightly-smoke-report.txt
+          cat nightly-smoke-report.txt
+
+      - name: Upload nightly smoke report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-smoke-report
+          path: |
+            nightly-smoke-report.txt
+            soak-smoke.log
+          retention-days: 14
