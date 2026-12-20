@@ -23,6 +23,11 @@ use spa::utils::{Direction, Fraction, Rectangle, SpaTypes};
 use tracing::{debug, info, warn};
 use waytrans_core::{Frame, Result, ScreenCapture, WaytransError};
 
+use crate::capture::{
+    disambiguate_hypr_window_visually, get_monitor_for_point, match_hypr_window_for_stream,
+    query_hypr_monitors_info, query_hypr_windows_info,
+};
+
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTORE_TOKEN_FILENAME: &str = "portal_restore_token";
@@ -126,6 +131,71 @@ pub fn compute_proportional_crop(
         y,
         width,
         height,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalCropPlan {
+    pub crop: CropRect,
+    pub target_size: Option<(u32, u32)>,
+    pub effective_scan: (i32, i32, u32, u32),
+    pub effective_mon: (i32, i32, u32, u32),
+}
+
+pub fn intersect_rect(
+    a: (i32, i32, u32, u32),
+    b: (i32, i32, u32, u32),
+) -> Option<(i32, i32, u32, u32)> {
+    let a_right = a.0.saturating_add(a.2.min(i32::MAX as u32) as i32);
+    let a_bottom = a.1.saturating_add(a.3.min(i32::MAX as u32) as i32);
+    let b_right = b.0.saturating_add(b.2.min(i32::MAX as u32) as i32);
+    let b_bottom = b.1.saturating_add(b.3.min(i32::MAX as u32) as i32);
+    let left = a.0.max(b.0);
+    let top = a.1.max(b.1);
+    let right = a_right.min(b_right);
+    let bottom = a_bottom.min(b_bottom);
+    if right > left && bottom > top {
+        Some((left, top, (right - left) as u32, (bottom - top) as u32))
+    } else {
+        None
+    }
+}
+
+pub fn resolve_portal_crop_and_geometry(
+    source_type: Option<SourceType>,
+    stream_w: u32,
+    stream_h: u32,
+    requested_scan: (i32, i32, u32, u32),
+    initial_mon: (i32, i32, u32, u32),
+    window_rect: Option<(i32, i32, u32, u32)>,
+    window_mon_rect: Option<(i32, i32, u32, u32)>,
+) -> PortalCropPlan {
+    if source_type == Some(SourceType::WINDOW) {
+        if let Some(win_rect) = window_rect.filter(|r| r.2 > 0 && r.3 > 0) {
+            let effective_mon = window_mon_rect.unwrap_or(initial_mon);
+            let effective_scan = if requested_scan == initial_mon {
+                intersect_rect(win_rect, effective_mon).unwrap_or(win_rect)
+            } else {
+                intersect_rect(requested_scan, win_rect)
+                    .or_else(|| intersect_rect(win_rect, effective_mon))
+                    .unwrap_or(win_rect)
+            };
+            let crop = compute_proportional_crop(stream_w, stream_h, effective_scan, win_rect);
+            return PortalCropPlan {
+                crop,
+                target_size: Some((effective_scan.2, effective_scan.3)),
+                effective_scan,
+                effective_mon,
+            };
+        }
+    }
+    let (crop, target_size) =
+        compute_source_crop(source_type, stream_w, stream_h, requested_scan, initial_mon);
+    PortalCropPlan {
+        crop,
+        target_size,
+        effective_scan: requested_scan,
+        effective_mon: initial_mon,
     }
 }
 
@@ -312,14 +382,20 @@ where
 struct StreamSlot {
     state: PortalStreamState,
     latest_frame: Option<Frame>,
+    effective_scan: (i32, i32, u32, u32),
+    effective_mon: (i32, i32, u32, u32),
+    effective_mon_name: Option<String>,
     frame_seq: u64,
 }
 
 impl StreamSlot {
-    fn new() -> Self {
+    fn new(scan_rect: (i32, i32, u32, u32), mon_rect: (i32, i32, u32, u32)) -> Self {
         Self {
             state: PortalStreamState::Starting,
             latest_frame: None,
+            effective_scan: scan_rect,
+            effective_mon: mon_rect,
+            effective_mon_name: None,
             frame_seq: 0,
         }
     }
@@ -330,6 +406,8 @@ struct PortalNegotiation {
     fd: OwnedFd,
     node_id: u32,
     source_type: Option<SourceType>,
+    portal_position: Option<(i32, i32)>,
+    portal_size: Option<(i32, i32)>,
 }
 
 pub fn portal_stream_captures_own_overlay(source_type: Option<SourceType>) -> bool {
@@ -390,6 +468,8 @@ fn negotiate_portal_session_with_token(
             .ok_or_else(|| WaytransError::Capture("Portal returned no PipeWire streams".into()))?;
         let node_id = stream.pipe_wire_node_id();
         let source_type = stream.source_type();
+        let portal_position = stream.position();
+        let portal_size = stream.size();
 
         let fd = proxy
             .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -401,6 +481,8 @@ fn negotiate_portal_session_with_token(
             fd,
             node_id,
             source_type,
+            portal_position,
+            portal_size,
         })
     })
 }
@@ -409,6 +491,15 @@ struct StreamCallbackData {
     format: VideoInfoRaw,
     pixel_format: Option<PixelFormat>,
     source_type: Option<SourceType>,
+    portal_position: Option<(i32, i32)>,
+    portal_size: Option<(i32, i32)>,
+    tracked_hypr_address: Option<String>,
+    resolved_window: Option<(i32, i32, u32, u32)>,
+    resolved_mon: Option<(i32, i32, u32, u32)>,
+    resolved_mon_name: Option<String>,
+    last_geom_refresh: Option<Instant>,
+    last_stream_size: (u32, u32),
+    warned_missing_window_geom: bool,
     scan_rect: (i32, i32, u32, u32),
     mon_rect: (i32, i32, u32, u32),
     shared: Arc<(Mutex<StreamSlot>, Condvar)>,
@@ -418,6 +509,8 @@ fn run_pipewire_loop(
     fd: OwnedFd,
     node_id: u32,
     source_type: Option<SourceType>,
+    portal_position: Option<(i32, i32)>,
+    portal_size: Option<(i32, i32)>,
     scan_rect: (i32, i32, u32, u32),
     mon_rect: (i32, i32, u32, u32),
     quit_rx: pw::channel::Receiver<()>,
@@ -449,6 +542,15 @@ fn run_pipewire_loop(
             format: VideoInfoRaw::default(),
             pixel_format: None,
             source_type,
+            portal_position,
+            portal_size,
+            tracked_hypr_address: None,
+            resolved_window: None,
+            resolved_mon: None,
+            resolved_mon_name: None,
+            last_geom_refresh: None,
+            last_stream_size: (0, 0),
+            warned_missing_window_geom: false,
             scan_rect,
             mon_rect,
             shared: Arc::clone(&shared),
@@ -539,26 +641,140 @@ fn run_pipewire_loop(
                     return;
                 }
 
-                let (crop, target_size) = compute_source_crop(
+                let raw_frame_bytes = &raw[chunk_offset..end];
+                if user_data.source_type == Some(SourceType::WINDOW) {
+                    let size_changed = (size.width, size.height) != user_data.last_stream_size;
+                    let refresh_due = user_data
+                        .last_geom_refresh
+                        .map(|t| t.elapsed() >= Duration::from_millis(250))
+                        .unwrap_or(true);
+                    if size_changed || refresh_due {
+                        if let Some((px, py)) = user_data.portal_position {
+                            let (ww, wh) = match user_data.portal_size {
+                                Some((sw, sh)) if sw > 0 && sh > 0 => (sw as u32, sh as u32),
+                                _ => (size.width, size.height),
+                            };
+                            user_data.resolved_window = Some((px, py, ww, wh));
+                            let cx = px.saturating_add((ww / 2) as i32);
+                            let cy = py.saturating_add((wh / 2) as i32);
+                            if let Some(mon) = get_monitor_for_point(cx, cy) {
+                                user_data.resolved_mon = Some((mon.x, mon.y, mon.width, mon.height));
+                                user_data.resolved_mon_name = mon.name;
+                            }
+                        } else {
+                            let monitors = query_hypr_monitors_info();
+                            let clients = query_hypr_windows_info();
+                            let mut candidates = match_hypr_window_for_stream(
+                                &clients,
+                                &monitors,
+                                size.width,
+                                size.height,
+                                user_data.tracked_hypr_address.as_deref(),
+                            );
+                            if candidates.is_empty() && user_data.tracked_hypr_address.is_some() {
+                                user_data.tracked_hypr_address = None;
+                                candidates = match_hypr_window_for_stream(
+                                    &clients,
+                                    &monitors,
+                                    size.width,
+                                    size.height,
+                                    None,
+                                );
+                            }
+                            let selected = if candidates.len() == 1 {
+                                Some(candidates[0].clone())
+                            } else if candidates.len() > 1 {
+                                let uncropped = CropRect {
+                                    x: 0,
+                                    y: 0,
+                                    width: size.width,
+                                    height: size.height,
+                                };
+                                convert_and_crop_to_rgb24(
+                                    raw_frame_bytes,
+                                    size.width,
+                                    size.height,
+                                    stride,
+                                    pixel_format,
+                                    uncropped,
+                                    None,
+                                )
+                                .ok()
+                                .and_then(|stream_frame| {
+                                    disambiguate_hypr_window_visually(
+                                        &candidates,
+                                        &monitors,
+                                        &stream_frame,
+                                    )
+                                })
+                                .or_else(|| candidates.first().cloned())
+                            } else {
+                                None
+                            };
+                            if let Some(win) = selected {
+                                user_data.tracked_hypr_address = Some(win.address);
+                                user_data.resolved_window =
+                                    Some((win.x, win.y, win.width, win.height));
+                                if let Some(mon) = monitors.iter().find(|m| m.id == win.monitor_id)
+                                {
+                                    user_data.resolved_mon = Some((
+                                        mon.x,
+                                        mon.y,
+                                        mon.logical_width,
+                                        mon.logical_height,
+                                    ));
+                                    user_data.resolved_mon_name = mon.name.clone();
+                                } else {
+                                    let cx = win.x.saturating_add((win.width / 2) as i32);
+                                    let cy = win.y.saturating_add((win.height / 2) as i32);
+                                    if let Some(mon) = get_monitor_for_point(cx, cy) {
+                                        user_data.resolved_mon =
+                                            Some((mon.x, mon.y, mon.width, mon.height));
+                                        user_data.resolved_mon_name = mon.name;
+                                    }
+                                }
+                                user_data.warned_missing_window_geom = false;
+                            } else {
+                                user_data.resolved_window = None;
+                                if !user_data.warned_missing_window_geom {
+                                    warn!(
+                                        "Could not resolve window geometry for PipeWire stream {}x{}; using initial scan rect {:?}",
+                                        size.width, size.height, user_data.scan_rect
+                                    );
+                                    user_data.warned_missing_window_geom = true;
+                                }
+                            }
+                        }
+                        user_data.last_geom_refresh = Some(Instant::now());
+                        user_data.last_stream_size = (size.width, size.height);
+                    }
+                }
+
+                let plan = resolve_portal_crop_and_geometry(
                     user_data.source_type,
                     size.width,
                     size.height,
                     user_data.scan_rect,
                     user_data.mon_rect,
+                    user_data.resolved_window,
+                    user_data.resolved_mon,
                 );
                 match convert_and_crop_to_rgb24(
-                    &raw[chunk_offset..end],
+                    raw_frame_bytes,
                     size.width,
                     size.height,
                     stride,
                     pixel_format,
-                    crop,
-                    target_size,
+                    plan.crop,
+                    plan.target_size,
                 ) {
                     Ok(frame) => {
                         let (lock, cvar) = &*user_data.shared;
                         let mut slot = lock.lock().unwrap();
                         slot.latest_frame = Some(frame);
+                        slot.effective_scan = plan.effective_scan;
+                        slot.effective_mon = plan.effective_mon;
+                        slot.effective_mon_name = user_data.resolved_mon_name.clone();
                         slot.frame_seq = slot.frame_seq.saturating_add(1);
                         slot.state = PortalStreamState::Running;
                         cvar.notify_all();
@@ -653,14 +869,6 @@ fn run_pipewire_loop(
 
 /// Overlay-excluding Wayland screen capture backed by `xdg-desktop-portal` ScreenCast and PipeWire.
 pub struct PipeWirePortalCapture {
-    scan_x: i32,
-    scan_y: i32,
-    scan_w: u32,
-    scan_h: u32,
-    mon_x: i32,
-    mon_y: i32,
-    mon_w: u32,
-    mon_h: u32,
     captures_own_overlay: bool,
     shared: Arc<(Mutex<StreamSlot>, Condvar)>,
     quit_tx: Option<pw::channel::Sender<()>>,
@@ -730,13 +938,17 @@ impl PipeWirePortalCapture {
     ) -> Result<Self> {
         let token_path = default_restore_token_path();
         let negotiation = negotiate_portal_session(&token_path)?;
-        let shared = Arc::new((Mutex::new(StreamSlot::new()), Condvar::new()));
+        let scan_rect = (scan_x, scan_y, scan_w, scan_h);
+        let mon_rect = (mon_x, mon_y, mon_w, mon_h);
+        let shared = Arc::new((Mutex::new(StreamSlot::new(scan_rect, mon_rect)), Condvar::new()));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
 
         let thread_shared = Arc::clone(&shared);
         let fd = negotiation.fd;
         let node_id = negotiation.node_id;
         let source_type = negotiation.source_type;
+        let portal_position = negotiation.portal_position;
+        let portal_size = negotiation.portal_size;
         let captures_own_overlay = portal_stream_captures_own_overlay(source_type);
         if captures_own_overlay {
             warn!(
@@ -744,8 +956,6 @@ impl PipeWirePortalCapture {
                 source_type
             );
         }
-        let scan_rect = (scan_x, scan_y, scan_w, scan_h);
-        let mon_rect = (mon_x, mon_y, mon_w, mon_h);
 
         let worker = thread::Builder::new()
             .name("waytrans-pipewire".into())
@@ -754,6 +964,8 @@ impl PipeWirePortalCapture {
                     fd,
                     node_id,
                     source_type,
+                    portal_position,
+                    portal_size,
                     scan_rect,
                     mon_rect,
                     quit_rx,
@@ -765,14 +977,6 @@ impl PipeWirePortalCapture {
             })?;
 
         let capture = Self {
-            scan_x,
-            scan_y,
-            scan_w,
-            scan_h,
-            mon_x,
-            mon_y,
-            mon_w,
-            mon_h,
             captures_own_overlay,
             shared,
             quit_tx: Some(quit_tx),
@@ -782,11 +986,23 @@ impl PipeWirePortalCapture {
 
         capture.wait_for_frame(FIRST_FRAME_TIMEOUT)?;
 
+        let (eff_scan, eff_mon, eff_mon_name) = {
+            let slot = capture.shared.0.lock().unwrap();
+            (
+                slot.effective_scan,
+                slot.effective_mon,
+                slot.effective_mon_name.clone(),
+            )
+        };
         info!(
-            "PipeWire portal capture connected (node={}, scan={}x{}, source_type={:?}, captures_own_overlay={})",
-            node_id, capture.scan_w, capture.scan_h, source_type, captures_own_overlay
+            "PipeWire portal capture connected (node={}, source_type={:?}, scan={:?}, mon={:?}, output={:?}, captures_own_overlay={})",
+            node_id, source_type, eff_scan, eff_mon, eff_mon_name, captures_own_overlay
         );
         Ok(capture)
+    }
+
+    pub fn monitor_name(&self) -> Option<String> {
+        self.shared.0.lock().unwrap().effective_mon_name.clone()
     }
 
     fn wait_for_fresh_frame(&self, timeout: Duration) -> Result<Frame> {
@@ -847,11 +1063,11 @@ impl ScreenCapture for PipeWirePortalCapture {
     }
 
     fn scan_geometry(&self) -> (i32, i32, u32, u32) {
-        (self.scan_x, self.scan_y, self.scan_w, self.scan_h)
+        self.shared.0.lock().unwrap().effective_scan
     }
 
     fn monitor_geometry(&self) -> (i32, i32, u32, u32) {
-        (self.mon_x, self.mon_y, self.mon_w, self.mon_h)
+        self.shared.0.lock().unwrap().effective_mon
     }
 
     fn captures_own_overlay(&self) -> bool {
@@ -1039,7 +1255,10 @@ mod tests {
 
     #[test]
     fn wait_for_fresh_frame_blocks_until_frame_seq_advances() {
-        let shared = Arc::new((Mutex::new(StreamSlot::new()), Condvar::new()));
+        let shared = Arc::new((
+            Mutex::new(StreamSlot::new((0, 0, 1, 1), (0, 0, 1, 1))),
+            Condvar::new(),
+        ));
         {
             let (lock, _) = &*shared;
             let mut slot = lock.lock().unwrap();
@@ -1067,7 +1286,10 @@ mod tests {
 
     #[test]
     fn wait_for_fresh_frame_falls_back_to_latest_frame_on_timeout() {
-        let shared = Arc::new((Mutex::new(StreamSlot::new()), Condvar::new()));
+        let shared = Arc::new((
+            Mutex::new(StreamSlot::new((0, 0, 1, 1), (0, 0, 1, 1))),
+            Condvar::new(),
+        ));
         {
             let (lock, _) = &*shared;
             let mut slot = lock.lock().unwrap();
@@ -1166,5 +1388,123 @@ mod tests {
         assert_eq!(load_restore_token_from(&token_path), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_non_fullscreen_window_geometry_for_persona4_case() {
+        let mon = (0, 0, 1920u32, 1080u32);
+        let win = (282, 142, 1356u32, 836u32);
+        let plan = resolve_portal_crop_and_geometry(
+            Some(SourceType::WINDOW),
+            1356,
+            836,
+            mon,
+            mon,
+            Some(win),
+            Some(mon),
+        );
+        assert_eq!(
+            plan.crop,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 1356,
+                height: 836
+            }
+        );
+        assert_eq!(plan.target_size, Some((1356, 836)));
+        assert_eq!(plan.effective_scan, win);
+        assert_eq!(plan.effective_mon, mon);
+    }
+
+    #[test]
+    fn resolves_hidpi_half_screen_window_without_stretching() {
+        let mon = (0, 0, 1920u32, 1080u32);
+        let win = (960, 0, 960u32, 1080u32);
+        let plan = resolve_portal_crop_and_geometry(
+            Some(SourceType::WINDOW),
+            1920,
+            2160,
+            mon,
+            mon,
+            Some(win),
+            Some(mon),
+        );
+        assert_eq!(
+            plan.crop,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 2160
+            }
+        );
+        assert_eq!(plan.target_size, Some((960, 1080)));
+        assert_eq!(plan.effective_scan, win);
+        assert_eq!(plan.effective_mon, mon);
+    }
+
+    #[test]
+    fn resolves_multi_monitor_region_and_offscreen_window_geometry() {
+        let primary_mon = (0, 0, 1920u32, 1080u32);
+        let secondary_mon = (1920, 0, 1920u32, 1080u32);
+        let win_on_secondary = (1934, 54, 1892u32, 1012u32);
+        let multi = resolve_portal_crop_and_geometry(
+            Some(SourceType::WINDOW),
+            1892,
+            1012,
+            primary_mon,
+            primary_mon,
+            Some(win_on_secondary),
+            Some(secondary_mon),
+        );
+        assert_eq!(multi.effective_mon, secondary_mon);
+        assert_eq!(multi.effective_scan, win_on_secondary);
+        assert_eq!(multi.target_size, Some((1892, 1012)));
+
+        let region = (382, 642, 600u32, 200u32);
+        let p4_win = (282, 142, 1356u32, 836u32);
+        let cropped = resolve_portal_crop_and_geometry(
+            Some(SourceType::WINDOW),
+            1356,
+            836,
+            region,
+            primary_mon,
+            Some(p4_win),
+            Some(primary_mon),
+        );
+        assert_eq!(
+            cropped.crop,
+            CropRect {
+                x: 100,
+                y: 500,
+                width: 600,
+                height: 200
+            }
+        );
+        assert_eq!(cropped.effective_scan, region);
+        assert_eq!(cropped.target_size, Some((600, 200)));
+
+        let offscreen_win = (-20, 100, 1000u32, 600u32);
+        let clipped = resolve_portal_crop_and_geometry(
+            Some(SourceType::WINDOW),
+            1000,
+            600,
+            primary_mon,
+            primary_mon,
+            Some(offscreen_win),
+            Some(primary_mon),
+        );
+        assert_eq!(clipped.effective_scan, (0, 100, 980, 600));
+        assert_eq!(
+            clipped.crop,
+            CropRect {
+                x: 20,
+                y: 0,
+                width: 980,
+                height: 600
+            }
+        );
+        assert_eq!(clipped.target_size, Some((980, 600)));
     }
 }

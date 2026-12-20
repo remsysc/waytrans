@@ -65,7 +65,7 @@ struct WaylandApp {
     _compositor_state: CompositorState,
     shm: Shm,
     _layer_shell: LayerShell,
-    layer: LayerSurface,
+    layer: Option<LayerSurface>,
     pool: Option<SlotPool>,
     pixmap: Option<Pixmap>,
     last_dirty_rect: Option<Rect>,
@@ -236,7 +236,10 @@ impl WaylandApp {
             canvas.fill(0);
         }
 
-        let surf = self.layer.wl_surface();
+        let Some(ref layer) = self.layer else {
+            return;
+        };
+        let surf = layer.wl_surface();
         if let Some(r) = union_rect(self.last_dirty_rect, curr_dirty_rect) {
             let _ = surf.damage_buffer(r.left, r.top, r.right - r.left, r.bottom - r.top);
         } else {
@@ -1279,6 +1282,15 @@ pub struct WaylandLayerOverlay {
 
 impl WaylandLayerOverlay {
     pub fn new(mon_w: u32, mon_h: u32, appearance: OverlayAppearance) -> Result<Self> {
+        Self::new_for_output(mon_w, mon_h, None, appearance)
+    }
+
+    pub fn new_for_output(
+        mon_w: u32,
+        mon_h: u32,
+        output_name: Option<&str>,
+        appearance: OverlayAppearance,
+    ) -> Result<Self> {
         let conn = Connection::connect_to_env()
             .map_err(|e| WaytransError::Overlay(format!("Wayland connection failed: {e}")))?;
         let (globals, mut event_queue) = registry_queue_init(&conn)
@@ -1292,31 +1304,13 @@ impl WaylandLayerOverlay {
         let shm = Shm::bind(&globals, &qh)
             .map_err(|e| WaytransError::Overlay(format!("wl_shm unavailable: {e}")))?;
 
-        let surface = compositor_state.create_surface(&qh);
-        // Empty input region -> 100% mouse click-through
-        if let Ok(empty_region) = Region::new(&compositor_state) {
-            surface.set_input_region(Some(empty_region.wl_region()));
-        }
-
-        let layer = layer_shell.create_layer_surface(
-            &qh,
-            surface,
-            Layer::Overlay,
-            Some("waytrans-hud-overlay"),
-            None,
-        );
-        layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM);
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.commit();
-
         let mut app = WaylandApp {
             registry_state: RegistryState::new(&globals),
             output_state: OutputState::new(&globals, &qh),
             _compositor_state: compositor_state,
             shm,
             _layer_shell: layer_shell,
-            layer,
+            layer: None,
             pool: None,
             pixmap: None,
             last_dirty_rect: None,
@@ -1330,13 +1324,46 @@ impl WaylandLayerOverlay {
             appearance: appearance.clone(),
         };
 
-        // Wait for initial configure so surface is immediately drawable
+        let _ = event_queue.roundtrip(&mut app);
+        let _ = event_queue.roundtrip(&mut app);
+
+        let target_output = output_name.and_then(|target| {
+            app.output_state.outputs().find(|wl_out| {
+                app.output_state
+                    .info(wl_out)
+                    .and_then(|info| info.name)
+                    .as_deref()
+                    == Some(target)
+            })
+        });
+
+        let surface = app._compositor_state.create_surface(&qh);
+        if let Ok(empty_region) = Region::new(&app._compositor_state) {
+            surface.set_input_region(Some(empty_region.wl_region()));
+        }
+
+        let layer = app._layer_shell.create_layer_surface(
+            &qh,
+            surface,
+            Layer::Overlay,
+            Some("waytrans-hud-overlay"),
+            target_output.as_ref(),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+        app.layer = Some(layer);
+
         for _ in 0..8 {
             let _ = event_queue.roundtrip(&mut app);
             if app.configured {
                 break;
             }
         }
+
+        let resolved_w = app.width as i32;
+        let resolved_h = app.height as i32;
 
         let (tx, rx): (Sender<OverlayCmd>, Receiver<OverlayCmd>) = mpsc::channel();
         let worker = thread::spawn(move || loop {
@@ -1373,8 +1400,8 @@ impl WaylandLayerOverlay {
 
         Ok(Self {
             tx,
-            mon_w: mon_w as i32,
-            mon_h: mon_h as i32,
+            mon_w: resolved_w,
+            mon_h: resolved_h,
             font_system: FontSystem::new(),
             appearance,
             worker: Some(worker),

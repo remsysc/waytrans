@@ -28,8 +28,8 @@ use waytrans_ocr::{
 #[cfg(target_os = "linux")]
 use waytrans_wayland::{
     check_slurp_dependency, copy_to_clipboard, get_active_monitor_geometry,
-    get_open_window_identities, notify_fallback, select_region_slurp, CaptureBackendPreference,
-    GrimCapture, WaylandCapture, WaylandLayerOverlay,
+    get_monitor_for_point, get_open_window_identities, notify_fallback, select_region_slurp,
+    CaptureBackendPreference, GrimCapture, WaylandCapture, WaylandLayerOverlay,
 };
 
 #[cfg(target_os = "windows")]
@@ -697,7 +697,7 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     };
 
-    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+    let (mut mon_x, mut mon_y, mut mon_w, mut mon_h) = get_active_monitor_geometry();
     let (scan_x, scan_y, scan_w, scan_h) = if use_fullscreen {
         match args.zone {
             CliZone::Bottom => {
@@ -714,6 +714,14 @@ fn run_live_loop(args: &Args) -> i32 {
                     notify_fallback("Live Mode", "Selected region was too small.", "waytrans");
                     let _ = fs::remove_file(&pid_path);
                     return 0;
+                }
+                if let Some(mon) =
+                    get_monitor_for_point(rx + (rw / 2) as i32, ry + (rh / 2) as i32)
+                {
+                    mon_x = mon.x;
+                    mon_y = mon.y;
+                    mon_w = mon.width;
+                    mon_h = mon.height;
                 }
                 (rx, ry, rw, rh)
             }
@@ -755,13 +763,21 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     };
     let capture_backend_name = capture.backend_name();
+    let (_, _, active_scan_w, active_scan_h) = capture.scan_geometry();
+    let (_, _, overlay_mon_w, overlay_mon_h) = capture.monitor_geometry();
+    let target_output = capture.monitor_name();
     info!(
         "Live capture backend: {} (captures_own_overlay={})",
         capture_backend_name,
         capture.captures_own_overlay()
     );
 
-    let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
+    let overlay = match WaylandLayerOverlay::new_for_output(
+        overlay_mon_w,
+        overlay_mon_h,
+        target_output.as_deref(),
+        appearance,
+    ) {
         Ok(o) => o,
         Err(e) => {
             notify_fallback("Overlay Error", &e.to_string(), "waytrans");
@@ -773,7 +789,7 @@ fn run_live_loop(args: &Args) -> i32 {
     notify_fallback(
         "Game HUD Mode Active",
         &format!(
-            "🎮 Monitoring ({scan_w}x{scan_h}) [{engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
+            "🎮 Monitoring ({active_scan_w}x{active_scan_h}) [{engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
         ),
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
@@ -878,7 +894,13 @@ fn run_oneshot(args: &Args) -> i32 {
         }
     };
     let (rx, ry, rw, rh) = region;
-    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+    let (mon_x, mon_y, mon_w, mon_h, mon_name) =
+        if let Some(mon) = get_monitor_for_point(rx + (rw / 2) as i32, ry + (rh / 2) as i32) {
+            (mon.x, mon.y, mon.width, mon.height, mon.name)
+        } else {
+            let (x, y, w, h) = get_active_monitor_geometry();
+            (x, y, w, h, None)
+        };
     let mut capture = GrimCapture::new(rx, ry, rw, rh, mon_x, mon_y, mon_w, mon_h);
     let frame = match capture.capture() {
         Ok(f) => f,
@@ -966,7 +988,9 @@ fn run_oneshot(args: &Args) -> i32 {
     }
     if !args.no_overlay {
         let appearance = resolve_overlay_appearance(args).unwrap_or_default();
-        if let Ok(mut overlay) = WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
+        if let Ok(mut overlay) =
+            WaylandLayerOverlay::new_for_output(mon_w, mon_h, mon_name.as_deref(), appearance)
+        {
             let scan_offset = (rx - mon_x, ry - mon_y);
             let mut items = build_oneshot_overlay_items(
                 &frame,
