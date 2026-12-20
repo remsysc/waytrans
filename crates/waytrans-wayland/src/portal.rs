@@ -24,9 +24,148 @@ use tracing::{debug, info, warn};
 use waytrans_core::{Frame, Result, ScreenCapture, WaytransError};
 
 use crate::capture::{
-    disambiguate_hypr_window_visually, get_monitor_for_point, match_hypr_window_for_stream,
-    query_hypr_monitors_info, query_hypr_windows_info,
+    disambiguate_hypr_window_visually, get_monitor_for_point, locate_region_with_grim,
+    match_hypr_window_for_stream, query_hypr_monitors_info, query_hypr_windows_info,
+    query_monitor_snapshot_targets, HyprMonitorInfo, HyprWindowInfo, MonitorSnapshotTarget,
+    OutputGeometry,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWindowGeometry {
+    pub window_rect: (i32, i32, u32, u32),
+    pub monitor_rect: Option<(i32, i32, u32, u32)>,
+    pub monitor_name: Option<String>,
+    pub tracked_hypr_address: Option<String>,
+}
+
+pub fn resolve_window_geometry_for_stream<F, G>(
+    stream_w: u32,
+    stream_h: u32,
+    portal_position: Option<(i32, i32)>,
+    portal_size: Option<(i32, i32)>,
+    clients: &[HyprWindowInfo],
+    monitors: &[HyprMonitorInfo],
+    tracked_hypr_address: Option<&str>,
+    disambiguate: F,
+    monitor_for_point: G,
+) -> Option<ResolvedWindowGeometry>
+where
+    F: FnOnce(&[HyprWindowInfo]) -> Option<HyprWindowInfo>,
+    G: FnOnce(i32, i32) -> Option<OutputGeometry>,
+{
+    if !clients.is_empty() {
+        let mut candidates = match_hypr_window_for_stream(
+            clients,
+            monitors,
+            stream_w,
+            stream_h,
+            tracked_hypr_address,
+        );
+        if candidates.is_empty() && tracked_hypr_address.is_some() {
+            candidates =
+                match_hypr_window_for_stream(clients, monitors, stream_w, stream_h, None);
+        }
+        let win = match candidates.len() {
+            0 => None,
+            1 => candidates.first().cloned(),
+            _ => disambiguate(&candidates).or_else(|| candidates.first().cloned()),
+        };
+        if let Some(win) = win {
+            let mon = monitors
+                .iter()
+                .find(|m| m.id == win.monitor_id)
+                .map(|m| ((m.x, m.y, m.logical_width, m.logical_height), m.name.clone()))
+                .or_else(|| {
+                    monitor_for_point(
+                        win.x.saturating_add((win.width / 2) as i32),
+                        win.y.saturating_add((win.height / 2) as i32),
+                    )
+                    .map(|m| ((m.x, m.y, m.width, m.height), m.name))
+                });
+            return Some(ResolvedWindowGeometry {
+                window_rect: (win.x, win.y, win.width, win.height),
+                monitor_rect: mon.as_ref().map(|v| v.0),
+                monitor_name: mon.and_then(|v| v.1),
+                tracked_hypr_address: Some(win.address),
+            });
+        }
+    }
+    let (px, py) = portal_position.filter(|p| clients.is_empty() || *p != (0, 0))?;
+    let (ww, wh) = portal_size
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map(|(w, h)| (w as u32, h as u32))
+        .unwrap_or((stream_w, stream_h));
+    let mon = monitor_for_point(
+        px.saturating_add((ww / 2) as i32),
+        py.saturating_add((wh / 2) as i32),
+    );
+    Some(ResolvedWindowGeometry {
+        window_rect: (px, py, ww, wh),
+        monitor_rect: mon.as_ref().map(|m| (m.x, m.y, m.width, m.height)),
+        monitor_name: mon.and_then(|m| m.name),
+        tracked_hypr_address: None,
+    })
+}
+
+pub fn resolve_virtual_geometry_for_stream<F, G>(
+    stream_w: u32,
+    stream_h: u32,
+    portal_position: Option<(i32, i32)>,
+    portal_size: Option<(i32, i32)>,
+    monitors: &[MonitorSnapshotTarget],
+    locate_visually: F,
+    monitor_for_point: G,
+) -> Option<ResolvedWindowGeometry>
+where
+    F: FnOnce(
+        &[MonitorSnapshotTarget],
+    ) -> Option<((i32, i32, u32, u32), (i32, i32, u32, u32), Option<String>)>,
+    G: FnOnce(i32, i32) -> Option<OutputGeometry>,
+{
+    if let Some((px, py)) = portal_position.filter(|p| *p != (0, 0)) {
+        let (ww, wh) = portal_size
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .map(|(w, h)| (w as u32, h as u32))
+            .unwrap_or((stream_w, stream_h));
+        let mon = monitor_for_point(
+            px.saturating_add((ww / 2) as i32),
+            py.saturating_add((wh / 2) as i32),
+        );
+        return Some(ResolvedWindowGeometry {
+            window_rect: (px, py, ww, wh),
+            monitor_rect: mon.as_ref().map(|m| (m.x, m.y, m.width, m.height)),
+            monitor_name: mon.and_then(|m| m.name),
+            tracked_hypr_address: None,
+        });
+    }
+    if let Some((region_rect, mon_rect, mon_name)) = locate_visually(monitors) {
+        return Some(ResolvedWindowGeometry {
+            window_rect: region_rect,
+            monitor_rect: Some(mon_rect),
+            monitor_name: mon_name,
+            tracked_hypr_address: None,
+        });
+    }
+    let mut matching_monitors = monitors.iter().filter(|m| {
+        let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+        let logical_match =
+            m.logical_width.abs_diff(stream_w) <= 2 && m.logical_height.abs_diff(stream_h) <= 2;
+        let scaled_w = (m.logical_width as f64 * scale).round().max(1.0) as u32;
+        let scaled_h = (m.logical_height as f64 * scale).round().max(1.0) as u32;
+        let scaled_match = scaled_w.abs_diff(stream_w) <= 2 && scaled_h.abs_diff(stream_h) <= 2;
+        logical_match || scaled_match
+    });
+    if let (Some(mon), None) = (matching_monitors.next(), matching_monitors.next()) {
+        let mon_rect = (mon.x, mon.y, mon.logical_width, mon.logical_height);
+        return Some(ResolvedWindowGeometry {
+            window_rect: mon_rect,
+            monitor_rect: Some(mon_rect),
+            monitor_name: mon.name.clone(),
+            tracked_hypr_address: None,
+        });
+    }
+    None
+}
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -170,7 +309,7 @@ pub fn resolve_portal_crop_and_geometry(
     window_rect: Option<(i32, i32, u32, u32)>,
     window_mon_rect: Option<(i32, i32, u32, u32)>,
 ) -> PortalCropPlan {
-    if source_type == Some(SourceType::WINDOW) {
+    if matches!(source_type, Some(SourceType::WINDOW | SourceType::VIRTUAL)) {
         if let Some(win_rect) = window_rect.filter(|r| r.2 > 0 && r.3 > 0) {
             let effective_mon = window_mon_rect.unwrap_or(initial_mon);
             let effective_scan = if requested_scan == initial_mon {
@@ -207,7 +346,7 @@ pub fn compute_source_crop(
     mon_rect: (i32, i32, u32, u32),
 ) -> (CropRect, Option<(u32, u32)>) {
     let covers_full_monitor = stream_w >= mon_rect.2 && stream_h >= mon_rect.3;
-    if source_type == Some(SourceType::WINDOW) && !covers_full_monitor {
+    if matches!(source_type, Some(SourceType::WINDOW | SourceType::VIRTUAL)) && !covers_full_monitor {
         let crop = CropRect {
             x: 0,
             y: 0,
@@ -649,41 +788,17 @@ fn run_pipewire_loop(
                         .map(|t| t.elapsed() >= Duration::from_millis(250))
                         .unwrap_or(true);
                     if size_changed || refresh_due {
-                        if let Some((px, py)) = user_data.portal_position {
-                            let (ww, wh) = match user_data.portal_size {
-                                Some((sw, sh)) if sw > 0 && sh > 0 => (sw as u32, sh as u32),
-                                _ => (size.width, size.height),
-                            };
-                            user_data.resolved_window = Some((px, py, ww, wh));
-                            let cx = px.saturating_add((ww / 2) as i32);
-                            let cy = py.saturating_add((wh / 2) as i32);
-                            if let Some(mon) = get_monitor_for_point(cx, cy) {
-                                user_data.resolved_mon = Some((mon.x, mon.y, mon.width, mon.height));
-                                user_data.resolved_mon_name = mon.name;
-                            }
-                        } else {
-                            let monitors = query_hypr_monitors_info();
-                            let clients = query_hypr_windows_info();
-                            let mut candidates = match_hypr_window_for_stream(
-                                &clients,
-                                &monitors,
-                                size.width,
-                                size.height,
-                                user_data.tracked_hypr_address.as_deref(),
-                            );
-                            if candidates.is_empty() && user_data.tracked_hypr_address.is_some() {
-                                user_data.tracked_hypr_address = None;
-                                candidates = match_hypr_window_for_stream(
-                                    &clients,
-                                    &monitors,
-                                    size.width,
-                                    size.height,
-                                    None,
-                                );
-                            }
-                            let selected = if candidates.len() == 1 {
-                                Some(candidates[0].clone())
-                            } else if candidates.len() > 1 {
+                        let monitors = query_hypr_monitors_info();
+                        let clients = query_hypr_windows_info();
+                        let resolved = resolve_window_geometry_for_stream(
+                            size.width,
+                            size.height,
+                            user_data.portal_position,
+                            user_data.portal_size,
+                            &clients,
+                            &monitors,
+                            user_data.tracked_hypr_address.as_deref(),
+                            |candidates| {
                                 let uncropped = CropRect {
                                     x: 0,
                                     y: 0,
@@ -702,47 +817,90 @@ fn run_pipewire_loop(
                                 .ok()
                                 .and_then(|stream_frame| {
                                     disambiguate_hypr_window_visually(
-                                        &candidates,
+                                        candidates,
                                         &monitors,
                                         &stream_frame,
                                     )
                                 })
-                                .or_else(|| candidates.first().cloned())
-                            } else {
-                                None
-                            };
-                            if let Some(win) = selected {
-                                user_data.tracked_hypr_address = Some(win.address);
-                                user_data.resolved_window =
-                                    Some((win.x, win.y, win.width, win.height));
-                                if let Some(mon) = monitors.iter().find(|m| m.id == win.monitor_id)
-                                {
-                                    user_data.resolved_mon = Some((
-                                        mon.x,
-                                        mon.y,
-                                        mon.logical_width,
-                                        mon.logical_height,
-                                    ));
-                                    user_data.resolved_mon_name = mon.name.clone();
-                                } else {
-                                    let cx = win.x.saturating_add((win.width / 2) as i32);
-                                    let cy = win.y.saturating_add((win.height / 2) as i32);
-                                    if let Some(mon) = get_monitor_for_point(cx, cy) {
-                                        user_data.resolved_mon =
-                                            Some((mon.x, mon.y, mon.width, mon.height));
-                                        user_data.resolved_mon_name = mon.name;
-                                    }
-                                }
-                                user_data.warned_missing_window_geom = false;
-                            } else {
-                                user_data.resolved_window = None;
-                                if !user_data.warned_missing_window_geom {
-                                    warn!(
-                                        "Could not resolve window geometry for PipeWire stream {}x{}; using initial scan rect {:?}",
-                                        size.width, size.height, user_data.scan_rect
-                                    );
-                                    user_data.warned_missing_window_geom = true;
-                                }
+                            },
+                            get_monitor_for_point,
+                        );
+                        if let Some(resolved) = resolved {
+                            user_data.tracked_hypr_address = resolved.tracked_hypr_address;
+                            user_data.resolved_window = Some(resolved.window_rect);
+                            if resolved.monitor_rect.is_some() {
+                                user_data.resolved_mon = resolved.monitor_rect;
+                                user_data.resolved_mon_name = resolved.monitor_name;
+                            }
+                            user_data.warned_missing_window_geom = false;
+                        } else {
+                            user_data.tracked_hypr_address = None;
+                            user_data.resolved_window = None;
+                            if !user_data.warned_missing_window_geom {
+                                warn!(
+                                    "Could not resolve window geometry for PipeWire stream {}x{}; using initial scan rect {:?}",
+                                    size.width, size.height, user_data.scan_rect
+                                );
+                                user_data.warned_missing_window_geom = true;
+                            }
+                        }
+                        user_data.last_geom_refresh = Some(Instant::now());
+                        user_data.last_stream_size = (size.width, size.height);
+                    }
+                } else if user_data.source_type == Some(SourceType::VIRTUAL) {
+                    let size_changed = (size.width, size.height) != user_data.last_stream_size;
+                    let refresh_due = user_data
+                        .last_geom_refresh
+                        .map(|t| t.elapsed() >= Duration::from_millis(250))
+                        .unwrap_or(true);
+                    if size_changed || (user_data.resolved_window.is_none() && refresh_due) {
+                        let monitors = query_monitor_snapshot_targets();
+                        let resolved = resolve_virtual_geometry_for_stream(
+                            size.width,
+                            size.height,
+                            user_data.portal_position,
+                            user_data.portal_size,
+                            &monitors,
+                            |targets| {
+                                let uncropped = CropRect {
+                                    x: 0,
+                                    y: 0,
+                                    width: size.width,
+                                    height: size.height,
+                                };
+                                convert_and_crop_to_rgb24(
+                                    raw_frame_bytes,
+                                    size.width,
+                                    size.height,
+                                    stride,
+                                    pixel_format,
+                                    uncropped,
+                                    None,
+                                )
+                                .ok()
+                                .and_then(|stream_frame| {
+                                    locate_region_with_grim(targets, &stream_frame)
+                                })
+                            },
+                            get_monitor_for_point,
+                        );
+                        if let Some(resolved) = resolved {
+                            user_data.tracked_hypr_address = None;
+                            user_data.resolved_window = Some(resolved.window_rect);
+                            if resolved.monitor_rect.is_some() {
+                                user_data.resolved_mon = resolved.monitor_rect;
+                                user_data.resolved_mon_name = resolved.monitor_name;
+                            }
+                            user_data.warned_missing_window_geom = false;
+                        } else {
+                            user_data.tracked_hypr_address = None;
+                            user_data.resolved_window = None;
+                            if !user_data.warned_missing_window_geom {
+                                warn!(
+                                    "Could not resolve virtual region geometry for PipeWire stream {}x{}; using initial scan rect {:?}",
+                                    size.width, size.height, user_data.scan_rect
+                                );
+                                user_data.warned_missing_window_geom = true;
                             }
                         }
                         user_data.last_geom_refresh = Some(Instant::now());
@@ -995,8 +1153,8 @@ impl PipeWirePortalCapture {
             )
         };
         info!(
-            "PipeWire portal capture connected (node={}, source_type={:?}, scan={:?}, mon={:?}, output={:?}, captures_own_overlay={})",
-            node_id, source_type, eff_scan, eff_mon, eff_mon_name, captures_own_overlay
+            "PipeWire portal capture connected (node={}, source_type={:?}, portal_pos={:?}, portal_size={:?}, scan={:?}, mon={:?}, output={:?}, captures_own_overlay={})",
+            node_id, source_type, portal_position, portal_size, eff_scan, eff_mon, eff_mon_name, captures_own_overlay
         );
         Ok(capture)
     }
@@ -1506,5 +1664,274 @@ mod tests {
             }
         );
         assert_eq!(clipped.target_size, Some((980, 600)));
+    }
+
+    #[test]
+    fn hyprland_window_geometry_overrides_dummy_zero_portal_position() {
+        let monitors = vec![HyprMonitorInfo {
+            id: 0,
+            name: Some("DP-2".into()),
+            x: 0,
+            y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale: 1.0,
+            focused: true,
+            active_workspace_id: Some(4),
+        }];
+        let clients = vec![HyprWindowInfo {
+            address: "0x5576dbab7840".into(),
+            x: 282,
+            y: 142,
+            width: 1356,
+            height: 836,
+            monitor_id: 0,
+            workspace_id: Some(4),
+            mapped: true,
+            hidden: false,
+            focus_history_id: 3,
+            fullscreen: 0,
+        }];
+
+        let resolved = resolve_window_geometry_for_stream(
+            1356,
+            836,
+            Some((0, 0)),
+            Some((1356, 836)),
+            &clients,
+            &monitors,
+            None,
+            |_| None,
+            |_, _| None,
+        )
+        .expect("should resolve Hyprland window geometry despite portal_position=(0,0)");
+        assert_eq!(resolved.window_rect, (282, 142, 1356, 836));
+        assert_eq!(resolved.monitor_rect, Some((0, 0, 1920, 1080)));
+        assert_eq!(resolved.monitor_name.as_deref(), Some("DP-2"));
+        assert_eq!(
+            resolved.tracked_hypr_address.as_deref(),
+            Some("0x5576dbab7840")
+        );
+
+        let moved_clients = vec![HyprWindowInfo {
+            x: 400,
+            y: 200,
+            ..clients[0].clone()
+        }];
+        let moved = resolve_window_geometry_for_stream(
+            1356,
+            836,
+            Some((0, 0)),
+            Some((1356, 836)),
+            &moved_clients,
+            &monitors,
+            resolved.tracked_hypr_address.as_deref(),
+            |_| None,
+            |_, _| None,
+        )
+        .expect("should track moved window despite static portal_position=(0,0)");
+        assert_eq!(moved.window_rect, (400, 200, 1356, 836));
+    }
+
+    #[test]
+    fn non_hyprland_compositor_falls_back_to_portal_position() {
+        let resolved = resolve_window_geometry_for_stream(
+            1280,
+            720,
+            Some((120, 80)),
+            Some((1280, 720)),
+            &[],
+            &[],
+            None,
+            |_| None,
+            |x, y| {
+                assert_eq!((x, y), (760, 440));
+                Some(OutputGeometry {
+                    name: Some("DP-1".into()),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                })
+            },
+        )
+        .expect("should fall back to portal position when no Hyprland clients exist");
+        assert_eq!(resolved.window_rect, (120, 80, 1280, 720));
+        assert_eq!(resolved.monitor_rect, Some((0, 0, 1920, 1080)));
+        assert_eq!(resolved.monitor_name.as_deref(), Some("DP-1"));
+        assert_eq!(resolved.tracked_hypr_address, None);
+    }
+
+    #[test]
+    fn hyprland_unmatched_stream_ignores_dummy_zero_portal_position() {
+        let monitors = vec![HyprMonitorInfo {
+            id: 0,
+            name: Some("DP-2".into()),
+            x: 0,
+            y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale: 1.0,
+            focused: true,
+            active_workspace_id: Some(4),
+        }];
+        let clients = vec![HyprWindowInfo {
+            address: "0x1".into(),
+            x: 32,
+            y: 72,
+            width: 532,
+            height: 976,
+            monitor_id: 0,
+            workspace_id: Some(4),
+            mapped: true,
+            hidden: false,
+            focus_history_id: 0,
+            fullscreen: 0,
+        }];
+
+        let resolved = resolve_window_geometry_for_stream(
+            1356,
+            836,
+            Some((0, 0)),
+            Some((1356, 836)),
+            &clients,
+            &monitors,
+            None,
+            |_| None,
+            |_, _| None,
+        );
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn resolve_virtual_geometry_uses_visual_localization_for_zero_portal_position() {
+        let monitors = vec![MonitorSnapshotTarget {
+            name: Some("DP-2".into()),
+            x: 0,
+            y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale: 1.0,
+            focused: true,
+        }];
+        let mut called = false;
+        let resolved = resolve_virtual_geometry_for_stream(
+            1317,
+            489,
+            Some((0, 0)),
+            Some((1317, 489)),
+            &monitors,
+            |_| {
+                called = true;
+                Some((
+                    (288, 457, 1317, 489),
+                    (0, 0, 1920, 1080),
+                    Some("DP-2".into()),
+                ))
+            },
+            |_, _| None,
+        )
+        .expect("should resolve virtual geometry via visual localization");
+        assert!(called);
+        assert_eq!(resolved.window_rect, (288, 457, 1317, 489));
+        assert_eq!(resolved.monitor_rect, Some((0, 0, 1920, 1080)));
+        assert_eq!(resolved.monitor_name.as_deref(), Some("DP-2"));
+        assert_eq!(resolved.tracked_hypr_address, None);
+    }
+
+    #[test]
+    fn resolve_virtual_geometry_uses_nonzero_portal_position_without_visual_lookup() {
+        let monitors = vec![MonitorSnapshotTarget {
+            name: Some("DP-2".into()),
+            x: 0,
+            y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale: 1.0,
+            focused: true,
+        }];
+        let mut visual_called = false;
+        let resolved = resolve_virtual_geometry_for_stream(
+            800,
+            400,
+            Some((200, 300)),
+            Some((800, 400)),
+            &monitors,
+            |_| {
+                visual_called = true;
+                None
+            },
+            |x, y| {
+                assert_eq!((x, y), (600, 500));
+                Some(OutputGeometry {
+                    name: Some("DP-2".into()),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                })
+            },
+        )
+        .expect("should use non-zero portal position");
+        assert!(!visual_called);
+        assert_eq!(resolved.window_rect, (200, 300, 800, 400));
+        assert_eq!(resolved.monitor_rect, Some((0, 0, 1920, 1080)));
+        assert_eq!(resolved.monitor_name.as_deref(), Some("DP-2"));
+        assert_eq!(resolved.tracked_hypr_address, None);
+    }
+
+    #[test]
+    fn resolves_virtual_region_geometry_on_primary_monitor() {
+        let mon = (0, 0, 1920u32, 1080u32);
+        let region = (288, 457, 1317u32, 489u32);
+        let plan = resolve_portal_crop_and_geometry(
+            Some(SourceType::VIRTUAL),
+            1317,
+            489,
+            mon,
+            mon,
+            Some(region),
+            Some(mon),
+        );
+        assert_eq!(plan.effective_scan, (288, 457, 1317, 489));
+        assert_eq!(plan.target_size, Some((1317, 489)));
+        assert_eq!(
+            plan.crop,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 1317,
+                height: 489
+            }
+        );
+        assert_eq!(plan.effective_mon, mon);
+    }
+
+    #[test]
+    fn resolves_virtual_region_geometry_on_secondary_monitor() {
+        let primary_mon = (0, 0, 1920u32, 1080u32);
+        let secondary_mon = (1920, 0, 1920u32, 1080u32);
+        let region = (2120, 300, 800u32, 400u32);
+        let plan = resolve_portal_crop_and_geometry(
+            Some(SourceType::VIRTUAL),
+            800,
+            400,
+            primary_mon,
+            primary_mon,
+            Some(region),
+            Some(secondary_mon),
+        );
+        assert_eq!(plan.effective_scan, (2120, 300, 800, 400));
+        assert_eq!(plan.target_size, Some((800, 400)));
+        assert_eq!(
+            plan.crop,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 400
+            }
+        );
+        assert_eq!(plan.effective_mon, secondary_mon);
     }
 }

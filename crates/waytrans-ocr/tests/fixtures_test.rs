@@ -221,6 +221,12 @@ fn real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay() 
         choices_img.into_raw(),
     );
     let room_img = image::open(&room_path).expect("open room png").to_rgb8();
+    let room_img = image::imageops::resize(
+        &room_img,
+        choices_frame.width,
+        choices_frame.height,
+        image::imageops::FilterType::Triangle,
+    );
     let room_frame = Frame::new(room_img.width(), room_img.height(), room_img.into_raw());
 
     let shared = Arc::new(Mutex::new(FixtureCompositor {

@@ -472,6 +472,335 @@ pub fn match_hypr_window_for_stream(
     Vec::new()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocatedSubframe {
+    pub x: u32,
+    pub y: u32,
+    pub mad: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorSnapshotTarget {
+    pub name: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub scale: f64,
+    pub focused: bool,
+}
+
+pub fn query_monitor_snapshot_targets() -> Vec<MonitorSnapshotTarget> {
+    let hypr_monitors = query_hypr_monitors_info();
+    if !hypr_monitors.is_empty() {
+        return hypr_monitors
+            .into_iter()
+            .map(|m| MonitorSnapshotTarget {
+                name: m.name,
+                x: m.x,
+                y: m.y,
+                logical_width: m.logical_width,
+                logical_height: m.logical_height,
+                scale: m.scale,
+                focused: m.focused,
+            })
+            .collect();
+    }
+    query_wayland_outputs()
+        .into_iter()
+        .map(|o| MonitorSnapshotTarget {
+            name: o.name,
+            x: o.x,
+            y: o.y,
+            logical_width: o.width,
+            logical_height: o.height,
+            scale: 1.0,
+            focused: false,
+        })
+        .collect()
+}
+
+fn sample_patch_sad(monitor: &Frame, region: &Frame, ox: u32, oy: u32, grid: u32) -> (u64, u64) {
+    let gx_count = grid.min(region.width).max(1);
+    let gy_count = grid.min(region.height).max(1);
+    let mon_w = monitor.width as usize;
+    let reg_w = region.width as usize;
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for gy in 0..gy_count {
+        let ry = ((gy as u64 * region.height as u64) / gy_count as u64) as usize;
+        let my = oy as usize + ry;
+        let mon_row = my * mon_w;
+        let reg_row = ry * reg_w;
+        for gx in 0..gx_count {
+            let rx = ((gx as u64 * region.width as u64) / gx_count as u64) as usize;
+            let mi = (mon_row + ox as usize + rx) * 3;
+            let ri = (reg_row + rx) * 3;
+            sum += monitor.rgb[mi].abs_diff(region.rgb[ri]) as u64;
+            sum += monitor.rgb[mi + 1].abs_diff(region.rgb[ri + 1]) as u64;
+            sum += monitor.rgb[mi + 2].abs_diff(region.rgb[ri + 2]) as u64;
+            count += 3;
+        }
+    }
+    (sum, count.max(1))
+}
+
+fn sample_patch_mad(monitor: &Frame, region: &Frame, ox: u32, oy: u32, grid: u32) -> u32 {
+    let (sum, count) = sample_patch_sad(monitor, region, ox, oy, grid);
+    (sum / count) as u32
+}
+
+fn downsample_box_average(frame: &Frame, factor: u32) -> Frame {
+    let out_w = (frame.width / factor).max(1);
+    let out_h = (frame.height / factor).max(1);
+    let f = factor as usize;
+    let src_w = frame.width as usize;
+    let area = (f * f) as u64;
+    let mut rgb = vec![0u8; (out_w as usize) * (out_h as usize) * 3];
+    for oy in 0..out_h as usize {
+        let sy_base = oy * f;
+        for ox in 0..out_w as usize {
+            let sx_base = ox * f;
+            let mut r = 0u64;
+            let mut g = 0u64;
+            let mut b = 0u64;
+            for dy in 0..f {
+                let row = (sy_base + dy) * src_w;
+                for dx in 0..f {
+                    let i = (row + sx_base + dx) * 3;
+                    r += frame.rgb[i] as u64;
+                    g += frame.rgb[i + 1] as u64;
+                    b += frame.rgb[i + 2] as u64;
+                }
+            }
+            let di = (oy * out_w as usize + ox) * 3;
+            rgb[di] = (r / area) as u8;
+            rgb[di + 1] = (g / area) as u8;
+            rgb[di + 2] = (b / area) as u8;
+        }
+    }
+    Frame::new(out_w, out_h, rgb)
+}
+
+fn scale_frame_nearest(frame: &Frame, target_w: u32, target_h: u32) -> Frame {
+    let src_w = frame.width as usize;
+    let mut rgb = vec![0u8; (target_w as usize) * (target_h as usize) * 3];
+    for dy in 0..target_h {
+        let sy = ((dy as u64 * frame.height as u64) / target_h as u64) as usize;
+        let src_row = sy * src_w;
+        for dx in 0..target_w {
+            let sx = ((dx as u64 * frame.width as u64) / target_w as u64) as usize;
+            let si = (src_row + sx) * 3;
+            let di = (dy as usize * target_w as usize + dx as usize) * 3;
+            rgb[di] = frame.rgb[si];
+            rgb[di + 1] = frame.rgb[si + 1];
+            rgb[di + 2] = frame.rgb[si + 2];
+        }
+    }
+    Frame::new(target_w, target_h, rgb)
+}
+
+pub fn locate_subframe_in_frame(monitor: &Frame, region: &Frame) -> Option<LocatedSubframe> {
+    if monitor.width == 0 || monitor.height == 0 || region.width == 0 || region.height == 0 {
+        return None;
+    }
+    if region.width > monitor.width || region.height > monitor.height {
+        return None;
+    }
+    let mon_expected = (monitor.width as usize) * (monitor.height as usize) * 3;
+    let reg_expected = (region.width as usize) * (region.height as usize) * 3;
+    if monitor.rgb.len() < mon_expected || region.rgb.len() < reg_expected {
+        return None;
+    }
+    if region.width == monitor.width && region.height == monitor.height {
+        return Some(LocatedSubframe {
+            x: 0,
+            y: 0,
+            mad: sample_patch_mad(monitor, region, 0, 0, 24),
+        });
+    }
+
+    let max_x = monitor.width - region.width;
+    let max_y = monitor.height - region.height;
+    let d = if region.width >= 64 && region.height >= 64 {
+        8u32
+    } else if region.width >= 24 && region.height >= 24 {
+        4u32
+    } else {
+        1u32
+    };
+
+    if d > 1 {
+        let d_mon = downsample_box_average(monitor, d);
+        let d_reg = downsample_box_average(region, d);
+        let d_max_x = d_mon.width.saturating_sub(d_reg.width);
+        let d_max_y = d_mon.height.saturating_sub(d_reg.height);
+
+        let mut coarse: Vec<(u64, u32, u32)> = Vec::new();
+        for cy in 0..=d_max_y {
+            for cx in 0..=d_max_x {
+                let (sad, _) = sample_patch_sad(&d_mon, &d_reg, cx, cy, 16);
+                coarse.push((sad, cx, cy));
+            }
+        }
+        coarse.sort_by_key(|entry| entry.0);
+
+        let mut kept_coarse: Vec<(u32, u32)> = Vec::with_capacity(8);
+        for &(_sad, cx, cy) in &coarse {
+            let far_enough = kept_coarse
+                .iter()
+                .all(|&(kx, ky)| cx.abs_diff(kx).max(cy.abs_diff(ky)) >= 2);
+            if far_enough {
+                kept_coarse.push((cx, cy));
+                if kept_coarse.len() == 8 {
+                    break;
+                }
+            }
+        }
+
+        let mut pass1: Vec<(u64, u32, u32)> = Vec::new();
+        for (cx, cy) in kept_coarse {
+            let x_start = cx.saturating_mul(d).saturating_sub(d).min(max_x);
+            let x_end = cx.saturating_mul(d).saturating_add(d).min(max_x);
+            let y_start = cy.saturating_mul(d).saturating_sub(d).min(max_y);
+            let y_end = cy.saturating_mul(d).saturating_add(d).min(max_y);
+            let mut oy = y_start;
+            loop {
+                let mut ox = x_start;
+                loop {
+                    let (sad, _) = sample_patch_sad(monitor, region, ox, oy, 20);
+                    pass1.push((sad, ox, oy));
+                    if ox == x_end {
+                        break;
+                    }
+                    ox = ox.saturating_add(2).min(x_end);
+                }
+                if oy == y_end {
+                    break;
+                }
+                oy = oy.saturating_add(2).min(y_end);
+            }
+        }
+        pass1.sort_by_key(|entry| entry.0);
+
+        let mut kept_pass1: Vec<(u32, u32)> = Vec::with_capacity(3);
+        for &(_sad, ox, oy) in &pass1 {
+            if !kept_pass1.contains(&(ox, oy)) {
+                kept_pass1.push((ox, oy));
+                if kept_pass1.len() == 3 {
+                    break;
+                }
+            }
+        }
+
+        let mut best: Option<(u64, u64, u32, u32)> = None;
+        for (bx, by) in kept_pass1 {
+            let x_start = bx.saturating_sub(3);
+            let x_end = bx.saturating_add(3).min(max_x);
+            let y_start = by.saturating_sub(3);
+            let y_end = by.saturating_add(3).min(max_y);
+            for oy in y_start..=y_end {
+                for ox in x_start..=x_end {
+                    let (sad, count) = sample_patch_sad(monitor, region, ox, oy, 24);
+                    if best.map(|b| sad < b.0).unwrap_or(true) {
+                        best = Some((sad, count, ox, oy));
+                    }
+                }
+            }
+        }
+        return best.map(|(sad, count, x, y)| LocatedSubframe {
+            x,
+            y,
+            mad: (sad / count) as u32,
+        });
+    }
+
+    let mut best: Option<(u64, u64, u32, u32)> = None;
+    for oy in 0..=max_y {
+        for ox in 0..=max_x {
+            let (sad, count) = sample_patch_sad(monitor, region, ox, oy, 16);
+            if best.map(|b| sad < b.0).unwrap_or(true) {
+                best = Some((sad, count, ox, oy));
+            }
+        }
+    }
+    best.map(|(sad, count, x, y)| LocatedSubframe {
+        x,
+        y,
+        mad: (sad / count) as u32,
+    })
+}
+
+pub fn locate_region_with_grim(
+    monitors: &[MonitorSnapshotTarget],
+    stream_frame: &Frame,
+) -> Option<((i32, i32, u32, u32), (i32, i32, u32, u32), Option<String>)> {
+    if !which_exists("grim")
+        || monitors.is_empty()
+        || stream_frame.width == 0
+        || stream_frame.height == 0
+    {
+        return None;
+    }
+    let mut ordered: Vec<&MonitorSnapshotTarget> = monitors.iter().collect();
+    ordered.sort_by_key(|m| !m.focused);
+
+    let mut best: Option<(u32, &MonitorSnapshotTarget, LocatedSubframe, u32, u32)> = None;
+    for mon in ordered {
+        let scale = if mon.scale > 0.0 { mon.scale } else { 1.0 };
+        let logical_w = (stream_frame.width as f64 / scale).round().max(1.0) as u32;
+        let logical_h = (stream_frame.height as f64 / scale).round().max(1.0) as u32;
+        if logical_w > mon.logical_width || logical_h > mon.logical_height {
+            continue;
+        }
+        let geom = format!("{},{} {}x{}", mon.x, mon.y, mon.logical_width, mon.logical_height);
+        let Ok(out) = Command::new("grim")
+            .args(["-s", "1", "-t", "ppm", "-g", &geom, "-"])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let Ok(mon_frame) = parse_ppm_p6(&out.stdout) else {
+            continue;
+        };
+        let scaled_region;
+        let region_frame = if (stream_frame.width, stream_frame.height) != (logical_w, logical_h) {
+            scaled_region = scale_frame_nearest(stream_frame, logical_w, logical_h);
+            &scaled_region
+        } else {
+            stream_frame
+        };
+        let Some(loc) = locate_subframe_in_frame(&mon_frame, region_frame) else {
+            continue;
+        };
+        if best.as_ref().map(|b| loc.mad < b.0).unwrap_or(true) {
+            best = Some((loc.mad, mon, loc, logical_w, logical_h));
+        }
+        if mon.focused && loc.mad <= 8 {
+            break;
+        }
+    }
+
+    let (best_mad, mon, loc, logical_w, logical_h) = best?;
+    if best_mad <= 25 {
+        Some((
+            (
+                mon.x + loc.x as i32,
+                mon.y + loc.y as i32,
+                logical_w,
+                logical_h,
+            ),
+            (mon.x, mon.y, mon.logical_width, mon.logical_height),
+            mon.name.clone(),
+        ))
+    } else {
+        None
+    }
+}
+
 pub fn frame_thumbnail_mad(a: &Frame, b: &Frame) -> u32 {
     if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
         return u32::MAX;
@@ -1253,5 +1582,76 @@ mod tests {
         assert_eq!(parsed[1].address, "0xpersona4");
         assert_eq!(parsed[1].workspace_id, Some(4));
         assert_eq!((parsed[1].x, parsed[1].y, parsed[1].width, parsed[1].height), (282, 142, 1356, 836));
+    }
+
+    fn make_textured_frame(width: u32, height: u32) -> Frame {
+        let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
+        for y in 0..height {
+            let fy = y as f64;
+            for x in 0..width {
+                let fx = x as f64;
+                let r = (128.0
+                    + 60.0 * (fx * 0.011 + fy * 0.004).sin()
+                    + 40.0 * (fx * 0.037).cos()
+                    + 25.0 * (fy * 0.053).sin())
+                .clamp(0.0, 255.0) as u8;
+                let g = (128.0
+                    + 55.0 * (fy * 0.013 - fx * 0.006).cos()
+                    + 35.0 * ((fx + fy) * 0.029).sin()
+                    + 25.0 * ((fx - fy) * 0.047).cos())
+                .clamp(0.0, 255.0) as u8;
+                let b = (128.0
+                    + 65.0 * (fx * 0.009 - fy * 0.015).sin()
+                    + 35.0 * (fy * 0.041).cos()
+                    + 20.0 * ((fx * 0.061) + (fy * 0.019)).sin())
+                .clamp(0.0, 255.0) as u8;
+                let i = (y as usize * width as usize + x as usize) * 3;
+                rgb[i] = r;
+                rgb[i + 1] = g;
+                rgb[i + 2] = b;
+            }
+        }
+        Frame::new(width, height, rgb)
+    }
+
+    fn crop_frame(src: &Frame, x: u32, y: u32, w: u32, h: u32) -> Frame {
+        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+        for row in 0..h {
+            let src_start = ((y + row) as usize * src.width as usize + x as usize) * 3;
+            let dst_start = (row as usize * w as usize) * 3;
+            let len = w as usize * 3;
+            rgb[dst_start..dst_start + len].copy_from_slice(&src.rgb[src_start..src_start + len]);
+        }
+        Frame::new(w, h, rgb)
+    }
+
+    #[test]
+    fn locate_subframe_finds_exact_crop_in_textured_frame() {
+        let monitor = make_textured_frame(1920, 1080);
+        let region = crop_frame(&monitor, 288, 457, 1317, 489);
+        let located = locate_subframe_in_frame(&monitor, &region).unwrap();
+        assert_eq!((located.x, located.y), (288, 457));
+        assert_eq!(located.mad, 0);
+    }
+
+    #[test]
+    fn locate_subframe_finds_exact_crop_with_small_noise() {
+        let monitor = make_textured_frame(1920, 1080);
+        let mut region = crop_frame(&monitor, 288, 457, 1317, 489);
+        for (idx, val) in region.rgb.iter_mut().enumerate() {
+            let delta = (idx % 5) as i16 - 2;
+            *val = (*val as i16 + delta).clamp(0, 255) as u8;
+        }
+        let located = locate_subframe_in_frame(&monitor, &region).unwrap();
+        assert_eq!((located.x, located.y), (288, 457));
+        assert!(located.mad <= 3);
+    }
+
+    #[test]
+    fn locate_subframe_returns_origin_for_full_frame_match() {
+        let monitor = make_textured_frame(64, 48);
+        let located = locate_subframe_in_frame(&monitor, &monitor).unwrap();
+        assert_eq!((located.x, located.y), (0, 0));
+        assert_eq!(located.mad, 0);
     }
 }
