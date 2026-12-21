@@ -571,11 +571,14 @@ impl SelfCaptureGuard {
     pub fn record_render_committed(
         &mut self,
         has_subtitles: bool,
+        revealed_full: bool,
         now: Instant,
     ) {
         self.inplace_peek_backoff_secs = 0.0;
         self.last_intrusion_sig.clear();
-        self.pending_border_peek = false;
+        if revealed_full || !has_subtitles {
+            self.pending_border_peek = false;
+        }
         self.consecutive_reveal_timeouts = 0;
         if false || !has_subtitles {
             self.pending_eviction_peek = false;
@@ -612,6 +615,9 @@ impl SelfCaptureGuard {
         let mut flipped_during_render = false;
         if true {
             for s in sticky {
+                if s.miss_count > 0 {
+                    continue;
+                }
                 let border_rect = self.effective_border_rect(s.src_rect);
                 let post_border =
                     border_ring_signature(&post_frame, border_rect, 20, &self.active_mask_rects);
@@ -850,6 +856,7 @@ pub struct LiveSession<C, O, R> {
     worker: TranslationWorker,
     translator: Option<Arc<TranslatorService>>,
     config: LiveSessionConfig,
+    scan_w: u32,
     scan_h: u32,
     mon_w: u32,
     mon_h: u32,
@@ -894,7 +901,7 @@ where
         config: LiveSessionConfig,
         now: Instant,
     ) -> Self {
-        let (scan_x, scan_y, _scan_w, scan_h) = capture.scan_geometry();
+        let (scan_x, scan_y, scan_w, scan_h) = capture.scan_geometry();
         let (mon_x, mon_y, mon_w, mon_h) = capture.monitor_geometry();
         let scan_offset = (scan_x - mon_x, scan_y - mon_y);
         let self_capture_guard = capture
@@ -917,6 +924,7 @@ where
             worker,
             translator,
             config,
+            scan_w,
             scan_h,
             mon_w,
             mon_h,
@@ -1051,11 +1059,66 @@ where
             .update_subtitles(&mut restore_items, &[], self.scan_offset);
     }
 
+    fn sync_capture_geometry(&mut self) -> (bool, bool) {
+        let (scan_x, scan_y, scan_w, scan_h) = self.capture.scan_geometry();
+        let (mon_x, mon_y, mon_w, mon_h) = self.capture.monitor_geometry();
+        let new_offset = (scan_x - mon_x, scan_y - mon_y);
+        if new_offset == self.scan_offset
+            && scan_w == self.scan_w
+            && scan_h == self.scan_h
+            && mon_w == self.mon_w
+            && mon_h == self.mon_h
+        {
+            return (false, false);
+        }
+
+        let resized = scan_w != self.scan_w
+            || scan_h != self.scan_h
+            || mon_w != self.mon_w
+            || mon_h != self.mon_h;
+        let dx = new_offset.0 - self.scan_offset.0;
+        let dy = new_offset.1 - self.scan_offset.1;
+
+        self.scan_w = scan_w;
+        self.scan_h = scan_h;
+        self.mon_w = mon_w;
+        self.mon_h = mon_h;
+        self.scan_offset = new_offset;
+
+        if resized {
+            self.sticky_subtitles.clear();
+            self.last_raw_blocks.clear();
+            self.tracker.reset();
+            self.reconciler.reset();
+            self.settle_gate.reset();
+            self.hud_filter.reset();
+            self.vn_layout.reset();
+            self.state.on_scene_cleared();
+            self.worker.cancel_below(self.state.scene_gen);
+            self.state.last_img_sig = None;
+            self.state.last_text_hash.clear();
+            self.state.pending_scan = true;
+            if let Some(ref mut guard) = self.self_capture_guard {
+                guard.clear();
+            }
+            let _ = self.overlay.update_subtitles(&mut [], &[], self.scan_offset);
+            (false, true)
+        } else {
+            for sub in &mut self.sticky_subtitles {
+                sub.pos_x += dx;
+                sub.pos_y += dy;
+            }
+            self.state.last_text_hash.clear();
+            (!self.sticky_subtitles.is_empty(), false)
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) -> Duration {
         if self.state.is_paused() {
             return Duration::from_millis(100);
         }
 
+        let (geometry_moved, _geometry_resized) = self.sync_capture_geometry();
         let mut applied_async_translation = false;
         let mut sticky_followup = false;
         let frame_opt = self.capture.capture().ok();
@@ -1150,19 +1213,11 @@ where
                                     _ => false,
                                 };
                             if patch_changed {
-                                let live_bg_patch = if pending.mask_mode == MaskMode::InkPatch {
-                                    sample_background_patch(live_frame, block_rect).map(Arc::new)
-                                } else {
-                                    None
-                                };
-                                if !polarity_flipped
-                                    || (pending.mask_mode == MaskMode::InkPatch
-                                        && live_bg_patch.is_none())
-                                {
+                                if !polarity_flipped || pending.mask_mode != MaskMode::OpaqueFill {
                                     rejected_stale = true;
                                     continue;
                                 }
-                                bg_patch = live_bg_patch;
+                                bg_patch = None;
                                 let sampled_style =
                                     sample_text_block_style(live_frame, block_rect);
                                 bg_rgba = sampled_style.map(|s| s.bg_rgba);
@@ -1288,7 +1343,7 @@ where
                         self.state.last_img_sig = Some(img_sig);
                         if self.state.must_scan(now) {
                             frame_changed = true;
-                        } else if !applied_async_translation {
+                        } else if !applied_async_translation && !geometry_moved {
                             return Duration::from_millis(30).min(self.config.base_interval);
                         }
                     }
@@ -1298,7 +1353,8 @@ where
                     }
                     SettleDecision::Idle => {
                         self.state.last_img_sig = Some(img_sig);
-                        if !self.state.must_scan(now) && !applied_async_translation {
+                        if !self.state.must_scan(now) && !applied_async_translation && !geometry_moved
+                        {
                             return self.state.next_poll_delay(self.config.base_interval);
                         }
                     }
@@ -1324,6 +1380,7 @@ where
                     && !self.state.must_scan(now)
                     && !deferred_peek_due
                     && !applied_async_translation
+                    && !geometry_moved
                 {
                     return self.state.next_poll_delay(self.config.base_interval);
                 }
@@ -1673,7 +1730,9 @@ where
                 let mut indices_to_refresh = rec.refreshed_indices.clone();
                 if paired_polarity_flip {
                     for (idx, sub) in self.sticky_subtitles.iter().enumerate() {
-                        if indices_to_refresh.contains(&idx) {
+                        if indices_to_refresh.contains(&idx)
+                            || sub.mask_mode != MaskMode::OpaqueFill
+                        {
                             continue;
                         }
                         let allowed_in_frame = selective_dirty_rects
@@ -1930,7 +1989,11 @@ where
         }
         self.state.last_text_hash = text_sig;
         if let Some(ref mut guard) = self.self_capture_guard {
-            guard.record_render_committed(!self.sticky_subtitles.is_empty(), now);
+            guard.record_render_committed(
+                !self.sticky_subtitles.is_empty(),
+                peek_outcome.is_full_reveal(),
+                now,
+            );
         }
 
         let underlay_self_capture =
@@ -3030,6 +3093,325 @@ mod tests {
             "top choice must not be dropped on polarity flip; got {:?}",
             rendered_immediately
         );
+        session.shutdown();
+    }
+
+    struct DynamicCapture {
+        frame: Arc<Mutex<Frame>>,
+        scan: Arc<Mutex<(i32, i32, u32, u32)>>,
+        mon: Arc<Mutex<(i32, i32, u32, u32)>>,
+    }
+
+    impl ScreenCapture for DynamicCapture {
+        fn capture(&mut self) -> CoreResult<Frame> {
+            Ok(self.frame.lock().unwrap().clone())
+        }
+
+        fn scan_geometry(&self) -> (i32, i32, u32, u32) {
+            *self.scan.lock().unwrap()
+        }
+
+        fn monitor_geometry(&self) -> (i32, i32, u32, u32) {
+            *self.mon.lock().unwrap()
+        }
+
+        fn captures_own_overlay(&self) -> bool {
+            false
+        }
+    }
+
+    struct CapturingOverlay {
+        items_log: Arc<Mutex<Vec<Vec<OverlayItem>>>>,
+    }
+
+    impl OverlayRenderer for CapturingOverlay {
+        fn update_subtitles(
+            &mut self,
+            items: &mut [OverlayItem],
+            _source_obstacles: &[Rect],
+            _scan_offset: (i32, i32),
+        ) -> CoreResult<Vec<Rect>> {
+            self.items_log.lock().unwrap().push(items.to_vec());
+            Ok(Vec::new())
+        }
+
+        fn set_visible(&mut self, _visible: bool) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tracks_dynamic_window_move_and_resize_in_live_session() {
+        let frame = Arc::new(Mutex::new(frame_with_dark_box(
+            1356,
+            836,
+            [20, 20, 24],
+            Rect::from_xywh(100, 500, 420, 40),
+            [240, 240, 240],
+        )));
+        let scan = Arc::new(Mutex::new((282, 142, 1356, 836)));
+        let mon = Arc::new(Mutex::new((0, 0, 1920, 1080)));
+        let block_line = OcrLine {
+            text: "今日は雨だ。".into(),
+            left: 100,
+            top: 500,
+            width: 420,
+            height: 40,
+            conf: 96.0,
+        };
+        let lines = Arc::new(Mutex::new(vec![block_line]));
+        let items_log = Arc::new(Mutex::new(Vec::new()));
+        let worker = TranslationWorker::spawn_with_fn(|req| {
+            req.context_blocks
+                .iter()
+                .map(|_| "It's raining today.".to_string())
+                .collect()
+        });
+        let t0 = Instant::now();
+        let cfg = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(50))
+            .with_smart_vn_pipeline(1);
+        let mut session = LiveSession::with_worker(
+            DynamicCapture {
+                frame: Arc::clone(&frame),
+                scan: Arc::clone(&scan),
+                mon: Arc::clone(&mon),
+            },
+            FakeOcr {
+                lines: Arc::clone(&lines),
+                observed_dark_pixels: Arc::new(Mutex::new(Vec::new())),
+            },
+            CapturingOverlay {
+                items_log: Arc::clone(&items_log),
+            },
+            worker,
+            None,
+            cfg,
+            t0,
+        );
+
+        let mut now = t0;
+        session.tick(now);
+        thread::sleep(Duration::from_millis(60));
+        now += Duration::from_millis(50);
+        session.tick(now);
+
+        let first = items_log
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("expected initial render");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].src_left_mon, 282 + 100);
+        assert_eq!(first[0].src_top_mon, 142 + 500);
+        let first_pos_x = first[0].pos_x;
+        let first_pos_y = first[0].pos_y;
+        assert!((first_pos_x - (282 + 100)).abs() <= 10);
+        assert!((first_pos_y - (142 + 500)).abs() <= 10);
+
+        *scan.lock().unwrap() = (500, 200, 1356, 836);
+        now += Duration::from_millis(50);
+        session.tick(now);
+
+        let moved = items_log
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("expected render after move");
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].src_left_mon, 500 + 100);
+        assert_eq!(moved[0].src_top_mon, 200 + 500);
+        assert_eq!(moved[0].pos_x - first_pos_x, 218);
+        assert_eq!(moved[0].pos_y - first_pos_y, 58);
+
+        *frame.lock().unwrap() = solid_frame(1920, 1080, [20, 20, 24]);
+        *lines.lock().unwrap() = Vec::new();
+        *scan.lock().unwrap() = (0, 0, 1920, 1080);
+        now += Duration::from_millis(50);
+        session.tick(now);
+
+        let cleared = items_log
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("expected overlay clear after resize");
+        assert!(
+            cleared.is_empty(),
+            "stale windowed subtitle must clear on resize, got {:?}",
+            cleared
+        );
+
+        session.shutdown();
+    }
+
+    fn paint_rect(frame: &mut Frame, rect: Rect, rgb: [u8; 3]) {
+        let x0 = rect.left.max(0).min(frame.width as i32);
+        let y0 = rect.top.max(0).min(frame.height as i32);
+        let x1 = rect.right.max(0).min(frame.width as i32);
+        let y1 = rect.bottom.max(0).min(frame.height as i32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = ((y as u32 * frame.width + x as u32) * 3) as usize;
+                frame.rgb[idx..idx + 3].copy_from_slice(&rgb);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_inkpatch_translation_rejected_on_resize_even_when_background_polarity_flips() {
+        let win_speaker = Rect::from_xywh(418, 769, 160, 28);
+        let win_body = Rect::from_xywh(418, 827, 480, 32);
+        let full_speaker = Rect::from_xywh(192, 810, 210, 38);
+        let full_body = Rect::from_xywh(192, 886, 680, 44);
+
+        let mut f1 = solid_frame(1920, 1080, [18, 18, 22]);
+        paint_rect(&mut f1, Rect::from_xywh(380, 740, 1100, 220), [95, 78, 52]);
+        paint_rect(&mut f1, win_speaker, [245, 245, 245]);
+        paint_rect(&mut f1, win_body, [245, 245, 245]);
+
+        let mut f2 = solid_frame(1920, 1080, [18, 18, 22]);
+        paint_rect(&mut f2, Rect::from_xywh(80, 730, 1760, 68), [255, 245, 36]);
+        paint_rect(&mut f2, Rect::from_xywh(80, 798, 1760, 76), [255, 160, 20]);
+        paint_rect(&mut f2, Rect::from_xywh(80, 874, 1760, 170), [95, 78, 52]);
+        paint_rect(
+            &mut f2,
+            Rect::from_xywh(win_speaker.left + 12, win_speaker.top + 8, 48, 12),
+            [24, 24, 24],
+        );
+        paint_rect(&mut f2, full_speaker, [30, 30, 30]);
+        paint_rect(&mut f2, full_body, [250, 250, 250]);
+        assert!(sample_background_patch(&f2, win_speaker).is_some());
+
+        let frame = Arc::new(Mutex::new(f1));
+        let lines = Arc::new(Mutex::new(vec![
+            OcrLine {
+                text: "花村陽介".into(),
+                left: win_speaker.left,
+                top: win_speaker.top,
+                width: win_speaker.width(),
+                height: win_speaker.height(),
+                conf: 96.0,
+            },
+            OcrLine {
+                text: "天城だよな！顔本人だったし".into(),
+                left: win_body.left,
+                top: win_body.top,
+                width: win_body.width(),
+                height: win_body.height(),
+                conf: 96.0,
+            },
+        ]));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let worker = TranslationWorker::spawn_with_fn(move |req| {
+            if req.scene_gen == 1 {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            req.context_blocks
+                .iter()
+                .map(|b| {
+                    if b.combined_text.contains("花村") {
+                        "Yosuke Hanamura".to_string()
+                    } else {
+                        "It's Amagi, right! That was her face.".to_string()
+                    }
+                })
+                .collect()
+        });
+
+        let items_log = Arc::new(Mutex::new(Vec::new()));
+        let t0 = Instant::now();
+        let cfg = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(50))
+            .with_smart_vn_pipeline(1);
+        let mut session = LiveSession::with_worker(
+            FakeCapture {
+                frame: Arc::clone(&frame),
+                captures_overlay: false,
+                geom: (0, 0, 1920, 1080),
+            },
+            FakeOcr {
+                lines: Arc::clone(&lines),
+                observed_dark_pixels: Arc::new(Mutex::new(Vec::new())),
+            },
+            CapturingOverlay {
+                items_log: Arc::clone(&items_log),
+            },
+            worker,
+            None,
+            cfg,
+            t0,
+        );
+
+        let mut now = t0;
+        session.tick(now);
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        *frame.lock().unwrap() = f2;
+        *lines.lock().unwrap() = vec![
+            OcrLine {
+                text: "花村陽介".into(),
+                left: full_speaker.left,
+                top: full_speaker.top,
+                width: full_speaker.width(),
+                height: full_speaker.height(),
+                conf: 96.0,
+            },
+            OcrLine {
+                text: "天城だよな！顔本人だったし".into(),
+                left: full_body.left,
+                top: full_body.top,
+                width: full_body.width(),
+                height: full_body.height(),
+                conf: 96.0,
+            },
+        ];
+        release_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        now += Duration::from_millis(50);
+        session.tick(now);
+
+        let after_release = items_log.lock().unwrap().last().cloned().unwrap_or_default();
+        assert!(
+            !after_release
+                .iter()
+                .any(|i| i.src_top_mon == win_speaker.top || i.src_top_mon == win_body.top),
+            "stale windowed InkPatch translation must be rejected when patch changes with polarity flip, got {:?}",
+            after_release
+                .iter()
+                .map(|i| (i.src_left_mon, i.src_top_mon, i.trans.as_str()))
+                .collect::<Vec<_>>()
+        );
+
+        for _ in 0..4 {
+            now += Duration::from_millis(50);
+            session.tick(now);
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let final_items = items_log
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("expected fullscreen render");
+        assert_eq!(
+            final_items.len(),
+            2,
+            "expected only 2 fullscreen items, got {:?}",
+            final_items
+                .iter()
+                .map(|i| (i.src_left_mon, i.src_top_mon, i.trans.as_str()))
+                .collect::<Vec<_>>()
+        );
+        assert!(final_items.iter().any(|i| i.src_top_mon == full_speaker.top));
+        assert!(final_items.iter().any(|i| i.src_top_mon == full_body.top));
+
         session.shutdown();
     }
 }
