@@ -15,7 +15,7 @@ use crate::diff::{
 };
 use crate::layout::compute_smart_placement;
 use crate::ocr::read_blocks_from_frame;
-use crate::settle::{PixelSettleGate, SettleDecision, StaticHudFilter};
+use crate::settle::{has_change_outside_rects, PixelSettleGate, SettleDecision, StaticHudFilter};
 use crate::text_pipe::{dialogue_to_anchored_blocks, TextPipeEvent, TextPipeNormalizer};
 use crate::tracking::{
     same_row_superset, StableReadTracker, StickySubtitle, SubtitleReconciler, SurfacePalette,
@@ -1326,6 +1326,11 @@ where
 
         let mut frame_changed = false;
         let mut underlay_changed = false;
+        let mut peek_outcome = PeekOutcome::None;
+        let mut unmasked_scan = false;
+        let mut style_refreshed = false;
+        let mut paired_polarity_flip = false;
+        let mut mutating_style_refreshed = false;
         let mut maybe_frame = frame_opt;
         if let Some(ref frame) = maybe_frame {
             let masks = self
@@ -1335,27 +1340,150 @@ where
                 .unwrap_or(&[]);
             let img_sig = compute_image_signature(frame, masks);
             if self.self_capture_guard.is_none() && self.config.pixel_settle_frames > 0 {
-                match self
-                    .settle_gate
-                    .observe(img_sig.clone(), frame.width, frame.height)
-                {
-                    SettleDecision::Mutating { .. } => {
-                        self.state.last_img_sig = Some(img_sig);
-                        if self.state.must_scan(now) {
-                            frame_changed = true;
-                        } else if !applied_async_translation && !geometry_moved {
-                            return Duration::from_millis(30).min(self.config.base_interval);
+                let mut flipped_indices: Vec<usize> = Vec::new();
+                let mut has_pos_flip = false;
+                let mut has_neg_flip = false;
+                if !self.sticky_subtitles.is_empty() {
+                    for (idx, s) in self.sticky_subtitles.iter().enumerate() {
+                        let Some(ref prev_border) = s.border_sig else {
+                            continue;
+                        };
+                        let Some(curr_border) = border_ring_signature(frame, s.src_rect, 20, &[])
+                        else {
+                            continue;
+                        };
+                        match border_ring_polarity_delta(prev_border, &curr_border) {
+                            1 => {
+                                has_pos_flip = true;
+                                flipped_indices.push(idx);
+                            }
+                            -1 => {
+                                has_neg_flip = true;
+                                flipped_indices.push(idx);
+                            }
+                            _ => {}
                         }
                     }
-                    SettleDecision::RunOcr { .. } => {
-                        frame_changed = true;
-                        self.state.last_img_sig = Some(img_sig);
+                }
+                let is_paired_flip = has_pos_flip && has_neg_flip;
+                if is_paired_flip {
+                    paired_polarity_flip = true;
+                }
+
+                let mut warm_palette_handled = false;
+                if !flipped_indices.is_empty() && !self.state.must_scan(now) {
+                    let mut matched_samples: Vec<(usize, SurfaceSample)> = Vec::new();
+                    let mut all_hit = true;
+                    for &idx in &flipped_indices {
+                        let Some(s) = self.sticky_subtitles.get(idx) else {
+                            all_hit = false;
+                            break;
+                        };
+                        let Some(live_border) = border_ring_signature(frame, s.src_rect, 20, &[])
+                        else {
+                            all_hit = false;
+                            break;
+                        };
+                        if let Some(cached) = s.surface_palette.match_live(&live_border) {
+                            matched_samples.push((idx, cached.clone()));
+                        } else {
+                            all_hit = false;
+                            break;
+                        }
                     }
-                    SettleDecision::Idle => {
-                        self.state.last_img_sig = Some(img_sig);
-                        if !self.state.must_scan(now) && !applied_async_translation && !geometry_moved
-                        {
-                            return self.state.next_poll_delay(self.config.base_interval);
+                    if all_hit && !matched_samples.is_empty() {
+                        for (idx, sample) in matched_samples {
+                            if let Some(sub) = self.sticky_subtitles.get_mut(idx) {
+                                sub.bg_patch = sample.bg_patch;
+                                sub.bg_rgba = sample.bg_rgba;
+                                sub.bg_gradient = sample.bg_gradient;
+                                sub.text_style = sample.text_style;
+                                sub.border_sig = Some(sample.border_sig);
+                            }
+                        }
+                        style_refreshed = true;
+                        let excluded: Vec<Rect> = flipped_indices
+                            .iter()
+                            .filter_map(|&idx| self.sticky_subtitles.get(idx))
+                            .map(|s| Rect {
+                                left: 0,
+                                top: (s.src_rect.top - 24).max(0),
+                                right: frame.width as i32,
+                                bottom: (s.src_rect.bottom + 24).min(frame.height as i32),
+                            })
+                            .collect();
+                        let outside_changed = self
+                            .state
+                            .last_img_sig
+                            .as_deref()
+                            .map(|prev| {
+                                has_change_outside_rects(
+                                    prev,
+                                    &img_sig,
+                                    frame.width,
+                                    frame.height,
+                                    &excluded,
+                                    12,
+                                    8,
+                                )
+                            })
+                            .unwrap_or(true);
+                        if !outside_changed {
+                            peek_outcome = PeekOutcome::PaletteSwapped;
+                            self.settle_gate.sync_idle(img_sig.clone());
+                            self.state.last_img_sig = Some(img_sig.clone());
+                            warm_palette_handled = true;
+                        }
+                    }
+                }
+
+                if !warm_palette_handled {
+                    match self
+                        .settle_gate
+                        .observe(img_sig.clone(), frame.width, frame.height)
+                    {
+                        SettleDecision::Mutating { .. } => {
+                            self.state.last_img_sig = Some(img_sig);
+                            if self.state.must_scan(now) {
+                                frame_changed = true;
+                            } else if style_refreshed {
+                                mutating_style_refreshed = true;
+                            } else if is_paired_flip {
+                                for &idx in &flipped_indices {
+                                    if let Some(sub) = self.sticky_subtitles.get_mut(idx) {
+                                        sub.bg_patch = if sub.mask_mode == MaskMode::InkPatch {
+                                            sample_background_patch(frame, sub.src_rect)
+                                                .map(Arc::new)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(sampled_style) =
+                                            sample_text_block_style(frame, sub.src_rect)
+                                        {
+                                            sub.bg_rgba = Some(sampled_style.bg_rgba);
+                                            sub.bg_gradient = sampled_style.bg_gradient;
+                                            sub.text_style = Some(sampled_style);
+                                        }
+                                    }
+                                }
+                                style_refreshed = true;
+                                mutating_style_refreshed = true;
+                            } else if !applied_async_translation && !geometry_moved {
+                                return Duration::from_millis(30).min(self.config.base_interval);
+                            }
+                        }
+                        SettleDecision::RunOcr { .. } => {
+                            frame_changed = true;
+                            self.state.last_img_sig = Some(img_sig);
+                        }
+                        SettleDecision::Idle => {
+                            self.state.last_img_sig = Some(img_sig);
+                            if !self.state.must_scan(now)
+                                && !applied_async_translation
+                                && !geometry_moved
+                            {
+                                return self.state.next_poll_delay(self.config.base_interval);
+                            }
                         }
                     }
                 }
@@ -1387,11 +1515,6 @@ where
                 self.state.last_img_sig = Some(img_sig);
             }
         }
-
-        let mut peek_outcome = PeekOutcome::None;
-        let mut unmasked_scan = false;
-        let mut style_refreshed = false;
-        let mut paired_polarity_flip = false;
 
         let raw_blocks = if let Some(mut frame) = maybe_frame
             .take()
@@ -1741,14 +1864,16 @@ where
                         if !allowed_in_frame {
                             continue;
                         }
-                        let polarity_flipped =
-                            match (&sub.border_sig, self.self_capture_guard.as_ref()) {
-                                (Some(prev_border), Some(guard)) => guard
-                                    .border_sig_for_block(&frame, sub.src_rect)
-                                    .map(|curr| border_ring_polarity_delta(prev_border, &curr) != 0)
-                                    .unwrap_or(false),
-                                _ => false,
-                            };
+                        let polarity_flipped = match &sub.border_sig {
+                            Some(prev_border) => self
+                                .self_capture_guard
+                                .as_ref()
+                                .and_then(|g| g.border_sig_for_block(&frame, sub.src_rect))
+                                .or_else(|| border_ring_signature(&frame, sub.src_rect, 20, &[]))
+                                .map(|curr| border_ring_polarity_delta(prev_border, &curr) != 0)
+                                .unwrap_or(false),
+                            None => false,
+                        };
                         if polarity_flipped {
                             indices_to_refresh.push(idx);
                         }
@@ -1798,6 +1923,7 @@ where
                             .self_capture_guard
                             .as_ref()
                             .and_then(|g| g.border_sig_for_block(&frame, sub.src_rect))
+                            .or_else(|| border_ring_signature(&frame, sub.src_rect, 20, &[]))
                         {
                             sub.surface_palette.insert(SurfaceSample {
                                 polarity: SurfacePolarity::from_bg_rgba(sub.bg_rgba),
@@ -2038,7 +2164,11 @@ where
             }
         }
 
-        self.state.next_poll_delay(self.config.base_interval)
+        if mutating_style_refreshed {
+            Duration::from_millis(16).min(self.config.base_interval)
+        } else {
+            self.state.next_poll_delay(self.config.base_interval)
+        }
     }
 
     pub fn shutdown(&mut self) {

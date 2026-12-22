@@ -1879,3 +1879,140 @@ fn self_capture_choice_highlight_toggle_resamples_even_on_transient_ocr_miss() {
     }
     session.shutdown();
 }
+
+#[test]
+fn non_self_capture_smart_vn_choice_toggle_updates_tick1_and_uses_warm_palette_zero_ocr() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150))
+        .with_smart_vn_pipeline(2);
+    let mut session = LiveSession::with_worker(
+        CompositingCapture {
+            state: Arc::clone(&state),
+            composites_overlay_in_stream: false,
+            reported_captures_own_overlay: false,
+            last_frame: None,
+        },
+        PixelAwareJapaneseOcr {
+            state: Arc::clone(&state),
+        },
+        CompositingOverlay {
+            state: Arc::clone(&state),
+        },
+        spawn_immediate_worker(),
+        None,
+        config,
+        t0,
+    );
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    {
+        let st = state.lock().unwrap();
+        let initial_bgs = st.render_bgs.last().cloned().unwrap();
+        assert_eq!(initial_bgs.len(), 2);
+        assert!(initial_bgs[0].map(|c| c[0] > 200).unwrap_or(false));
+        assert!(initial_bgs[1].map(|c| c[0] < 80).unwrap_or(false));
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.ocr_calls = 0;
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    now += Duration::from_millis(16);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("cold DOWN toggle must redraw on tick 1 without waiting for settle");
+        let fgs = st.render_fgs.last().cloned().unwrap();
+        assert_eq!(bgs.len(), 2);
+        assert!(bgs[0].map(|c| c[0] < 80).unwrap_or(false), "got {:?}", bgs[0]);
+        assert!(fgs[0].map(|c| c[0] > 180).unwrap_or(false), "got {:?}", fgs[0]);
+        assert!(bgs[1].map(|c| c[0] > 200).unwrap_or(false), "got {:?}", bgs[1]);
+        assert!(fgs[1].map(|c| c[0] < 100).unwrap_or(false), "got {:?}", fgs[1]);
+    }
+
+    for _ in 0..5 {
+        now += Duration::from_millis(30);
+        session.tick(now);
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.ocr_calls = 0;
+        st.regions[0].bg = [235, 235, 235];
+        st.regions[0].fg = [45, 28, 18];
+        st.regions[1].bg = [34, 30, 26];
+        st.regions[1].fg = [240, 240, 240];
+    }
+
+    now += Duration::from_millis(16);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("warm UP toggle must redraw on tick 1");
+        let fgs = st.render_fgs.last().cloned().unwrap();
+        assert_eq!(st.ocr_calls, 0, "warm UP toggle must incur zero OCR calls");
+        assert!(bgs[0].map(|c| c[0] > 200).unwrap_or(false), "got {:?}", bgs[0]);
+        assert!(fgs[0].map(|c| c[0] < 100).unwrap_or(false), "got {:?}", fgs[0]);
+        assert!(bgs[1].map(|c| c[0] < 80).unwrap_or(false), "got {:?}", bgs[1]);
+        assert!(fgs[1].map(|c| c[0] > 180).unwrap_or(false), "got {:?}", fgs[1]);
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.ocr_calls = 0;
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    now += Duration::from_millis(16);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("warm DOWN toggle must redraw on tick 1");
+        let fgs = st.render_fgs.last().cloned().unwrap();
+        assert_eq!(st.ocr_calls, 0, "warm DOWN toggle must incur zero OCR calls");
+        assert!(bgs[0].map(|c| c[0] < 80).unwrap_or(false), "got {:?}", bgs[0]);
+        assert!(fgs[0].map(|c| c[0] > 180).unwrap_or(false), "got {:?}", fgs[0]);
+        assert!(bgs[1].map(|c| c[0] > 200).unwrap_or(false), "got {:?}", bgs[1]);
+        assert!(fgs[1].map(|c| c[0] < 100).unwrap_or(false), "got {:?}", fgs[1]);
+    }
+
+    session.shutdown();
+}
+
