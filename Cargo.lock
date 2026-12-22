@@ -2453,6 +2453,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "waytrans-shot"
+version = "1.0.0-alpha.3"
+dependencies = [
+ "clap 4.6.10",
+ "ctrlc",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "waytrans-wayland"
 version = "1.0.0-alpha.3"
 dependencies = [

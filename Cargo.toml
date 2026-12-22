@@ -6,6 +6,7 @@ members = [
     "crates/waytrans-wayland",
     "crates/waytrans-windows",
     "crates/waytrans-cli",
+    "crates/waytrans-shot",
 ]
 
 [workspace.package]
