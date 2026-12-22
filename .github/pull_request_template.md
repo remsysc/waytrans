@@ -9,7 +9,7 @@
 
 ## Live Recording Verification
 
-Required for PRs touching `live.rs`, `diff.rs`, `tracking.rs`, `layout.rs`, `preprocess.rs`, `waytrans-ocr`, `waytrans-wayland`, or `waytrans-windows`.
+Required for PRs touching `live.rs`, `diff.rs`, `tracking.rs`, `layout.rs`, `preprocess.rs`, `waytrans-ocr`, or `waytrans-wayland`.
 
 - [ ] Attached live screen recording (`.mp4` / `.webm` / `.mov` / GitHub asset) exercising the changed path on a real compositor/game
 - [ ] Verified zero stale/inverted choice ghosting on rapid selection toggles

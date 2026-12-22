@@ -750,18 +750,11 @@ fn candidate_ort_libraries() -> Vec<String> {
             }
         }
     }
-    #[cfg(target_os = "windows")]
-    {
-        out.push("onnxruntime.dll".to_string());
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        out.push("libonnxruntime.so.1".to_string());
-        out.push("libonnxruntime.so".to_string());
-        out.push("/usr/lib/libonnxruntime.so.1".to_string());
-        out.push("/usr/lib/libonnxruntime.so".to_string());
-        out.push("/usr/local/lib/libonnxruntime.so".to_string());
-    }
+    out.push("libonnxruntime.so.1".to_string());
+    out.push("libonnxruntime.so".to_string());
+    out.push("/usr/lib/libonnxruntime.so.1".to_string());
+    out.push("/usr/lib/libonnxruntime.so".to_string());
+    out.push("/usr/local/lib/libonnxruntime.so".to_string());
     out
 }
 
