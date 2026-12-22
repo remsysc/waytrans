@@ -43,6 +43,16 @@ pub trait ShotBackend: Send + Sync {
 
     fn send_key(&self, window_address: &str, mods: &str, key: &str) -> Result<(), ShotError>;
 
+    fn send_key_held(
+        &self,
+        window_address: &str,
+        mods: &str,
+        key: &str,
+        _hold_ms: u64,
+    ) -> Result<(), ShotError> {
+        self.send_key(window_address, mods, key)
+    }
+
     fn move_pointer(&self, abs_x: i32, abs_y: i32) -> Result<(), ShotError>;
 
     fn click_pointer(
@@ -405,6 +415,56 @@ impl ShotBackend for HyprlandBackend {
         Ok(())
     }
 
+    fn send_key_held(
+        &self,
+        window_address: &str,
+        mods: &str,
+        key: &str,
+        hold_ms: u64,
+    ) -> Result<(), ShotError> {
+        if hold_ms == 0 {
+            return self.send_key(window_address, mods, key);
+        }
+        require_tool("ydotool")?;
+        let norm_key = normalize_key(key);
+        let code = evdev_keycode_for_key(&norm_key).ok_or_else(|| {
+            ShotError::InvalidSpec(format!("unsupported evdev key for held input: '{key}'"))
+        })?;
+        let norm_mods = normalize_mods(mods);
+        let mut mod_codes = Vec::new();
+        for token in norm_mods.split_whitespace() {
+            if let Some(mc) = evdev_keycode_for_mod(token) {
+                mod_codes.push(mc);
+            }
+        }
+        let target = format!("address:{window_address}");
+        let focus_lua = format!(
+            "hl.dispatch(hl.dsp.focus({{ window = {} }}))",
+            lua_quote(&target)
+        );
+        let _ = self.run_hyprctl(&["eval", &focus_lua]);
+        thread::sleep(Duration::from_millis(60));
+
+        let mut args = vec!["key".to_string(), "-d".to_string(), hold_ms.to_string()];
+        for &mc in &mod_codes {
+            args.push(format!("{mc}:1"));
+        }
+        args.push(format!("{code}:1"));
+        args.push(format!("{code}:0"));
+        for &mc in mod_codes.iter().rev() {
+            args.push(format!("{mc}:0"));
+        }
+        let out = Command::new("ydotool").args(&args).output()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(ShotError::Compositor(format!(
+                "ydotool key failed: {}",
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
     fn move_pointer(&self, abs_x: i32, abs_y: i32) -> Result<(), ShotError> {
         let _ptr_guard = self
             .pointer_lock
@@ -527,5 +587,52 @@ mod tests {
     #[test]
     fn quotes_lua_strings_safely() {
         assert_eq!(lua_quote(r#"a "b" \ c"#), r#""a \"b\" \\ c""#);
+    }
+
+    #[test]
+    fn maps_normalized_keys_to_linux_evdev_keycodes() {
+        assert_eq!(evdev_keycode_for_key(&normalize_key("Enter")), Some(28));
+        assert_eq!(evdev_keycode_for_key(&normalize_key("Space")), Some(57));
+        assert_eq!(evdev_keycode_for_key(&normalize_key("Esc")), Some(1));
+        assert_eq!(evdev_keycode_for_key(&normalize_key("Down")), Some(108));
+        assert_eq!(evdev_keycode_for_key(&normalize_key("z")), Some(44));
+        assert_eq!(evdev_keycode_for_mod("CTRL"), Some(29));
+    }
+}
+
+pub(crate) fn evdev_keycode_for_mod(mod_name: &str) -> Option<u16> {
+    match mod_name.to_ascii_uppercase().as_str() {
+        "CTRL" => Some(29),
+        "SHIFT" => Some(42),
+        "ALT" => Some(56),
+        "SUPER" => Some(125),
+        _ => None,
+    }
+}
+
+pub(crate) fn evdev_keycode_for_key(key: &str) -> Option<u16> {
+    match key {
+        "Escape" => Some(1),
+        "1" => Some(2), "2" => Some(3), "3" => Some(4), "4" => Some(5), "5" => Some(6),
+        "6" => Some(7), "7" => Some(8), "8" => Some(9), "9" => Some(10), "0" => Some(11),
+        "BackSpace" => Some(14),
+        "Tab" => Some(15),
+        "q" | "Q" => Some(16), "w" | "W" => Some(17), "e" | "E" => Some(18), "r" | "R" => Some(19),
+        "t" | "T" => Some(20), "y" | "Y" => Some(21), "u" | "U" => Some(22), "i" | "I" => Some(23),
+        "o" | "O" => Some(24), "p" | "P" => Some(25),
+        "Return" => Some(28),
+        "a" | "A" => Some(30), "s" | "S" => Some(31), "d" | "D" => Some(32), "f" | "F" => Some(33),
+        "g" | "G" => Some(34), "h" | "H" => Some(35), "j" | "J" => Some(36), "k" | "K" => Some(37),
+        "l" | "L" => Some(38),
+        "z" | "Z" => Some(44), "x" | "X" => Some(45), "c" | "C" => Some(46), "v" | "V" => Some(47),
+        "b" | "B" => Some(48), "n" | "N" => Some(49), "m" | "M" => Some(50),
+        "space" => Some(57),
+        "F1" => Some(59), "F2" => Some(60), "F3" => Some(61), "F4" => Some(62),
+        "F5" => Some(63), "F6" => Some(64), "F7" => Some(65), "F8" => Some(66),
+        "F9" => Some(67), "F10" => Some(68), "F11" => Some(87), "F12" => Some(88),
+        "Home" => Some(102), "Up" => Some(103), "Prior" => Some(104),
+        "Left" => Some(105), "Right" => Some(106), "End" => Some(107),
+        "Down" => Some(108), "Next" => Some(109), "Insert" => Some(110), "Delete" => Some(111),
+        _ => None,
     }
 }

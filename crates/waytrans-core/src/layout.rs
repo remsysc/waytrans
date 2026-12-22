@@ -190,6 +190,34 @@ pub fn is_valid_japanese_dialogue(text: &str, require_complete: bool) -> bool {
     let has_sentence_punct = body.chars().any(|c| matches!(c, '？' | '?' | '！' | '!'))
         || (body.contains('【') && body.contains('】'));
 
+    if cjk_chars.len() >= 4 {
+        let mut run = 1usize;
+        for w in cjk_chars.windows(2) {
+            if w[0] == w[1] {
+                run += 1;
+                if run >= 4 {
+                    return false;
+                }
+            } else {
+                run = 1;
+            }
+        }
+    }
+    if cjk_chars.len() >= 5 {
+        let mut max_kana_freq = 0usize;
+        for &ch in &cjk_chars {
+            if !is_kanji_char(ch) {
+                let cnt = cjk_chars.iter().filter(|&&x| x == ch).count();
+                if cnt > max_kana_freq {
+                    max_kana_freq = cnt;
+                }
+            }
+        }
+        if max_kana_freq >= 4 && (max_kana_freq as f64) / (cjk_chars.len() as f64) >= 0.55 {
+            return false;
+        }
+    }
+
     if kanji_count == 0 {
         let unique: HashSet<char> = cjk_chars.iter().copied().collect();
         if cjk_chars.len() >= 3 && unique.len() == 1 {
@@ -1269,5 +1297,36 @@ mod tests {
         ];
         let choice_blocks = cluster_text_lines(&choices);
         assert_eq!(choice_blocks.len(), 2, "stacked short choices must not merge");
+    }
+
+    #[test]
+    fn rejects_repeated_kana_background_hallucinations_while_keeping_real_dialogue() {
+        for noise in [
+            "ののののるのの",
+            "のののゆゆののの",
+            "ののののゆるののの",
+            "ペンのののののののの",
+            "のののの人やるのの",
+        ] {
+            assert!(
+                !is_valid_japanese_dialogue(noise, true),
+                "expected repeated-kana background hallucination to be rejected: {noise}"
+            );
+        }
+
+        for valid in [
+            "おおおっ！",
+            "ちょっと待って",
+            "まだ戻らない",
+            "マヨナカテレビを見てみようか",
+            "部屋で見てみる",
+            "自室",
+            "今晩も雨が降り続けている…",
+        ] {
+            assert!(
+                is_valid_japanese_dialogue(valid, true),
+                "expected valid Japanese dialogue to pass: {valid}"
+            );
+        }
     }
 }

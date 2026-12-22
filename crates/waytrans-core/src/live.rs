@@ -1468,8 +1468,6 @@ where
                             || high_confidence_flip
                             || guard.should_peek_inplace(true, now)
                         {
-                            guard.pending_border_peek = false;
-                            guard.pending_eviction_peek = false;
                             let use_selective = !dirty_indices.is_empty()
                                 && dirty_indices.len() < self.sticky_subtitles.len()
                                 && !eviction_peek_due;
@@ -1490,6 +1488,8 @@ where
                                     );
                                 match clean_opt {
                                     Some(clean_frame) => {
+                                        guard.pending_border_peek = false;
+                                        guard.pending_eviction_peek = false;
                                         for (idx, s) in self.sticky_subtitles.iter().enumerate() {
                                             if !dirty_indices.contains(&idx) {
                                                 clean_masks.push(s.src_rect);
@@ -1519,6 +1519,8 @@ where
                                 );
                                 match clean_opt {
                                     Some(clean_frame) => {
+                                        guard.pending_border_peek = false;
+                                        guard.pending_eviction_peek = false;
                                         frame = clean_frame;
                                         unmasked_scan = true;
                                         peek_outcome = PeekOutcome::FullRevealed;
@@ -1813,7 +1815,7 @@ where
                     }
                 }
             }
-            if rec.removed_any && !self.sticky_subtitles.is_empty() && !unmasked_scan {
+            if rec.removed_any && !self.sticky_subtitles.is_empty() && !peek_outcome.is_full_reveal() {
                 if let Some(ref mut guard) = self.self_capture_guard {
                     guard.mark_eviction_peek();
                 }
@@ -3411,6 +3413,178 @@ mod tests {
         );
         assert!(final_items.iter().any(|i| i.src_top_mon == full_speaker.top));
         assert!(final_items.iter().any(|i| i.src_top_mon == full_body.top));
+
+        session.shutdown();
+    }
+
+    #[test]
+    fn selective_reveal_eviction_schedules_full_eviction_peek_for_unrevealed_sibling() {
+        let mut f1 = Frame::new(1280, 900, vec![225u8; 1280 * 900 * 3]);
+        let choice_rect = Rect { left: 80, top: 420, right: 440, bottom: 470 };
+        let dialogue_rect = Rect { left: 80, top: 720, right: 900, bottom: 780 };
+        let paint = |frame: &mut Frame, rect: Rect, rgb: [u8; 3]| {
+            for y in rect.top.max(0)..rect.bottom.min(frame.height as i32) {
+                for x in rect.left.max(0)..rect.right.min(frame.width as i32) {
+                    let off = ((y as usize) * (frame.width as usize) + (x as usize)) * 3;
+                    frame.rgb[off..off + 3].copy_from_slice(&rgb);
+                }
+            }
+        };
+        paint(&mut f1, Rect { left: 50, top: 390, right: 470, bottom: 500 }, [235, 232, 224]);
+        paint(&mut f1, Rect { left: 100, top: 435, right: 400, bottom: 455 }, [40, 35, 30]);
+        paint(&mut f1, Rect { left: 40, top: 680, right: 960, bottom: 820 }, [75, 65, 45]);
+        paint(&mut f1, Rect { left: 100, top: 740, right: 820, bottom: 762 }, [245, 245, 245]);
+
+        let mut f2 = Frame::new(1280, 900, vec![225u8; 1280 * 900 * 3]);
+        paint(&mut f2, Rect { left: 50, top: 390, right: 470, bottom: 500 }, [235, 232, 224]);
+        paint(&mut f2, Rect { left: 40, top: 680, right: 960, bottom: 820 }, [185, 155, 105]);
+
+        struct CompositingState {
+            visible: bool,
+            items: Vec<OverlayItem>,
+        }
+        struct CompositingCapture {
+            frame: Arc<Mutex<Frame>>,
+            overlay_state: Arc<Mutex<CompositingState>>,
+            geom: (i32, i32, u32, u32),
+        }
+        impl ScreenCapture for CompositingCapture {
+            fn capture(&mut self) -> CoreResult<Frame> {
+                let mut out = self.frame.lock().unwrap().clone();
+                let st = self.overlay_state.lock().unwrap();
+                if st.visible {
+                    for item in &st.items {
+                        let [r, g, b, _] = item.bg_rgba.unwrap_or([240, 240, 240, 255]);
+                        let right = item.src_left_mon + item.src_w;
+                        for y in item.src_top_mon.max(0)..item.src_bottom_mon.min(out.height as i32) {
+                            for x in item.src_left_mon.max(0)..right.min(out.width as i32) {
+                                let off = ((y as usize) * (out.width as usize) + (x as usize)) * 3;
+                                out.rgb[off..off + 3].copy_from_slice(&[r, g, b]);
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn scan_geometry(&self) -> (i32, i32, u32, u32) { self.geom }
+            fn monitor_geometry(&self) -> (i32, i32, u32, u32) { self.geom }
+            fn captures_own_overlay(&self) -> bool { true }
+        }
+        struct CompositingOverlay {
+            state: Arc<Mutex<CompositingState>>,
+        }
+        impl OverlayRenderer for CompositingOverlay {
+            fn update_subtitles(
+                &mut self,
+                items: &mut [OverlayItem],
+                _source_obstacles: &[Rect],
+                _scan_offset: (i32, i32),
+            ) -> CoreResult<Vec<Rect>> {
+                let mut st = self.state.lock().unwrap();
+                st.items = items.to_vec();
+                Ok(items
+                    .iter()
+                    .map(|i| Rect {
+                        left: i.src_left_mon,
+                        top: i.src_top_mon,
+                        right: i.src_left_mon + i.src_w,
+                        bottom: i.src_bottom_mon,
+                    })
+                    .collect())
+            }
+            fn set_visible(&mut self, visible: bool) -> CoreResult<()> {
+                self.state.lock().unwrap().visible = visible;
+                Ok(())
+            }
+        }
+
+        let frame = Arc::new(Mutex::new(f1));
+        let lines = Arc::new(Mutex::new(vec![
+            OcrLine {
+                text: "部屋で見てみる".into(),
+                left: choice_rect.left,
+                top: choice_rect.top,
+                width: choice_rect.width(),
+                height: choice_rect.height(),
+                conf: 96.0,
+            },
+            OcrLine {
+                text: "マヨナカテレビを見てみようか".into(),
+                left: dialogue_rect.left,
+                top: dialogue_rect.top,
+                width: dialogue_rect.width(),
+                height: dialogue_rect.height(),
+                conf: 96.0,
+            },
+        ]));
+
+        let worker = TranslationWorker::spawn_with_fn(|req| {
+            req.context_blocks
+                .iter()
+                .map(|b| {
+                    if b.combined_text.contains("部屋") {
+                        "Check in my room".to_string()
+                    } else {
+                        "Let's check out the Midnight Channel".to_string()
+                    }
+                })
+                .collect()
+        });
+
+        let overlay_state = Arc::new(Mutex::new(CompositingState {
+            visible: true,
+            items: Vec::new(),
+        }));
+        let t0 = Instant::now();
+        let cfg = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(50));
+        let mut session = LiveSession::with_worker(
+            CompositingCapture {
+                frame: Arc::clone(&frame),
+                overlay_state: Arc::clone(&overlay_state),
+                geom: (0, 0, 1280, 900),
+            },
+            FakeOcr {
+                lines: Arc::clone(&lines),
+                observed_dark_pixels: Arc::new(Mutex::new(Vec::new())),
+            },
+            CompositingOverlay {
+                state: Arc::clone(&overlay_state),
+            },
+            worker,
+            None,
+            cfg,
+            t0,
+        );
+
+        let mut now = t0;
+        for _ in 0..8 {
+            session.tick(now);
+            thread::sleep(Duration::from_millis(15));
+            now += Duration::from_millis(80);
+        }
+        let before_close = overlay_state.lock().unwrap().items.clone();
+        assert_eq!(
+            before_close.len(),
+            2,
+            "expected both choice and dialogue overlays active before scene close, got {:?}",
+            before_close.iter().map(|i| i.trans.as_str()).collect::<Vec<_>>()
+        );
+
+        *frame.lock().unwrap() = f2;
+        lines.lock().unwrap().clear();
+
+        for _ in 0..10 {
+            now += Duration::from_millis(450);
+            session.tick(now);
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let after_close = overlay_state.lock().unwrap().items.clone();
+        assert!(
+            after_close.is_empty(),
+            "unrevealed sibling overlay must be evicted after selective reveal removes sibling, got {:?}",
+            after_close.iter().map(|i| i.trans.as_str()).collect::<Vec<_>>()
+        );
 
         session.shutdown();
     }

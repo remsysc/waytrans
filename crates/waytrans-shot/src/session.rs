@@ -220,11 +220,16 @@ pub fn key_session<B: ShotBackend>(
     key: &str,
     repeat: u32,
     delay_ms: u64,
+    hold_ms: u64,
 ) -> Result<SessionState, ShotError> {
     let state = load_session(sessions_dir, raw_name)?;
     let count = repeat.max(1);
     for idx in 0..count {
-        backend.send_key(&state.window_address, mods, key)?;
+        if hold_ms > 0 {
+            backend.send_key_held(&state.window_address, mods, key, hold_ms)?;
+        } else {
+            backend.send_key(&state.window_address, mods, key)?;
+        }
         if idx + 1 < count && delay_ms > 0 {
             thread::sleep(Duration::from_millis(delay_ms));
         }
@@ -371,7 +376,7 @@ mod tests {
         assert_eq!(state.output_name, "wtsess-vn-alpha");
         assert!(state.sidecar_pid.is_some());
 
-        key_session(&backend, &dir, "vn-alpha", "", "Return", 2, 0).unwrap();
+        key_session(&backend, &dir, "vn-alpha", "", "Return", 2, 0, 0).unwrap();
         assert_eq!(backend.sent_keys.lock().unwrap().len(), 2);
 
         click_session(

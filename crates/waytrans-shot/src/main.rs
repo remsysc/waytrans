@@ -131,6 +131,9 @@ enum SessionAction {
 
         #[arg(long, default_value_t = 120)]
         delay_ms: u64,
+
+        #[arg(long, default_value_t = 0)]
+        hold_ms: u64,
     },
     Click {
         #[arg(long)]
@@ -291,11 +294,21 @@ fn run_session_action(action: SessionAction) -> Result<bool, ShotError> {
             mods,
             repeat,
             delay_ms,
+            hold_ms,
         } => {
-            let state = key_session(&backend, &sessions_dir, &name, &mods, &key, repeat, delay_ms)?;
+            let state = key_session(
+                &backend,
+                &sessions_dir,
+                &name,
+                &mods,
+                &key,
+                repeat,
+                delay_ms,
+                hold_ms,
+            )?;
             println!(
-                "KEY {} addr={} key={} repeat={}",
-                state.name, state.window_address, key, repeat
+                "KEY {} addr={} key={} repeat={} hold_ms={}",
+                state.name, state.window_address, key, repeat, hold_ms
             );
             Ok(true)
         }
