@@ -9,7 +9,7 @@ use tracing::warn;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_output;
 use wayland_client::{Connection, QueueHandle};
-use waytrans_core::{Frame, Result, ScreenCapture, WaytransError};
+use waytrans_core::{Frame, Rect, Result, ScreenCapture, WaytransError};
 
 use crate::portal::PipeWirePortalCapture;
 
@@ -43,6 +43,10 @@ struct HyprClientRaw {
     workspace: Option<HyprWorkspaceRef>,
     mapped: bool,
     hidden: bool,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default)]
+    pinned: bool,
     #[serde(rename = "focusHistoryID")]
     focus_history_id: Option<i32>,
     fullscreen: Option<i32>,
@@ -72,6 +76,8 @@ pub struct HyprWindowInfo {
     pub workspace_id: Option<i32>,
     pub mapped: bool,
     pub hidden: bool,
+    pub floating: bool,
+    pub pinned: bool,
     pub focus_history_id: i32,
     pub fullscreen: i32,
 }
@@ -354,10 +360,69 @@ fn parse_hypr_windows_json(bytes: &[u8]) -> Vec<HyprWindowInfo> {
             workspace_id: c.workspace.and_then(|ws| ws.id),
             mapped: c.mapped,
             hidden: c.hidden,
+            floating: c.floating,
+            pinned: c.pinned,
             focus_history_id: c.focus_history_id.unwrap_or(i32::MAX),
             fullscreen: c.fullscreen.unwrap_or(0),
         })
         .collect()
+}
+
+pub fn compute_hypr_occluding_rects(
+    clients: &[HyprWindowInfo],
+    target_address: &str,
+    monitor_origin: (i32, i32),
+    monitor_size: (u32, u32),
+) -> (Vec<Rect>, bool) {
+    let Some(target) = clients.iter().find(|c| c.address == target_address) else {
+        return (Vec::new(), true);
+    };
+    let target_focused = target.focus_history_id == 0;
+    let tx0 = target.x;
+    let ty0 = target.y;
+    let tx1 = target.x.saturating_add(target.width as i32);
+    let ty1 = target.y.saturating_add(target.height as i32);
+    let mon_w = monitor_size.0 as i32;
+    let mon_h = monitor_size.1 as i32;
+    let mut out = Vec::new();
+    for c in clients {
+        if c.address == target.address || !c.mapped || c.hidden || c.width == 0 || c.height == 0 {
+            continue;
+        }
+        if !c.pinned && c.workspace_id != target.workspace_id {
+            continue;
+        }
+        let stacked_above = if c.fullscreen > 0 && target.fullscreen == 0 {
+            true
+        } else if c.floating != target.floating {
+            c.floating
+        } else {
+            c.focus_history_id < target.focus_history_id
+        };
+        if !stacked_above {
+            continue;
+        }
+        let ix0 = tx0.max(c.x);
+        let iy0 = ty0.max(c.y);
+        let ix1 = tx1.min(c.x.saturating_add(c.width as i32));
+        let iy1 = ty1.min(c.y.saturating_add(c.height as i32));
+        if ix1 <= ix0 || iy1 <= iy0 {
+            continue;
+        }
+        let lx0 = (ix0 - monitor_origin.0).clamp(0, mon_w);
+        let ly0 = (iy0 - monitor_origin.1).clamp(0, mon_h);
+        let lx1 = (ix1 - monitor_origin.0).clamp(0, mon_w);
+        let ly1 = (iy1 - monitor_origin.1).clamp(0, mon_h);
+        if lx1 > lx0 && ly1 > ly0 {
+            out.push(Rect {
+                left: lx0,
+                top: ly0,
+                right: lx1,
+                bottom: ly1,
+            });
+        }
+    }
+    (out, target_focused)
 }
 
 pub fn query_hypr_windows_info() -> Vec<HyprWindowInfo> {
@@ -1250,6 +1315,20 @@ impl ScreenCapture for WaylandCapture {
             Self::Grim(c) => c.captures_own_overlay(),
         }
     }
+
+    fn occluding_rects(&self) -> Vec<Rect> {
+        match self {
+            Self::Portal(c) => c.occluding_rects(),
+            Self::Grim(_) => Vec::new(),
+        }
+    }
+
+    fn target_window_focused(&self) -> bool {
+        match self {
+            Self::Portal(c) => c.target_window_focused(),
+            Self::Grim(_) => true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1377,6 +1456,8 @@ mod tests {
                 workspace_id: Some(4),
                 mapped: true,
                 hidden: false,
+                floating: false,
+                pinned: false,
                 focus_history_id: 3,
                 fullscreen: 0,
             },
@@ -1390,6 +1471,8 @@ mod tests {
                 workspace_id: Some(2),
                 mapped: true,
                 hidden: false,
+                floating: false,
+                pinned: false,
                 focus_history_id: 1,
                 fullscreen: 0,
             },
@@ -1403,6 +1486,8 @@ mod tests {
                 workspace_id: Some(5),
                 mapped: true,
                 hidden: false,
+                floating: false,
+                pinned: false,
                 focus_history_id: 0,
                 fullscreen: 0,
             },
@@ -1416,6 +1501,8 @@ mod tests {
                 workspace_id: Some(1),
                 mapped: true,
                 hidden: false,
+                floating: false,
+                pinned: false,
                 focus_history_id: 2,
                 fullscreen: 0,
             },
@@ -1429,6 +1516,8 @@ mod tests {
                 workspace_id: Some(1),
                 mapped: true,
                 hidden: false,
+                floating: false,
+                pinned: false,
                 focus_history_id: 1,
                 fullscreen: 0,
             },
@@ -1515,6 +1604,8 @@ mod tests {
                 workspace_id: Some(3),
                 mapped: true,
                 hidden: false,
+                floating: false,
+                pinned: false,
                 focus_history_id: 2,
                 fullscreen: 2,
             },
@@ -1528,6 +1619,8 @@ mod tests {
                 workspace_id: Some(4),
                 mapped: true,
                 hidden: false,
+                floating: false,
+                pinned: false,
                 focus_history_id: 0,
                 fullscreen: 0,
             },
@@ -1653,5 +1746,84 @@ mod tests {
         let located = locate_subframe_in_frame(&monitor, &monitor).unwrap();
         assert_eq!((located.x, located.y), (0, 0));
         assert_eq!(located.mad, 0);
+    }
+
+    #[test]
+    fn compute_hypr_occluding_rects_returns_exact_overlap_for_floating_foreground_window() {
+        let clients = vec![
+            HyprWindowInfo {
+                address: "0xgame".into(),
+                x: 200,
+                y: 100,
+                width: 1280,
+                height: 720,
+                monitor_id: 0,
+                workspace_id: Some(1),
+                mapped: true,
+                hidden: false,
+                floating: false,
+                pinned: false,
+                focus_history_id: 1,
+                fullscreen: 0,
+            },
+            HyprWindowInfo {
+                address: "0xchat".into(),
+                x: 1100,
+                y: 500,
+                width: 600,
+                height: 400,
+                monitor_id: 0,
+                workspace_id: Some(1),
+                mapped: true,
+                hidden: false,
+                floating: true,
+                pinned: false,
+                focus_history_id: 0,
+                fullscreen: 0,
+            },
+            HyprWindowInfo {
+                address: "0xother_ws".into(),
+                x: 250,
+                y: 150,
+                width: 400,
+                height: 400,
+                monitor_id: 0,
+                workspace_id: Some(2),
+                mapped: true,
+                hidden: false,
+                floating: true,
+                pinned: false,
+                focus_history_id: 0,
+                fullscreen: 0,
+            },
+            HyprWindowInfo {
+                address: "0xbehind".into(),
+                x: 250,
+                y: 150,
+                width: 400,
+                height: 400,
+                monitor_id: 0,
+                workspace_id: Some(1),
+                mapped: true,
+                hidden: false,
+                floating: false,
+                pinned: false,
+                focus_history_id: 3,
+                fullscreen: 0,
+            },
+        ];
+
+        let (rects, focused) =
+            compute_hypr_occluding_rects(&clients, "0xgame", (0, 0), (1920, 1080));
+        assert!(!focused);
+        assert_eq!(
+            rects,
+            vec![Rect {
+                left: 1100,
+                top: 500,
+                right: 1480,
+                bottom: 820,
+            }]
+        );
     }
 }

@@ -765,6 +765,12 @@ pub fn resolve_subtitle_collisions(
         let max_y = (viewport_height - h1 - 4).max(4);
         let mut y1 = orig_y.clamp(4, max_y);
 
+        let is_inplace = items[idx].mask_mode != crate::types::MaskMode::Ignore;
+        let own_src_x = items[idx].src_left_mon;
+        let own_src_y = items[idx].src_top_mon;
+        let own_src_w = items[idx].src_w.max(1);
+        let own_src_h = (items[idx].src_bottom_mon - items[idx].src_top_mon).max(1);
+
         let first_placed_hit =
             |cy: i32, placed_vec: &[(usize, i32, i32, i32, i32)]| -> Option<(i32, i32, i32, i32)> {
                 placed_vec
@@ -777,6 +783,12 @@ pub fn resolve_subtitle_collisions(
             padded_sources
                 .iter()
                 .copied()
+                .filter(|&(bx, by, bw, bh)| {
+                    if !is_inplace {
+                        return true;
+                    }
+                    !rects_overlap_xywh(own_src_x, own_src_y, own_src_w, own_src_h, bx, by, bw, bh)
+                })
                 .find(|&(bx, by, bw, bh)| rects_overlap_xywh(x1, cy, w1, h1, bx, by, bw, bh))
         };
 

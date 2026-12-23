@@ -21,13 +21,13 @@ use spa::pod::serialize::PodSerializer;
 use spa::pod::{Pod, Value};
 use spa::utils::{Direction, Fraction, Rectangle, SpaTypes};
 use tracing::{debug, info, warn};
-use waytrans_core::{Frame, Result, ScreenCapture, WaytransError};
+use waytrans_core::{Frame, Rect, Result, ScreenCapture, WaytransError};
 
 use crate::capture::{
-    disambiguate_hypr_window_visually, get_monitor_for_point, locate_region_with_grim,
-    match_hypr_window_for_stream, query_hypr_monitors_info, query_hypr_windows_info,
-    query_monitor_snapshot_targets, HyprMonitorInfo, HyprWindowInfo, MonitorSnapshotTarget,
-    OutputGeometry,
+    compute_hypr_occluding_rects, disambiguate_hypr_window_visually, get_monitor_for_point,
+    locate_region_with_grim, match_hypr_window_for_stream, query_hypr_monitors_info,
+    query_hypr_windows_info, query_monitor_snapshot_targets, HyprMonitorInfo, HyprWindowInfo,
+    MonitorSnapshotTarget, OutputGeometry,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,6 +539,8 @@ struct StreamSlot {
     effective_scan: (i32, i32, u32, u32),
     effective_mon: (i32, i32, u32, u32),
     effective_mon_name: Option<String>,
+    occluding_rects: Vec<Rect>,
+    target_window_focused: bool,
     frame_seq: u64,
 }
 
@@ -550,6 +552,8 @@ impl StreamSlot {
             effective_scan: scan_rect,
             effective_mon: mon_rect,
             effective_mon_name: None,
+            occluding_rects: Vec::new(),
+            target_window_focused: true,
             frame_seq: 0,
         }
     }
@@ -651,6 +655,8 @@ struct StreamCallbackData {
     resolved_window: Option<(i32, i32, u32, u32)>,
     resolved_mon: Option<(i32, i32, u32, u32)>,
     resolved_mon_name: Option<String>,
+    occluding_rects: Vec<Rect>,
+    target_window_focused: bool,
     last_geom_refresh: Option<Instant>,
     last_stream_size: (u32, u32),
     warned_missing_window_geom: bool,
@@ -702,6 +708,8 @@ fn run_pipewire_loop(
             resolved_window: None,
             resolved_mon: None,
             resolved_mon_name: None,
+            occluding_rects: Vec::new(),
+            target_window_focused: true,
             last_geom_refresh: None,
             last_stream_size: (0, 0),
             warned_missing_window_geom: false,
@@ -847,10 +855,26 @@ fn run_pipewire_loop(
                                 user_data.resolved_mon = resolved.monitor_rect;
                                 user_data.resolved_mon_name = resolved.monitor_name;
                             }
+                            let mon = user_data.resolved_mon.unwrap_or(user_data.mon_rect);
+                            if let Some(addr) = user_data.tracked_hypr_address.as_deref() {
+                                let (rects, focused) = compute_hypr_occluding_rects(
+                                    &clients,
+                                    addr,
+                                    (mon.0, mon.1),
+                                    (mon.2, mon.3),
+                                );
+                                user_data.occluding_rects = rects;
+                                user_data.target_window_focused = focused;
+                            } else {
+                                user_data.occluding_rects.clear();
+                                user_data.target_window_focused = true;
+                            }
                             user_data.warned_missing_window_geom = false;
                         } else {
                             user_data.tracked_hypr_address = None;
                             user_data.resolved_window = None;
+                            user_data.occluding_rects.clear();
+                            user_data.target_window_focused = true;
                             if !user_data.warned_missing_window_geom {
                                 warn!(
                                     "Could not resolve window geometry for PipeWire stream {}x{}; using initial scan rect {:?}",
@@ -948,6 +972,8 @@ fn run_pipewire_loop(
                         slot.effective_scan = plan.effective_scan;
                         slot.effective_mon = plan.effective_mon;
                         slot.effective_mon_name = user_data.resolved_mon_name.clone();
+                        slot.occluding_rects = user_data.occluding_rects.clone();
+                        slot.target_window_focused = user_data.target_window_focused;
                         slot.frame_seq = slot.frame_seq.saturating_add(1);
                         slot.state = PortalStreamState::Running;
                         cvar.notify_all();
@@ -1245,6 +1271,14 @@ impl ScreenCapture for PipeWirePortalCapture {
 
     fn captures_own_overlay(&self) -> bool {
         self.captures_own_overlay
+    }
+
+    fn occluding_rects(&self) -> Vec<Rect> {
+        self.shared.0.lock().unwrap().occluding_rects.clone()
+    }
+
+    fn target_window_focused(&self) -> bool {
+        self.shared.0.lock().unwrap().target_window_focused
     }
 }
 
@@ -1704,6 +1738,8 @@ mod tests {
             workspace_id: Some(4),
             mapped: true,
             hidden: false,
+            floating: false,
+            pinned: false,
             focus_history_id: 3,
             fullscreen: 0,
         }];
@@ -1800,6 +1836,8 @@ mod tests {
             workspace_id: Some(4),
             mapped: true,
             hidden: false,
+            floating: false,
+            pinned: false,
             focus_history_id: 0,
             fullscreen: 0,
         }];
