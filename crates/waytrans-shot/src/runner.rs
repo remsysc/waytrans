@@ -462,6 +462,7 @@ pub(crate) mod test_support {
         pub next_ws: AtomicUsize,
         pub fail_on_capture: Mutex<HashMap<String, bool>>,
         pub never_map_ws: Mutex<HashMap<i32, bool>>,
+        pub never_map_app: Mutex<HashMap<String, bool>>,
         pub killed: Mutex<Vec<u32>>,
         pub removed_outputs: Mutex<Vec<String>>,
         pub captured_modes: Mutex<Vec<(String, String)>>,
@@ -480,6 +481,7 @@ pub(crate) mod test_support {
                 next_ws: AtomicUsize::new(100),
                 fail_on_capture: Mutex::new(HashMap::new()),
                 never_map_ws: Mutex::new(HashMap::new()),
+                never_map_app: Mutex::new(HashMap::new()),
                 killed: Mutex::new(Vec::new()),
                 removed_outputs: Mutex::new(Vec::new()),
                 captured_modes: Mutex::new(Vec::new()),
@@ -521,10 +523,22 @@ pub(crate) mod test_support {
         fn launch_app(
             &self,
             workspace_id: i32,
-            _command: &[String],
+            command: &[String],
             _env: &BTreeMap<String, String>,
             _pid_file: &Path,
         ) -> Result<u32, ShotError> {
+            if let Some(cmd) = command.first() {
+                if self
+                    .never_map_app
+                    .lock()
+                    .unwrap()
+                    .get(cmd)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    self.never_map_ws.lock().unwrap().insert(workspace_id, true);
+                }
+            }
             thread::sleep(self.work_delay);
             Ok(workspace_id as u32 + 1000)
         }
@@ -714,15 +728,21 @@ mod tests {
     #[test]
     fn cleans_up_slot_on_timeout_and_capture_failure_without_blocking_peers() {
         let backend = FakeBackend::new(Duration::from_millis(10));
-        backend.never_map_ws.lock().unwrap().insert(100, true);
+        backend
+            .never_map_app
+            .lock()
+            .unwrap()
+            .insert("app-timeout".to_string(), true);
         backend
             .fail_on_capture
             .lock()
             .unwrap()
             .insert("app-fail.png".to_string(), true);
 
+        let mut timeout_job = make_job(0, "app-timeout", CropMode::Output, 120);
+        timeout_job.command = vec!["app-timeout".to_string()];
         let jobs = vec![
-            make_job(0, "app-timeout", CropMode::Output, 120),
+            timeout_job,
             make_job(1, "app-fail", CropMode::Output, 1000),
             make_job(2, "app-ok", CropMode::Window, 1000),
         ];
