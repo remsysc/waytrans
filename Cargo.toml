@@ -4,7 +4,6 @@ members = [
     "crates/waytrans-core",
     "crates/waytrans-ocr",
     "crates/waytrans-wayland",
-    "crates/waytrans-windows",
     "crates/waytrans-cli",
     "crates/waytrans-shot",
 ]

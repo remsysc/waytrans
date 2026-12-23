@@ -125,10 +125,54 @@ impl PixelSettleGate {
         }
     }
 
+    pub fn sync_idle(&mut self, sig: Vec<u8>) {
+        self.state = GateState::Idle;
+        self.last_sig = Some(sig);
+    }
+
     pub fn reset(&mut self) {
         self.state = GateState::Idle;
         self.last_sig = None;
     }
+}
+
+pub fn has_change_outside_rects(
+    prev: &[u8],
+    curr: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    exclude: &[Rect],
+    cell_delta: u8,
+    min_changed_cells: usize,
+) -> bool {
+    let expected = (SIGNATURE_W * SIGNATURE_H) as usize;
+    if prev.len() != expected || curr.len() != expected || frame_w == 0 || frame_h == 0 {
+        return true;
+    }
+    let sx = frame_w as f64 / SIGNATURE_W as f64;
+    let sy = frame_h as f64 / SIGNATURE_H as f64;
+    let mut changed = 0usize;
+    for cy in 0..SIGNATURE_H {
+        let fy = ((cy as f64 + 0.5) * sy).floor() as i32;
+        let row = (cy * SIGNATURE_W) as usize;
+        for cx in 0..SIGNATURE_W {
+            let fx = ((cx as f64 + 0.5) * sx).floor() as i32;
+            let in_excluded = exclude
+                .iter()
+                .any(|r| fx >= r.left && fx < r.right && fy >= r.top && fy < r.bottom);
+            if in_excluded {
+                continue;
+            }
+            let i = row + cx as usize;
+            if prev[i].abs_diff(curr[i]) >= cell_delta {
+                changed += 1;
+                if changed >= min_changed_cells {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn compute_dirty_rect(

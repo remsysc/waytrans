@@ -103,8 +103,6 @@ jobs:
         include:
           - artifact: linux-x86_64
             os: ubuntu-latest
-          - artifact: windows-x86_64
-            os: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -113,10 +111,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev libwayland-dev libxkbcommon-dev
       - name: Build and package Linux
-        if: runner.os == 'Linux'
         env:
           TAG: ${{ needs.verify.outputs.tag }}
         run: |
@@ -125,18 +121,6 @@ jobs:
           tar -czf "dist/waytrans-${TAG}-linux-x86_64.tar.gz" -C target/release waytrans
           cd dist
           sha256sum "waytrans-${TAG}-linux-x86_64.tar.gz" > "waytrans-${TAG}-linux-x86_64.tar.gz.sha256"
-      - name: Build and package Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TAG: ${{ needs.verify.outputs.tag }}
-        run: |
-          cargo build --release -p waytrans-cli
-          New-Item -ItemType Directory -Force dist | Out-Null
-          $archive = "waytrans-$env:TAG-windows-x86_64.zip"
-          Compress-Archive -Path target/release/waytrans.exe -DestinationPath "dist/$archive"
-          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $archive`n" | Set-Content -NoNewline -Encoding ascii "dist/$archive.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.artifact }}

@@ -1,10 +1,10 @@
 # Waytrans architecture
 
-`waytrans` separates platform-agnostic OCR, image processing, layout, tracking, and translation logic from OS capture and overlay backends. The codebase is organized as a five-crate Rust workspace (`edition = "2021"`, `version = "1.0.0-alpha.2"`) in [Cargo.toml](../Cargo.toml).
+`waytrans` separates platform-agnostic OCR, image processing, layout, tracking, and translation logic from the Wayland capture and overlay backend. The codebase is organized as a four-crate Rust workspace (`edition = "2021"`, `version = "1.0.0-alpha.2"`) in [Cargo.toml](../Cargo.toml).
 
 ## Workspace boundaries and core traits
 
-Platform crates implement three `Send` or `Send + Sync` traits defined in [crates/waytrans-core/src/types.rs](../crates/waytrans-core/src/types.rs#L186-L224) so the pipeline in `waytrans-cli` stays decoupled from Wayland or Windows APIs.
+Platform crates implement three `Send` or `Send + Sync` traits defined in [crates/waytrans-core/src/types.rs](../crates/waytrans-core/src/types.rs#L186-L224) so the pipeline in `waytrans-cli` stays decoupled from Wayland APIs.
 
 - `ScreenCapture` exposes `capture()`, `scan_geometry()`, `monitor_geometry()`, and `captures_own_overlay()`.
 - `OcrEngine` exposes `read_lines(...)` over raw RGB `Frame` plus `mask_rects` (`TesseractOcr` handles preprocessing internally; `OnnxOcr` runs DBNet/CRNN directly on RGB).
@@ -17,14 +17,12 @@ flowchart LR
 	CLI["waytrans-cli\n(CLI, live loop, tray)"] --> CORE["waytrans-core\n(diff, palette, layout, tracking, async translator)"]
 	CLI --> OCR["waytrans-ocr\n(ONNX scene OCR + libtesseract FFI)"]
 	CLI --> WL["waytrans-wayland\n(PipeWire portal, OutputHandler, layer-shell)"]
-	CLI -. "Windows target" .-> WIN["waytrans-windows\n(WGC + WDA_EXCLUDEFROMCAPTURE overlay)"]
 
 	OCR --> CORE
 	WL --> CORE
-	WIN --> CORE
 
 	OCR --> ORT["ONNX Runtime (ort) + DBNet/CRNN models"]
-	OCR --> TESS["libtesseract.so.5 / tesseract*.dll"]
+	OCR --> TESS["libtesseract.so.5"]
 	WL --> PORTAL["xdg-desktop-portal + PipeWire (120Hz preferred)"]
 	WL --> SYSBIN["grim (fallback), slurp, wl-copy, notify-send"]
 	WL --> WAYLAND["Wayland compositor\n(zwlr_layer_shell_v1, wl_shm)"]
@@ -37,14 +35,14 @@ flowchart LR
 
 In live mode (`LiveSession::tick` in [crates/waytrans-core/src/live.rs](../crates/waytrans-core/src/live.rs)), each iteration polls on `--interval` (default `0.05` seconds; `8` ms fast-poll, `16` ms while `Inplace` subtitles are active) and short-circuits early unless the frame changed or a follow-up scan is pending.
 
-- **Self-capture gating.** When the capture backend reports `captures_own_overlay() == false` (Windows WGC or Wayland portal `SourceType::WINDOW`), overlay masking, border-ring peeks, and post-render settle delays are skipped.
+- **Self-capture gating.** When the capture backend reports `captures_own_overlay() == false` (Wayland portal `SourceType::WINDOW`), overlay masking, border-ring peeks, and post-render settle delays are skipped.
 - **Zero-hide cached highlight swaps.** When `captures_own_overlay() == true` (Wayland monitor capture or `grim`), each `StickySubtitle` keeps a 2-slot `SurfacePalette` (`Dark` / `Light`). Once both choice highlight polarities are observed, subsequent toggles swap `bg_patch`, `bg_rgba`, and `text_style` directly from cache with zero hides and zero OCR calls.
 - **Async translation and commit-time verification.** Translation runs off-thread via `TranslationWorker` keyed by a monotonic `scene_gen: u64` so scene clears drop stale replies immediately. On response arrival, `LiveSession` checks the live frame and re-samples `bg_patch` and `text_style` if the surface polarity flipped mid-flight.
 - **Non-poisoning settle.** `settle_after_render` waits `32` ms after commit and verifies same-geometry border polarity before recording new signatures; if the screen flipped mid-render, it aborts without poisoning `border_sig` or arming cooldown and schedules an immediate retry.
 
 ```mermaid
 flowchart TD
-	CAP["ScreenCapture::capture\n(PipeWire portal, WGC, or grim)"] --> DIFF["compute_image_signature\n(160x90 masked luma)"]
+	CAP["ScreenCapture::capture\n(PipeWire portal or grim)"] --> DIFF["compute_image_signature\n(160x90 masked luma)"]
 	DIFF --> GATE{"has_significant_change\n(450, 12, 8) or must_scan?"}
 	GATE -- "No" --> SLEEP["Sleep next_poll_delay"]
 	GATE -- "Yes" --> PAL{"Inplace polarity flip\nand SurfacePalette hit?"}
@@ -142,7 +140,6 @@ flowchart LR
 
 - **Fixture integration test.** [crates/waytrans-ocr/tests/fixtures_test.rs](../crates/waytrans-ocr/tests/fixtures_test.rs) reads [tests/fixtures/expected.json](../tests/fixtures/expected.json) and tests five PNG scenes (`dialogue_banner`, `choices_second_selected`, `choices_first_selected_sub` with three `mask_rects`, `no_text_room` expecting `0` blocks, and `dialogue_variety_show` with `max_blocks = 3`), including filtered dialogue A/B parity across `tesseract`, `onnx`, and `meiki` when local models are installed.
 - **Unit and integration tests.** Inline `#[cfg(test)]` modules exist across `diff.rs`, `preprocess.rs`, `appearance.rs`, `layout.rs`, `tracking.rs`, `translator.rs`, `tesseract.rs`, `onnx.rs`, `meiki.rs`, and `capture.rs`; core integration suites live in [crates/waytrans-core/tests](../crates/waytrans-core/tests) (`blink_repro.rs`, `inplace_progression.rs`, `verification_gates.rs`, `vn_architecture_suite.rs`, and `vn_translation_variety_bench.rs`).
-- **Windows backend.** [crates/waytrans-windows/src/lib.rs](../crates/waytrans-windows/src/lib.rs) implements `WindowsCapture` over Windows Graphics Capture (WGC) with `captures_own_overlay() == false` and `WindowsOverlay` as a click-through layered window marked with `WDA_EXCLUDEFROMCAPTURE`, using `windows = "0.62"`.
 
 ## Known gaps and observed quirks
 
@@ -151,4 +148,3 @@ All items below are directly observed in the current source.
 - `--fullscreen` defaults to `true` in [crates/waytrans-cli/src/main.rs](../crates/waytrans-cli/src/main.rs#L199-L200), while `run_live_loop` computes `use_fullscreen = !args.region` at [crates/waytrans-cli/src/main.rs](../crates/waytrans-cli/src/main.rs#L427), so the flag has no effect and `--region` exclusively selects region mode.
 - `--timeout 0` help text at [crates/waytrans-cli/src/main.rs](../crates/waytrans-cli/src/main.rs#L170-L172) states `0 = stay until Ctrl-C`, while `run_oneshot` substitutes `10` seconds when `args.timeout == 0` at [crates/waytrans-cli/src/main.rs](../crates/waytrans-cli/src/main.rs#L749) and [crates/waytrans-cli/src/main.rs](../crates/waytrans-cli/src/main.rs#L987).
 - Wayland monitor portal capture includes the `waytrans-hud-overlay` surface unless the portal source is `SourceType::WINDOW` or compositor screencopy rules exclude `waytrans-hud-overlay`; the portal logs a warning and falls back to hide-to-peek capture.
-- Windows live capture and overlay verification requires a Windows 10 or 11 host; other platforms build the stub methods that return `WaytransError`.

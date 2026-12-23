@@ -10,7 +10,6 @@ from pathlib import Path
 SENSITIVE_PREFIXES = (
     "crates/waytrans-ocr/src/",
     "crates/waytrans-wayland/src/",
-    "crates/waytrans-windows/src/",
 )
 SENSITIVE_FILES = {
     "crates/waytrans-core/src/live.rs",

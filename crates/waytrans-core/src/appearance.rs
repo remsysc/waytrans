@@ -25,7 +25,7 @@ pub enum ContrastMode {
     Dark,
 }
 
-/// Shared overlay typography, outline, and contrast configuration passed to Wayland and Windows overlays.
+/// Shared overlay typography, outline, and contrast configuration passed to the Wayland overlay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlayAppearance {
     pub font_family: Option<String>,
