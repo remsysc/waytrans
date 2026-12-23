@@ -47,6 +47,7 @@ Read [the feature map](./features/README.md) first, then follow the exact recipe
 - Drive CLI flags and validation errors through `control-waytrans.sh run-cli --out <dir> -- <flags...>`.
 - Drive delayed OpenAI or Ollama responses through `control-waytrans.sh mock-llm` pointed at `127.0.0.1:<port>`.
 - Drive live HUD startup and shutdown through `control-waytrans.sh start-live` and `control-waytrans.sh stop-live`.
+- Drive parallel headless GUI apps, isolated `waytrans --live` sidecars, and interactive keyboard/mouse playtests through `target/debug/waytrans-shot` (`cargo build -p waytrans-shot`; see [headless-parallel-live-playtest.md](./features/headless-parallel-live-playtest.md)).
 - Drive OCR accuracy checks against `tests/fixtures/` through `cargo test -p waytrans-ocr --test fixtures_test`.
 
 ## Evidence
