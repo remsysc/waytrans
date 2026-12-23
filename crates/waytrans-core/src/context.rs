@@ -68,6 +68,7 @@ pub struct TurnRecord {
 /// Immutable context snapshot assembled per translation request (FR3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextPack {
+    pub glossary_version: u64,
     pub speaker_cards: Vec<CharacterCard>,
     pub term_locks: Vec<(String, String)>,
     pub current_scene_turns: Vec<TurnRecord>,
@@ -518,6 +519,7 @@ impl ContextStore {
         });
 
         Arc::new(ContextPack {
+            glossary_version: self.glossary_version,
             speaker_cards,
             term_locks,
             current_scene_turns,

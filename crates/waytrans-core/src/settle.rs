@@ -404,16 +404,8 @@ fn is_hud_candidate(
     if char_count > 14 {
         return false;
     }
-    if is_speaker_nameplate(block, bodies) {
+    if crate::vn_layout::is_speaker_nameplate(block, bodies) {
         return false;
     }
     positional_hud(block, viewport_w, viewport_h, scan_offset)
-}
-
-fn is_speaker_nameplate(block: &DialogueBlock, bodies: &[DialogueBlock]) -> bool {
-    bodies.iter().any(|body| {
-        let gap = body.top - block.bottom;
-        let h_overlap = block.right > body.left && block.left < body.right;
-        gap >= -8 && gap <= 40 && h_overlap
-    })
 }

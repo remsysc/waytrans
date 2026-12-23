@@ -25,11 +25,10 @@ use waytrans_ocr::{
     read_blocks_from_frame, setup_japanese_models, setup_onnx_models, DynamicOcr, OcrBackendKind,
 };
 
-#[cfg(target_os = "linux")]
 use waytrans_wayland::{
     check_slurp_dependency, copy_to_clipboard, get_active_monitor_geometry,
     get_monitor_for_point, get_open_window_identities, notify_fallback, select_region_slurp,
-    CaptureBackendPreference, GrimCapture, WaylandCapture, WaylandLayerOverlay,
+    which_exists, CaptureBackendPreference, GrimCapture, WaylandCapture, WaylandLayerOverlay,
 };
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -104,7 +103,6 @@ impl From<CliOcrEngine> for OcrBackendKind {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl From<CliCaptureBackend> for CaptureBackendPreference {
     fn from(b: CliCaptureBackend) -> Self {
         match b {
@@ -345,12 +343,10 @@ fn lock_file_path() -> PathBuf {
     dir.join("live.pid.lock")
 }
 
-#[cfg(target_os = "linux")]
 struct LiveLock {
     file: File,
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for LiveLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;
@@ -360,7 +356,6 @@ impl Drop for LiveLock {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn acquire_live_lock() -> Option<LiveLock> {
     use std::os::unix::io::AsRawFd;
     let path = lock_file_path();
@@ -381,7 +376,6 @@ fn acquire_live_lock() -> Option<LiveLock> {
     Some(LiveLock { file })
 }
 
-#[cfg(target_os = "linux")]
 fn read_pid_from(path: &PathBuf) -> Option<i32> {
     let mut s = String::new();
     File::open(path).ok()?.read_to_string(&mut s).ok()?;
@@ -394,7 +388,6 @@ fn read_pid_from(path: &PathBuf) -> Option<i32> {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn stop_live() -> bool {
     let pid_path = pid_file_path();
     let lock_path = lock_file_path();
@@ -418,14 +411,6 @@ fn stop_live() -> bool {
     true
 }
 
-#[cfg(target_os = "linux")]
-fn tool_available(cmd: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file()))
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "linux")]
 fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
     let appearance = match resolve_overlay_appearance(args) {
         Ok(a) => a,
@@ -542,7 +527,7 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
     let stdin_eof = Arc::new(AtomicBool::new(false));
     match args.input {
         CliInputMode::Clipboard => {
-            if !tool_available("wl-paste") {
+            if !which_exists("wl-paste") {
                 notify_fallback(
                     "Live Mode Error",
                     "Missing required clipboard tool: wl-paste. Install it via your package manager.",
@@ -638,7 +623,6 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
     0
 }
 
-#[cfg(target_os = "linux")]
 fn run_live_loop(args: &Args) -> i32 {
     let Some(_lock) = acquire_live_lock() else {
         stop_live();
@@ -876,7 +860,6 @@ fn run_live_loop(args: &Args) -> i32 {
     0
 }
 
-#[cfg(target_os = "linux")]
 fn run_oneshot(args: &Args) -> i32 {
     let region = match select_region_slurp("#89b4fa", "#1e1e2e88") {
         Ok(Some(r)) => r,
@@ -1007,23 +990,6 @@ fn run_oneshot(args: &Args) -> i32 {
     0
 }
 
-#[cfg(not(target_os = "linux"))]
-fn run_live_loop(_args: &Args) -> i32 {
-    eprintln!("Live capture/overlay backend is not yet implemented on this platform.");
-    1
-}
-
-#[cfg(not(target_os = "linux"))]
-fn run_oneshot(_args: &Args) -> i32 {
-    eprintln!("Oneshot capture/overlay backend is not yet implemented on this platform.");
-    1
-}
-
-#[cfg(not(target_os = "linux"))]
-fn stop_live() -> bool {
-    false
-}
-
 fn build_oneshot_overlay_items(
     frame: &Frame,
     blocks: &[DialogueBlock],
@@ -1045,68 +1011,48 @@ fn build_oneshot_overlay_items(
             mon_w,
             mon_h,
             scan_offset,
-                    );
+        );
         let sampled_style = sample_text_block_style(frame, block.rect());
-        let text_style = sampled_style.map(|mut st| {
-            if let Some(ref mut surf) = st.surface_rect {
-                surf.left += scan_offset.0;
-                surf.right += scan_offset.0;
-                surf.top += scan_offset.1;
-                surf.bottom += scan_offset.1;
-            }
-            st
-        });
-        items.push(OverlayItem {
-            pos_x,
-            pos_y,
-            font_size,
-            max_width,
-            est_height,
-            actual_w: 0,
-            trans: trimmed.to_string(),
-            src_left_mon: scan_offset.0 + block.left,
-            src_w: block.width(),
-            src_top_mon: scan_offset.1 + block.top,
-            src_bottom_mon: scan_offset.1 + block.bottom,
-            bg_patch: sample_background_patch(frame, block.rect())
-                .map(|p| std::sync::Arc::new(p.translated(scan_offset.0, scan_offset.1))),
-            bg_rgba: sampled_style.map(|s| s.bg_rgba),
-            bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
-            text_style,
-            mask_mode: MaskMode::InkPatch,
-        });
+        items.push(OverlayItem::from_placed_block(
+            waytrans_core::PlacedOverlayBlock {
+                bg_patch: sample_background_patch(frame, block.rect()).map(Arc::new),
+                pos_x,
+                pos_y,
+                font_size,
+                max_width,
+                est_height,
+                trans: trimmed,
+                src_rect: block.rect(),
+                bg_rgba: sampled_style.map(|s| s.bg_rgba),
+                bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
+                text_style: sampled_style,
+                mask_mode: MaskMode::InkPatch,
+            },
+            scan_offset,
+        ));
     }
     if items.is_empty() && !fallback_translation.trim().is_empty() {
         let full_rect =
             waytrans_core::Rect::from_xywh(0, 0, frame.width as i32, frame.height as i32);
         let sampled_style = sample_text_block_style(frame, full_rect);
-        let text_style = sampled_style.map(|mut st| {
-            if let Some(ref mut surf) = st.surface_rect {
-                surf.left += scan_offset.0;
-                surf.right += scan_offset.0;
-                surf.top += scan_offset.1;
-                surf.bottom += scan_offset.1;
-            }
-            st
-        });
-        items.push(OverlayItem {
-            pos_x: scan_offset.0.max(8),
-            pos_y: scan_offset.1.max(8),
-            font_size: 16,
-            max_width: (frame.width as i32).min(850),
-            est_height: (frame.height as i32).max(40),
-            actual_w: (frame.width as i32).min(850),
-            trans: fallback_translation.trim().to_string(),
-            src_left_mon: scan_offset.0,
-            src_w: frame.width as i32,
-            src_top_mon: scan_offset.1,
-            src_bottom_mon: scan_offset.1 + frame.height as i32,
-            bg_patch: None,
-            bg_rgba: sampled_style.map(|s| s.bg_rgba),
-            bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
-            text_style,
-            mask_mode: MaskMode::InkPatch,
-        });
+        let max_width = (frame.width as i32).min(850);
+        items.push(OverlayItem::from_placed_block(
+            waytrans_core::PlacedOverlayBlock {
+                bg_patch: None,
+                pos_x: scan_offset.0.max(8),
+                pos_y: scan_offset.1.max(8),
+                font_size: 16,
+                max_width,
+                est_height: (frame.height as i32).max(40),
+                trans: fallback_translation.trim(),
+                src_rect: full_rect,
+                bg_rgba: sampled_style.map(|s| s.bg_rgba),
+                bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
+                text_style: sampled_style,
+                mask_mode: MaskMode::InkPatch,
+            },
+            scan_offset,
+        ));
     }
     items
 }

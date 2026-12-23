@@ -4,7 +4,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 
 use crate::appearance::relative_luminance;
-use crate::diff::border_ring_polarity_delta;
+use crate::diff::border_ring_matches;
 use crate::types::{
     significant_overlap, BackgroundGradient, BackgroundPatch, DialogueBlock, MaskMode, Rect,
     TextBlockStyle,
@@ -41,15 +41,6 @@ pub fn text_similarity(a: &str, b: &str) -> f64 {
     (2.0 * prev[n] as f64) / ((m + n) as f64)
 }
 
-fn strip_soft_punct(s: &str) -> &str {
-    let trimmed = s.trim();
-    if let Some(m) = SOFT_PUNCT_RE.find(trimmed) {
-        let _ = m;
-    }
-    // Strip both ends via regex replace_all
-    trimmed
-}
-
 fn clean_soft_punct(s: &str) -> String {
     let t = s.trim();
     let stripped = SOFT_PUNCT_RE.replace_all(t, "");
@@ -78,7 +69,6 @@ pub fn is_same_source_text(a: &str, b: &str, min_similarity: f64) -> bool {
     if na.chars().count().min(nb.chars().count()) <= 4 {
         return false;
     }
-    let _ = strip_soft_punct;
     text_similarity(&na, &nb) >= min_similarity
 }
 
@@ -163,32 +153,30 @@ impl SurfacePalette {
         }
     }
 
+    pub fn record(
+        &mut self,
+        border_sig: Vec<u8>,
+        bg_patch: Option<Arc<BackgroundPatch>>,
+        bg_rgba: Option<[u8; 4]>,
+        bg_gradient: Option<BackgroundGradient>,
+        text_style: Option<TextBlockStyle>,
+    ) {
+        self.insert(SurfaceSample {
+            polarity: SurfacePolarity::from_bg_rgba(bg_rgba),
+            border_sig,
+            bg_patch,
+            bg_rgba,
+            bg_gradient,
+            text_style,
+        });
+    }
+
     pub fn match_live(&self, live_border_sig: &[u8]) -> Option<&SurfaceSample> {
         for candidate in [self.dark.as_ref(), self.light.as_ref()]
             .into_iter()
             .flatten()
         {
-            if candidate.border_sig.len() != live_border_sig.len() || live_border_sig.is_empty() {
-                continue;
-            }
-            if border_ring_polarity_delta(&candidate.border_sig, live_border_sig) != 0 {
-                continue;
-            }
-            let mut active = 0usize;
-            let mut diff_sum = 0u32;
-            let mut changed_cells = 0usize;
-            for (&a, &b) in candidate.border_sig.iter().zip(live_border_sig.iter()) {
-                if a == 128 || b == 128 {
-                    continue;
-                }
-                active += 1;
-                let d = a.abs_diff(b);
-                diff_sum += d as u32;
-                if d > 24 {
-                    changed_cells += 1;
-                }
-            }
-            if active >= 24 && changed_cells < 28 && diff_sum <= 2400 {
+            if border_ring_matches(&candidate.border_sig, live_border_sig) {
                 return Some(candidate);
             }
         }
@@ -222,6 +210,42 @@ pub struct StickySubtitle {
     pub right_tail_sig: Option<Vec<u8>>,
     pub mask_mode: MaskMode,
     pub miss_count: usize,
+}
+
+impl StickySubtitle {
+    pub fn apply_surface_sample(&mut self, sample: SurfaceSample) {
+        self.bg_patch = sample.bg_patch;
+        self.bg_rgba = sample.bg_rgba;
+        self.bg_gradient = sample.bg_gradient;
+        self.text_style = sample.text_style;
+        self.border_sig = Some(sample.border_sig);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StickyEvidence {
+    pub inplace_unchanged: bool,
+    pub source_unchanged: Option<bool>,
+    pub refreshed_patch_sig: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FrameEvidence {
+    pub sticky: Vec<StickyEvidence>,
+}
+
+impl FrameEvidence {
+    pub fn with_source_unchanged(count: usize, unchanged: bool) -> Self {
+        Self {
+            sticky: (0..count)
+                .map(|_| StickyEvidence {
+                    inplace_unchanged: false,
+                    source_unchanged: Some(unchanged),
+                    refreshed_patch_sig: None,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -313,23 +337,14 @@ impl SubtitleReconciler {
         self.disjoint_scan_streak = 0;
     }
 
-    pub fn reconcile<FI, FS, FR>(
+    pub fn reconcile(
         &mut self,
         sticky_subtitles: &[StickySubtitle],
         raw_blocks: &[DialogueBlock],
         stable_blocks: &[DialogueBlock],
-        inplace_unchanged_fn: Option<FI>,
-        source_unchanged_fn: Option<FS>,
-        refresh_patch_fn: Option<FR>,
-    ) -> ReconcileResult
-    where
-        FI: Fn(&StickySubtitle) -> bool,
-        FS: Fn(&StickySubtitle) -> bool,
-        FR: Fn(&StickySubtitle) -> Option<Vec<u8>>,
-    {
-        let any_sticky_inplace = inplace_unchanged_fn
-            .as_ref()
-            .is_some_and(|f| sticky_subtitles.iter().any(f));
+        evidence: &FrameEvidence,
+    ) -> ReconcileResult {
+        let any_sticky_inplace = evidence.sticky.iter().any(|e| e.inplace_unchanged);
         let all_raw_disjoint = !sticky_subtitles.is_empty()
             && !raw_blocks.is_empty()
             && !any_sticky_inplace
@@ -359,7 +374,11 @@ impl SubtitleReconciler {
         let mut refreshed_indices: Vec<usize> = Vec::new();
         let mut removed_any = false;
 
-        for sub_orig in sticky_subtitles {
+        for (i, sub_orig) in sticky_subtitles.iter().enumerate() {
+            let ev = evidence.sticky.get(i);
+            let inplace_unchanged = ev.is_some_and(|e| e.inplace_unchanged);
+            let source_unchanged = ev.and_then(|e| e.source_unchanged);
+            let refreshed_patch_sig = ev.and_then(|e| e.refreshed_patch_sig.as_ref());
             let mut sub = sub_orig.clone();
 
             let extended_in_raw = raw_blocks.iter().any(|rb| {
@@ -370,12 +389,12 @@ impl SubtitleReconciler {
                 continue;
             }
 
-            if let Some(ref f_inplace) = inplace_unchanged_fn {
+            if inplace_unchanged {
                 let conflicting_raw = raw_blocks.iter().any(|rb| {
                     significant_overlap(sub.src_rect, rb.rect(), 0.35)
                         && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
                 });
-                if f_inplace(&sub) && !conflicting_raw {
+                if !conflicting_raw {
                     sub.miss_count = 0;
                     surviving.push(sub);
                     continue;
@@ -403,14 +422,10 @@ impl SubtitleReconciler {
                     sub.src_rect = new_rect;
                     refreshed = true;
                 }
-                if let (Some(ref f_src), Some(ref f_refresh)) =
-                    (&source_unchanged_fn, &refresh_patch_fn)
-                {
-                    if refreshed || !f_src(&sub) {
-                        if let Some(sig) = f_refresh(&sub) {
-                            sub.src_patch_sig = Some(sig);
-                            refreshed = true;
-                        }
+                if let (Some(src_ok), Some(sig)) = (source_unchanged, refreshed_patch_sig) {
+                    if refreshed || !src_ok {
+                        sub.src_patch_sig = Some(sig.clone());
+                        refreshed = true;
                     }
                 }
                 let idx = surviving.len();
@@ -434,16 +449,12 @@ impl SubtitleReconciler {
                 significant_overlap(sub.src_rect, rb.rect(), 0.30)
                     && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
             });
-            if !replaced_in_raw {
-                if let Some(ref f_src) = source_unchanged_fn {
-                    if f_src(&sub) {
-                        sub.miss_count = 0;
-                        let idx = surviving.len();
-                        surviving.push(sub);
-                        patch_locked_indices.push(idx);
-                        continue;
-                    }
-                }
+            if !replaced_in_raw && source_unchanged == Some(true) {
+                sub.miss_count = 0;
+                let idx = surviving.len();
+                surviving.push(sub);
+                patch_locked_indices.push(idx);
+                continue;
             }
 
             let replaced_by_new = stable_blocks.iter().any(|sb| {
@@ -457,10 +468,7 @@ impl SubtitleReconciler {
             }
 
             sub.miss_count += 1;
-            let source_changed = source_unchanged_fn
-                .as_ref()
-                .map(|f_src| sub.src_patch_sig.is_some() && !f_src(&sub))
-                .unwrap_or(false);
+            let source_changed = sub.src_patch_sig.is_some() && source_unchanged == Some(false);
             let replaced_in_raw = raw_blocks.iter().any(|rb| {
                 significant_overlap(sub.src_rect, rb.rect(), 0.30)
                     && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
@@ -548,9 +556,7 @@ mod tests {
             &[truncated],
             std::slice::from_ref(&completed),
             std::slice::from_ref(&completed),
-            None::<fn(&StickySubtitle) -> bool>,
-            Some(|_: &StickySubtitle| true),
-            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+            &FrameEvidence::with_source_unchanged(1, true),
         );
         assert!(res.surviving.is_empty());
         assert_eq!(res.new_blocks, vec![completed]);
@@ -628,9 +634,7 @@ mod tests {
             &[partial_left, partial_right],
             &[full_raw],
             &[],
-            None::<fn(&StickySubtitle) -> bool>,
-            Some(|_: &StickySubtitle| true),
-            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+            &FrameEvidence::with_source_unchanged(2, true),
         );
         assert!(res.removed_any);
         assert!(res.surviving.is_empty());
@@ -672,9 +676,7 @@ mod tests {
             &[sticky],
             std::slice::from_ref(&disjoint_raw),
             &[],
-            None::<fn(&StickySubtitle) -> bool>,
-            Some(|_: &StickySubtitle| false),
-            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+            &FrameEvidence::with_source_unchanged(1, false),
         );
         assert_eq!(res1.surviving.len(), 1);
         assert_eq!(res1.surviving[0].miss_count, 1);
@@ -684,9 +686,7 @@ mod tests {
             &res1.surviving,
             std::slice::from_ref(&disjoint_raw),
             &[],
-            None::<fn(&StickySubtitle) -> bool>,
-            Some(|_: &StickySubtitle| false),
-            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+            &FrameEvidence::with_source_unchanged(res1.surviving.len(), false),
         );
         assert!(
             res2.removed_any && res2.surviving.is_empty(),
@@ -743,9 +743,7 @@ mod tests {
             &[sub_a, sub_b],
             std::slice::from_ref(&scene2_raw),
             &[],
-            None::<fn(&StickySubtitle) -> bool>,
-            Some(|_: &StickySubtitle| true),
-            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+            &FrameEvidence::with_source_unchanged(2, true),
         );
         assert_eq!(
             res1.surviving.len(),
@@ -758,9 +756,7 @@ mod tests {
             &res1.surviving,
             std::slice::from_ref(&scene2_raw),
             std::slice::from_ref(&scene2_raw),
-            None::<fn(&StickySubtitle) -> bool>,
-            Some(|_: &StickySubtitle| true),
-            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+            &FrameEvidence::with_source_unchanged(res1.surviving.len(), true),
         );
         assert!(
             res2.removed_any && res2.surviving.is_empty(),
@@ -804,9 +800,7 @@ mod tests {
             &[sub],
             std::slice::from_ref(&disjoint_raw),
             &[],
-            None::<fn(&StickySubtitle) -> bool>,
-            Some(|_: &StickySubtitle| true),
-            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+            &FrameEvidence::with_source_unchanged(1, true),
         );
         assert_eq!(res1.surviving.len(), 1);
 
@@ -814,9 +808,7 @@ mod tests {
             &res1.surviving,
             &[],
             &[],
-            None::<fn(&StickySubtitle) -> bool>,
-            Some(|_: &StickySubtitle| true),
-            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+            &FrameEvidence::with_source_unchanged(res1.surviving.len(), true),
         );
         assert_eq!(res2.surviving.len(), 1);
 
@@ -824,9 +816,7 @@ mod tests {
             &res2.surviving,
             std::slice::from_ref(&disjoint_raw),
             &[],
-            None::<fn(&StickySubtitle) -> bool>,
-            Some(|_: &StickySubtitle| true),
-            None::<fn(&StickySubtitle) -> Option<Vec<u8>>>,
+            &FrameEvidence::with_source_unchanged(res2.surviving.len(), true),
         );
         assert_eq!(
             res3.surviving.len(),

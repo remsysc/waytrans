@@ -1,4 +1,30 @@
-use crate::types::{DialogueBlock, Rect};
+use crate::types::{DialogueBlock, OcrLine, Rect};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockRole {
+    Speaker,
+    Dialogue,
+    Prompt,
+    Choice,
+}
+
+impl BlockRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Speaker => "speaker",
+            Self::Dialogue => "dialogue",
+            Self::Prompt => "prompt",
+            Self::Choice => "choice",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassifiedBlock {
+    pub block: DialogueBlock,
+    pub role: BlockRole,
+    pub speaker: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VnSceneArchetype {
@@ -18,6 +44,216 @@ pub enum VnSceneArchetype {
         pinned_blocks: Vec<DialogueBlock>,
         new_blocks: Vec<DialogueBlock>,
     },
+}
+
+impl VnSceneArchetype {
+    pub fn into_classified_blocks(self) -> Vec<ClassifiedBlock> {
+        match self {
+            VnSceneArchetype::Empty => Vec::new(),
+            VnSceneArchetype::AdvDialogue {
+                speaker,
+                mut body,
+                extra_blocks,
+                anchor_rect,
+            } => {
+                body.left = anchor_rect.left;
+                body.top = anchor_rect.top;
+                body.right = anchor_rect.right;
+                body.bottom = anchor_rect.bottom;
+                let mut out = Vec::with_capacity(2 + extra_blocks.len());
+                let speaker_name = speaker.as_ref().map(|sp| sp.combined_text.trim().to_string());
+                if let Some(sp) = speaker {
+                    out.push(ClassifiedBlock {
+                        block: sp,
+                        role: BlockRole::Speaker,
+                        speaker: None,
+                    });
+                }
+                out.push(ClassifiedBlock {
+                    block: body,
+                    role: BlockRole::Dialogue,
+                    speaker: speaker_name,
+                });
+                for extra in extra_blocks {
+                    out.push(ClassifiedBlock {
+                        block: extra,
+                        role: BlockRole::Dialogue,
+                        speaker: None,
+                    });
+                }
+                out
+            }
+            VnSceneArchetype::ChoiceMenu {
+                choices,
+                prompt,
+                extra_blocks,
+            } => {
+                let mut out = Vec::with_capacity(choices.len() + usize::from(prompt.is_some()) + extra_blocks.len());
+                for ch in choices {
+                    out.push(ClassifiedBlock {
+                        block: ch,
+                        role: BlockRole::Choice,
+                        speaker: None,
+                    });
+                }
+                if let Some(p) = prompt {
+                    out.push(ClassifiedBlock {
+                        block: p,
+                        role: BlockRole::Prompt,
+                        speaker: None,
+                    });
+                }
+                for extra in extra_blocks {
+                    out.push(ClassifiedBlock {
+                        block: extra,
+                        role: BlockRole::Dialogue,
+                        speaker: None,
+                    });
+                }
+                out
+            }
+            VnSceneArchetype::NvlPage {
+                pinned_blocks,
+                new_blocks,
+            } => {
+                let mut out = Vec::with_capacity(pinned_blocks.len() + new_blocks.len());
+                for b in pinned_blocks.into_iter().chain(new_blocks) {
+                    out.push(ClassifiedBlock {
+                        block: b,
+                        role: BlockRole::Dialogue,
+                        speaker: None,
+                    });
+                }
+                out
+            }
+        }
+    }
+}
+
+pub fn strip_decorative_vn_brackets(s: &str) -> &str {
+    let mut t = s.trim();
+    for (open, close) in [('【', '】'), ('『', '』'), ('「', '」'), ('[', ']')] {
+        if t.starts_with(open) && t.ends_with(close) {
+            let inner = &t[open.len_utf8()..t.len() - close.len_utf8()];
+            if !inner.trim().is_empty() {
+                t = inner.trim();
+            }
+        }
+    }
+    t
+}
+
+pub fn is_speaker_nameplate_text(text: &str) -> bool {
+    let stripped = strip_decorative_vn_brackets(text);
+    let char_len = stripped.chars().count();
+    if stripped.is_empty() || stripped.contains('\n') || char_len > 16 {
+        return false;
+    }
+    let is_mystery_speaker = stripped.chars().all(|c| matches!(c, '？' | '?'));
+    if !is_mystery_speaker
+        && (stripped.contains('、')
+            || stripped.contains('，')
+            || stripped
+                .chars()
+                .last()
+                .map(|c| matches!(c, '。' | '！' | '？' | '!' | '?' | '…'))
+                .unwrap_or(false))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn is_speaker_above_body(speaker: &DialogueBlock, body: &DialogueBlock) -> bool {
+    let sp_text = speaker.combined_text.trim();
+    if !is_speaker_nameplate_text(sp_text) {
+        return false;
+    }
+    let char_len = strip_decorative_vn_brackets(sp_text).chars().count();
+    let max_vert_gap = ((speaker.height() as f64 * 2.5) as i32).max(110);
+    let gap = body.top - speaker.bottom;
+    let speaker_narrow = (speaker.width() as f64) < (body.width() as f64) * 0.55;
+    let aligned = (body.left - speaker.left).abs() <= 120
+        || (speaker.right > body.left && speaker.left < body.right);
+    body.top > speaker.top
+        && (-16..=max_vert_gap).contains(&gap)
+        && aligned
+        && speaker_narrow
+        && (body.combined_text.trim().chars().count() > char_len
+            || (body.width() as f64) > (speaker.width() as f64) * 1.3)
+}
+
+pub fn is_speaker_nameplate(block: &DialogueBlock, bodies: &[DialogueBlock]) -> bool {
+    bodies.iter().any(|body| is_speaker_above_body(block, body))
+}
+
+pub fn classify_block_roles(blocks: &[DialogueBlock], viewport_height: i32) -> Vec<ClassifiedBlock> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let bottom_threshold = if viewport_height > 200 {
+        (viewport_height as f64 * 0.64) as i32
+    } else {
+        650
+    };
+
+    let mut out: Vec<ClassifiedBlock> = blocks
+        .iter()
+        .map(|b| ClassifiedBlock {
+            block: b.clone(),
+            role: BlockRole::Dialogue,
+            speaker: None,
+        })
+        .collect();
+
+    let mut speaker_indices = Vec::new();
+    for i in 0..blocks.len() {
+        if !is_speaker_nameplate_text(&blocks[i].combined_text) {
+            continue;
+        }
+        let mut child_indices = Vec::new();
+        for j in 0..blocks.len() {
+            if i == j {
+                continue;
+            }
+            if is_speaker_above_body(&blocks[i], &blocks[j]) {
+                child_indices.push(j);
+            }
+        }
+        if !child_indices.is_empty() {
+            out[i].role = BlockRole::Speaker;
+            speaker_indices.push(i);
+            let sp = blocks[i].combined_text.trim().to_string();
+            for j in child_indices {
+                if out[j].speaker.is_none() {
+                    out[j].speaker = Some(sp.clone());
+                }
+            }
+        }
+    }
+
+    let mut prompt_count = 0usize;
+    let mut choice_count = 0usize;
+    for (i, b) in blocks.iter().enumerate() {
+        if speaker_indices.contains(&i) {
+            continue;
+        }
+        if b.top >= bottom_threshold || b.width() > 580 {
+            out[i].role = BlockRole::Prompt;
+            prompt_count += 1;
+        } else {
+            out[i].role = BlockRole::Choice;
+            choice_count += 1;
+        }
+    }
+    if !(prompt_count > 0 && choice_count > 0) {
+        for (i, cb) in out.iter_mut().enumerate() {
+            if !speaker_indices.contains(&i) {
+                cb.role = BlockRole::Dialogue;
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +378,7 @@ fn detect_choice_menu(
         return None;
     }
 
-    if looks_like_speaker_body(&candidates[0], &candidates[1]) {
+    if is_speaker_above_body(&candidates[0], &candidates[1]) {
         return None;
     }
 
@@ -163,14 +399,6 @@ fn detect_choice_menu(
         prompt,
         extra_blocks,
     })
-}
-
-fn looks_like_speaker_body(a: &DialogueBlock, b: &DialogueBlock) -> bool {
-    let a_short = a.lines.len() == 1 && a.combined_text.chars().count() <= 14;
-    let a_narrow = (a.width() as f64) < (b.width() as f64) * 0.55;
-    let vertical_gap = b.top - a.bottom;
-    let adjacent = vertical_gap >= -8 && vertical_gap <= 80;
-    a_short && a_narrow && adjacent
 }
 
 fn is_horizontal_choice_row(blocks: &[DialogueBlock]) -> bool {
@@ -236,20 +464,10 @@ fn is_nvl_page(blocks: &[DialogueBlock], viewport_w: i32, viewport_h: i32) -> bo
 fn split_adv_speaker_and_body(
     mut blocks: Vec<DialogueBlock>,
 ) -> (Option<DialogueBlock>, DialogueBlock, Vec<DialogueBlock>) {
-    if blocks.len() >= 2 {
-        let first = &blocks[0];
-        let second = &blocks[1];
-        let vertical_gap = second.top - first.bottom;
-        let is_short_header = first.lines.len() == 1
-            && first.combined_text.chars().count() <= 14
-            && first.width() < second.width()
-            && vertical_gap >= -4
-            && vertical_gap <= 80;
-        if is_short_header {
-            let speaker = blocks.remove(0);
-            let (body, extra) = merge_dialogue_body(blocks);
-            return (Some(speaker), body, extra);
-        }
+    if blocks.len() >= 2 && is_speaker_above_body(&blocks[0], &blocks[1]) {
+        let speaker = blocks.remove(0);
+        let (body, extra) = merge_dialogue_body(blocks);
+        return (Some(speaker), body, extra);
     }
     let (body, extra) = merge_dialogue_body(blocks);
     (None, body, extra)
@@ -383,7 +601,7 @@ fn split_horizontal_choice_blocks(blocks: &[DialogueBlock]) -> Vec<DialogueBlock
                     } else {
                         share.max(1)
                     };
-                    let line = crate::types::OcrLine {
+                    let line = OcrLine {
                         text: (*part).to_string(),
                         left: cursor_x,
                         top: block.top,

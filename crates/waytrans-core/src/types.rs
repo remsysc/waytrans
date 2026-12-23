@@ -62,6 +62,15 @@ impl Rect {
     pub fn area(&self) -> i64 {
         (self.width() as i64) * (self.height() as i64)
     }
+
+    pub fn translated(self, dx: i32, dy: i32) -> Self {
+        Self {
+            left: self.left + dx,
+            top: self.top + dy,
+            right: self.right + dx,
+            bottom: self.bottom + dy,
+        }
+    }
 }
 
 /// Return true if two bounding boxes overlap (with optional padding margin).
@@ -218,6 +227,18 @@ pub struct TextBlockStyle {
     pub busy_background: bool,
 }
 
+impl TextBlockStyle {
+    pub fn translated(mut self, dx: i32, dy: i32) -> Self {
+        if let Some(ref mut surf) = self.surface_rect {
+            *surf = surf.translated(dx, dy);
+        }
+        if let Some(ref mut ink) = self.ink_rect {
+            *ink = ink.translated(dx, dy);
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundPatch {
     pub left: i32,
@@ -258,6 +279,47 @@ pub struct OverlayItem {
     pub bg_gradient: Option<BackgroundGradient>,
     pub text_style: Option<TextBlockStyle>,
     pub mask_mode: MaskMode,
+}
+
+pub struct PlacedOverlayBlock<'a> {
+    pub bg_patch: Option<std::sync::Arc<BackgroundPatch>>,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    pub font_size: i32,
+    pub max_width: i32,
+    pub est_height: i32,
+    pub trans: &'a str,
+    pub src_rect: Rect,
+    pub bg_rgba: Option<[u8; 4]>,
+    pub bg_gradient: Option<BackgroundGradient>,
+    pub text_style: Option<TextBlockStyle>,
+    pub mask_mode: MaskMode,
+}
+
+impl OverlayItem {
+    pub fn from_placed_block(block: PlacedOverlayBlock<'_>, scan_offset: (i32, i32)) -> Self {
+        let (dx, dy) = scan_offset;
+        Self {
+            bg_patch: block
+                .bg_patch
+                .map(|p| std::sync::Arc::new(p.translated(dx, dy))),
+            pos_x: block.pos_x,
+            pos_y: block.pos_y,
+            font_size: block.font_size,
+            max_width: block.max_width,
+            est_height: block.est_height,
+            actual_w: block.max_width,
+            trans: block.trans.to_string(),
+            src_left_mon: dx + block.src_rect.left,
+            src_w: block.src_rect.width(),
+            src_top_mon: dy + block.src_rect.top,
+            src_bottom_mon: dy + block.src_rect.bottom,
+            bg_rgba: block.bg_rgba,
+            bg_gradient: block.bg_gradient,
+            text_style: block.text_style.map(|st| st.translated(dx, dy)),
+            mask_mode: block.mask_mode,
+        }
+    }
 }
 
 /// Structured rolling turn for context-aware LLM translation.
@@ -307,4 +369,61 @@ pub trait OcrEngine: Send + Sync {
         min_confidence: f32,
         min_line_confidence: f32,
     ) -> Result<Vec<OcrLine>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_placed_block_translates_surface_ink_patch_and_sets_actual_w() {
+        let patch = BackgroundPatch {
+            left: 10,
+            top: 20,
+            width: 30,
+            height: 40,
+            rgb: vec![0; 30 * 40 * 3],
+            mask: vec![255; 30 * 40],
+        };
+        let style = TextBlockStyle {
+            bg_rgba: [10, 20, 30, 200],
+            bg_gradient: None,
+            fg_rgb: Some([255, 255, 255]),
+            outline_rgba: None,
+            surface_rect: Some(Rect::from_xywh(5, 10, 100, 50)),
+            ink_rect: Some(Rect::from_xywh(12, 18, 80, 28)),
+            centered_in_surface: false,
+            busy_background: false,
+        };
+        let item = OverlayItem::from_placed_block(
+            PlacedOverlayBlock {
+                bg_patch: Some(std::sync::Arc::new(patch)),
+                pos_x: 112,
+                pos_y: 218,
+                font_size: 18,
+                max_width: 140,
+                est_height: 36,
+                trans: "Hello",
+                src_rect: Rect::from_xywh(12, 18, 80, 28),
+                bg_rgba: Some([10, 20, 30, 200]),
+                bg_gradient: None,
+                text_style: Some(style),
+                mask_mode: MaskMode::InkPatch,
+            },
+            (100, 200),
+        );
+
+        assert_eq!(item.actual_w, 140);
+        assert_eq!(item.max_width, 140);
+        assert_eq!(item.src_left_mon, 112);
+        assert_eq!(item.src_top_mon, 218);
+        assert_eq!(item.src_bottom_mon, 246);
+        assert_eq!(item.src_w, 80);
+        let st = item.text_style.unwrap();
+        assert_eq!(st.surface_rect, Some(Rect::from_xywh(105, 210, 100, 50)));
+        assert_eq!(st.ink_rect, Some(Rect::from_xywh(112, 218, 80, 28)));
+        let translated_patch = item.bg_patch.unwrap();
+        assert_eq!(translated_patch.left, 110);
+        assert_eq!(translated_patch.top, 220);
+    }
 }

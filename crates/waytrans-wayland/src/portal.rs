@@ -38,6 +38,34 @@ pub struct ResolvedWindowGeometry {
     pub tracked_hypr_address: Option<String>,
 }
 
+fn resolve_portal_fallback_geometry<G>(
+    stream_w: u32,
+    stream_h: u32,
+    portal_position: Option<(i32, i32)>,
+    portal_size: Option<(i32, i32)>,
+    allow_origin: bool,
+    monitor_for_point: G,
+) -> Option<ResolvedWindowGeometry>
+where
+    G: FnOnce(i32, i32) -> Option<OutputGeometry>,
+{
+    let (px, py) = portal_position.filter(|p| allow_origin || *p != (0, 0))?;
+    let (ww, wh) = portal_size
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map(|(w, h)| (w as u32, h as u32))
+        .unwrap_or((stream_w, stream_h));
+    let mon = monitor_for_point(
+        px.saturating_add((ww / 2) as i32),
+        py.saturating_add((wh / 2) as i32),
+    );
+    Some(ResolvedWindowGeometry {
+        window_rect: (px, py, ww, wh),
+        monitor_rect: mon.as_ref().map(|m| (m.x, m.y, m.width, m.height)),
+        monitor_name: mon.and_then(|m| m.name),
+        tracked_hypr_address: None,
+    })
+}
+
 pub fn resolve_window_geometry_for_stream<F, G>(
     stream_w: u32,
     stream_h: u32,
@@ -90,21 +118,14 @@ where
             });
         }
     }
-    let (px, py) = portal_position.filter(|p| clients.is_empty() || *p != (0, 0))?;
-    let (ww, wh) = portal_size
-        .filter(|(w, h)| *w > 0 && *h > 0)
-        .map(|(w, h)| (w as u32, h as u32))
-        .unwrap_or((stream_w, stream_h));
-    let mon = monitor_for_point(
-        px.saturating_add((ww / 2) as i32),
-        py.saturating_add((wh / 2) as i32),
-    );
-    Some(ResolvedWindowGeometry {
-        window_rect: (px, py, ww, wh),
-        monitor_rect: mon.as_ref().map(|m| (m.x, m.y, m.width, m.height)),
-        monitor_name: mon.and_then(|m| m.name),
-        tracked_hypr_address: None,
-    })
+    resolve_portal_fallback_geometry(
+        stream_w,
+        stream_h,
+        portal_position,
+        portal_size,
+        clients.is_empty(),
+        monitor_for_point,
+    )
 }
 
 pub fn resolve_virtual_geometry_for_stream<F, G>(
@@ -122,21 +143,15 @@ where
     ) -> Option<((i32, i32, u32, u32), (i32, i32, u32, u32), Option<String>)>,
     G: FnOnce(i32, i32) -> Option<OutputGeometry>,
 {
-    if let Some((px, py)) = portal_position.filter(|p| *p != (0, 0)) {
-        let (ww, wh) = portal_size
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .map(|(w, h)| (w as u32, h as u32))
-            .unwrap_or((stream_w, stream_h));
-        let mon = monitor_for_point(
-            px.saturating_add((ww / 2) as i32),
-            py.saturating_add((wh / 2) as i32),
-        );
-        return Some(ResolvedWindowGeometry {
-            window_rect: (px, py, ww, wh),
-            monitor_rect: mon.as_ref().map(|m| (m.x, m.y, m.width, m.height)),
-            monitor_name: mon.and_then(|m| m.name),
-            tracked_hypr_address: None,
-        });
+    if let Some(resolved) = resolve_portal_fallback_geometry(
+        stream_w,
+        stream_h,
+        portal_position,
+        portal_size,
+        false,
+        monitor_for_point,
+    ) {
+        return Some(resolved);
     }
     if let Some((region_rect, mon_rect, mon_name)) = locate_visually(monitors) {
         return Some(ResolvedWindowGeometry {

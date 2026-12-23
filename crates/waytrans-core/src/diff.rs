@@ -844,6 +844,30 @@ pub fn has_significant_change(
     diff_sum > threshold
 }
 
+pub fn border_ring_matches(prev_sig: &[u8], curr_sig: &[u8]) -> bool {
+    if prev_sig.len() != curr_sig.len() || curr_sig.is_empty() {
+        return false;
+    }
+    if border_ring_polarity_delta(prev_sig, curr_sig) != 0 {
+        return false;
+    }
+    let mut active = 0usize;
+    let mut diff_sum = 0u32;
+    let mut changed_cells = 0usize;
+    for (&a, &b) in prev_sig.iter().zip(curr_sig.iter()) {
+        if a == 128 || b == 128 {
+            continue;
+        }
+        active += 1;
+        let d = a.abs_diff(b);
+        diff_sum += d as u32;
+        if d > 24 {
+            changed_cells += 1;
+        }
+    }
+    active >= 24 && changed_cells < 28 && diff_sum <= 2400
+}
+
 /// Detect a high-confidence background polarity flip (e.g. choice highlight bar moving)
 /// from two 48x24 border ring signatures where masked cells are encoded as 128.
 /// Returns +1 for dark->light, -1 for light->dark, or 0 for no polarity flip.
@@ -879,6 +903,25 @@ pub fn border_ring_polarity_delta(prev: &[u8], curr: &[u8]) -> i8 {
     } else {
         0
     }
+}
+
+pub fn border_ring_luma_drift(prev: &[u8], curr: &[u8]) -> u8 {
+    if prev.len() != curr.len() || prev.is_empty() {
+        return 0;
+    }
+    let mut active = 0usize;
+    let mut signed_sum = 0i64;
+    for (&a, &b) in prev.iter().zip(curr.iter()) {
+        if a == 128 || b == 128 {
+            continue;
+        }
+        active += 1;
+        signed_sum += (b as i16 - a as i16) as i64;
+    }
+    if active < 24 {
+        return 0;
+    }
+    (signed_sum.abs() / active as i64).min(255) as u8
 }
 
 fn median_rgb(mut samples: Vec<[u8; 3]>) -> Option<[u8; 3]> {
@@ -1481,10 +1524,6 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
     })
 }
 
-pub fn sample_local_background_gradient(frame: &Frame, rect: Rect) -> Option<BackgroundGradient> {
-    sample_text_block_style(frame, rect).and_then(|s| s.bg_gradient)
-}
-
 pub fn underlay_signature(frame: &Frame, rect: Rect) -> Option<Vec<u8>> {
     if frame.width == 0 || frame.height == 0 {
         return None;
@@ -1538,7 +1577,8 @@ pub fn underlay_signature(frame: &Frame, rect: Rect) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn underlay_signature_changed(prev: &[u8], curr: &[u8]) -> bool {
+#[cfg(test)]
+fn underlay_signature_changed(prev: &[u8], curr: &[u8]) -> bool {
     if prev.len() != curr.len() || prev.len() % 6 != 0 {
         return true;
     }
@@ -1605,10 +1645,6 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
         }
     }
     opaque_strong >= 8 || transparent_strong >= 8
-}
-
-pub fn sample_local_background_rgba(frame: &Frame, rect: Rect) -> Option<[u8; 4]> {
-    sample_text_block_style(frame, rect).map(|s| s.bg_rgba)
 }
 
 #[cfg(test)]
@@ -1712,7 +1748,7 @@ mod tests {
             }
         }
         let frame = Frame::new(100, 80, rgb);
-        let sampled = sample_local_background_rgba(&frame, Rect::from_xywh(20, 25, 50, 20));
+        let sampled = sample_text_block_style(&frame, Rect::from_xywh(20, 25, 50, 20)).map(|s| s.bg_rgba);
         assert_eq!(sampled, Some([240, 235, 220, 255]));
     }
 
@@ -2228,6 +2264,60 @@ mod tests {
                 "wide unrelated text column on the left must not be swept as a narration cursor"
             );
         }
+    }
+
+    #[test]
+    fn fuzz_border_ring_luma_drift_and_polarity_invariants() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        assert_eq!(border_ring_luma_drift(&[], &[]), 0);
+        assert_eq!(border_ring_luma_drift(&[10; 10], &[20; 12]), 0);
+        assert_eq!(border_ring_luma_drift(&[20; 23], &[50; 23]), 0);
+
+        for case in 0..2000usize {
+            let len = match case % 5 {
+                0 => 0,
+                1 => (next_u64() % 30) as usize,
+                _ => 48 * 24,
+            };
+            let mut a = vec![0u8; len];
+            let mut b = vec![0u8; len];
+            for i in 0..len {
+                let r = next_u64();
+                a[i] = if r & 7 == 0 { 128 } else { (r >> 8) as u8 };
+                let r2 = next_u64();
+                b[i] = if r2 & 7 == 0 { 128 } else { (r2 >> 8) as u8 };
+            }
+            assert_eq!(border_ring_luma_drift(&a, &a), 0);
+            assert_eq!(
+                border_ring_luma_drift(&a, &b),
+                border_ring_luma_drift(&b, &a)
+            );
+            assert_eq!(
+                border_ring_polarity_delta(&a, &b),
+                -border_ring_polarity_delta(&b, &a)
+            );
+        }
+
+        for shift in [0u8, 1, 5, 6, 11, 25, 60] {
+            let base = vec![140u8; 48 * 24];
+            let shifted = vec![140u8.saturating_add(shift); 48 * 24];
+            assert_eq!(border_ring_luma_drift(&base, &shifted), shift);
+            assert_eq!(border_ring_luma_drift(&shifted, &base), shift);
+        }
+
+        let base = vec![180u8; 48 * 24];
+        let mut noisy = base.clone();
+        for (i, px) in noisy.iter_mut().enumerate() {
+            *px = if i % 2 == 0 { 184 } else { 176 };
+        }
+        assert_eq!(border_ring_luma_drift(&base, &noisy), 0);
     }
 }
 
