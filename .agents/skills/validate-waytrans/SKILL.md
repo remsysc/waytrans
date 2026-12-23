@@ -2,7 +2,7 @@
 name: validate-waytrans
 description: >-
   Run build, crate boundary, unit, and OCR fixture validation for the waytrans workspace.
-  Use before landing any PR or after changing crates in waytrans-core, waytrans-ocr, waytrans-wayland, or waytrans-cli.
+  Use before landing any PR or after changing crates in waytrans-core, waytrans-ocr, waytrans-wayland, waytrans-windows, waytrans-cli, or waytrans-shot.
 ---
 
 # Validate waytrans

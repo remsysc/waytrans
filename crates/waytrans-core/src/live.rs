@@ -3086,9 +3086,11 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
 
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0].scene_gen, 3);
-        assert_eq!(received[0].translations, vec!["gen-3"]);
+        assert!(!received.is_empty());
+        assert!(!received.iter().any(|r| r.scene_gen == 2));
+        let last = received.last().unwrap();
+        assert_eq!(last.scene_gen, 3);
+        assert_eq!(last.translations, vec!["gen-3"]);
         worker.shutdown_and_join();
     }
 

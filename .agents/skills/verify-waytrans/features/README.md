@@ -39,3 +39,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Live HUD toggle](./live-hud-toggle.md) covers starting `--live`, single-instance lock enforcement, and toggling off cleanly.
 - [Async LLM and glossary](./async-llm-and-glossary.md) covers non-blocking delayed OpenAI/Ollama translation, glossary injection, and cache persistence.
 - [OCR fixture accuracy](./ocr-fixture-accuracy.md) covers Japanese line extraction, masking, and blank-room rejection across game PNG fixtures.
+- [Headless parallel live playtest](./headless-parallel-live-playtest.md) covers running apps and isolated `waytrans --live` sidecars in parallel on headless Hyprland outputs with keyboard/mouse input, layer-shell inspection, and screenshot capture via `waytrans-shot`.
