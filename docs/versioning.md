@@ -42,7 +42,7 @@ python3 -m unittest tests/test_bump_version.py
 
 ## Automated GitHub releases
 
-`.github/workflows/release.yml` publishes releases from either a pushed `v*` tag or a manual `workflow_dispatch`. Manual runs can select a bump kind or provide an explicit version; `dry_run` previews the planned bump without changing Git. Successful releases verify the tag and tests, then build Linux `tar.gz` and Windows `zip` artifacts with SHA-256 checksum files.
+`.github/workflows/release.yml` publishes releases from either a pushed `v*` tag or a manual `workflow_dispatch`. Manual runs can select a bump kind or provide an explicit version; `dry_run` previews the planned bump without changing Git. Successful releases verify the tag and tests, then build the Linux `tar.gz` artifact with a SHA-256 checksum file.
 
 The version helper also provides release validation and changelog note extraction:
 

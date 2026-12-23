@@ -281,9 +281,6 @@ impl Drop for TessHandle {
 }
 
 fn load_tess_api() -> Result<TessApi> {
-    #[cfg(target_os = "windows")]
-    let candidates = ["tesseract55.dll", "tesseract54.dll", "tesseract53.dll", "libtesseract-5.dll", "tesseract.dll"];
-    #[cfg(not(target_os = "windows"))]
     let candidates = ["libtesseract.so.5", "libtesseract.so"];
 
     let mut last_err = String::new();
