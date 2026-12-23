@@ -1459,9 +1459,7 @@ fn single_frame_ocr_drop_during_background_shift_does_not_evict_unchanged_dialog
         &[dialogue_sub],
         std::slice::from_ref(&other_choice),
         std::slice::from_ref(&other_choice),
-        None::<fn(&waytrans_core::tracking::StickySubtitle) -> bool>,
-        Some(|_: &waytrans_core::tracking::StickySubtitle| false),
-        None::<fn(&waytrans_core::tracking::StickySubtitle) -> Option<Vec<u8>>>,
+        &waytrans_core::tracking::FrameEvidence::with_source_unchanged(1, false),
     );
     assert_eq!(
         res1.surviving.len(),
@@ -1475,9 +1473,7 @@ fn single_frame_ocr_drop_during_background_shift_does_not_evict_unchanged_dialog
         &res1.surviving,
         std::slice::from_ref(&other_choice),
         std::slice::from_ref(&other_choice),
-        None::<fn(&waytrans_core::tracking::StickySubtitle) -> bool>,
-        Some(|_: &waytrans_core::tracking::StickySubtitle| false),
-        None::<fn(&waytrans_core::tracking::StickySubtitle) -> Option<Vec<u8>>>,
+        &waytrans_core::tracking::FrameEvidence::with_source_unchanged(res1.surviving.len(), false),
     );
     assert!(
         res2.surviving.is_empty(),
@@ -2015,4 +2011,360 @@ fn non_self_capture_smart_vn_choice_toggle_updates_tick1_and_uses_warm_palette_z
 
     session.shutdown();
 }
+
+#[test]
+fn rapid_cold_down_then_immediate_up_toggle_before_settle_never_flashes_inverted() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150))
+        .with_smart_vn_pipeline(2);
+    let mut session = LiveSession::with_worker(
+        CompositingCapture {
+            state: Arc::clone(&state),
+            composites_overlay_in_stream: false,
+            reported_captures_own_overlay: false,
+            last_frame: None,
+        },
+        PixelAwareJapaneseOcr {
+            state: Arc::clone(&state),
+        },
+        CompositingOverlay {
+            state: Arc::clone(&state),
+        },
+        spawn_immediate_worker(),
+        None,
+        config,
+        t0,
+    );
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+    }
+
+    now += Duration::from_millis(16);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("cold DOWN toggle must redraw on tick 1");
+        assert!(bgs[0].map(|c| c[0] < 80).unwrap_or(false), "got {:?}", bgs[0]);
+        assert!(bgs[1].map(|c| c[0] > 200).unwrap_or(false), "got {:?}", bgs[1]);
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.ocr_calls = 0;
+        st.regions[0].bg = [235, 235, 235];
+        st.regions[0].fg = [45, 28, 18];
+        st.regions[1].bg = [34, 30, 26];
+        st.regions[1].fg = [240, 240, 240];
+    }
+
+    now += Duration::from_millis(16);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("rapid UP toggle before settle must redraw immediately without inverted flash");
+        let fgs = st.render_fgs.last().cloned().unwrap();
+        assert!(bgs[0].map(|c| c[0] > 200).unwrap_or(false), "choice 0 stayed inverted: {:?}", bgs[0]);
+        assert!(fgs[0].map(|c| c[0] < 100).unwrap_or(false), "choice 0 fg stayed inverted: {:?}", fgs[0]);
+        assert!(bgs[1].map(|c| c[0] < 80).unwrap_or(false), "choice 1 stayed inverted: {:?}", bgs[1]);
+        assert!(fgs[1].map(|c| c[0] > 180).unwrap_or(false), "choice 1 fg stayed inverted: {:?}", fgs[1]);
+    }
+
+    session.shutdown();
+}
+
+#[test]
+fn non_self_capture_inkpatch_choice_toggle_resamples_even_on_transient_ocr_miss() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150));
+    let mut session = LiveSession::with_worker(
+        CompositingCapture {
+            state: Arc::clone(&state),
+            composites_overlay_in_stream: false,
+            reported_captures_own_overlay: false,
+            last_frame: None,
+        },
+        PixelAwareJapaneseOcr {
+            state: Arc::clone(&state),
+        },
+        CompositingOverlay {
+            state: Arc::clone(&state),
+        },
+        spawn_immediate_worker(),
+        None,
+        config,
+        t0,
+    );
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.render_bgs.clear();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+        st.skip_ocr_region_idx = Some(0);
+    }
+
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let updated_bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("expected redraw after InkPatch choice highlight toggle");
+        assert_eq!(updated_bgs.len(), 2);
+        assert!(
+            updated_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+            "InkPatch choice 0 must resample dark bg even when OCR transiently misses it; got {:?}",
+            updated_bgs[0]
+        );
+        assert!(
+            updated_bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+            "InkPatch choice 1 must resample light bg; got {:?}",
+            updated_bgs[1]
+        );
+    }
+    session.shutdown();
+}
+
+#[test]
+fn same_polarity_pill_brightness_drift_resamples_overlay_with_zero_ocr() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[2].visible_in_game = false;
+    }
+    let t0 = Instant::now();
+    let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150))
+        .with_smart_vn_pipeline(2);
+    let mut session = LiveSession::with_worker(
+        CompositingCapture {
+            state: Arc::clone(&state),
+            composites_overlay_in_stream: false,
+            reported_captures_own_overlay: false,
+            last_frame: None,
+        },
+        PixelAwareJapaneseOcr {
+            state: Arc::clone(&state),
+        },
+        CompositingOverlay {
+            state: Arc::clone(&state),
+        },
+        spawn_immediate_worker(),
+        None,
+        config,
+        t0,
+    );
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 2);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.ocr_calls = 0;
+        st.regions[0].bg = [224, 224, 224];
+    }
+
+    now += Duration::from_millis(16);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("same-polarity pill dim (235 -> 224) must refresh overlay bg_rgba");
+        assert_eq!(st.ocr_calls, 0, "brightness drift refresh must not trigger OCR");
+        let c0 = bgs[0].expect("choice 0 bg_rgba");
+        assert!(
+            c0[0].abs_diff(224) <= 3,
+            "choice 0 bg_rgba must track dimmed pill 224; got {:?}",
+            c0
+        );
+    }
+
+    session.shutdown();
+}
+
+#[test]
+fn fuzz_pipewire_choice_toggles_and_brightness_drift_never_invert_or_stale() {
+    let mut seed: u64 = 0x243f_6a88_85a3_08d3;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for with_prompt in [false, true] {
+        let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+        if !with_prompt {
+            let mut st = state.lock().unwrap();
+            st.regions[2].visible_in_game = false;
+        }
+        let expected_count = if with_prompt { 3 } else { 2 };
+        let t0 = Instant::now();
+        let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150))
+            .with_smart_vn_pipeline(2);
+        let mut session = LiveSession::with_worker(
+            CompositingCapture {
+                state: Arc::clone(&state),
+                composites_overlay_in_stream: false,
+                reported_captures_own_overlay: false,
+                last_frame: None,
+            },
+            PixelAwareJapaneseOcr {
+                state: Arc::clone(&state),
+            },
+            CompositingOverlay {
+                state: Arc::clone(&state),
+            },
+            spawn_immediate_worker(),
+            None,
+            config,
+            t0,
+        );
+        let mut now = wait_for_initial_render(&mut session, &state, t0, expected_count);
+
+        let mut selected = 0usize;
+        let mut light_luma: u8 = 235;
+        let mut dark_luma: u8 = 34;
+
+        for step in 0..125usize {
+            let action = next_u64() % 10;
+            let mut toggled = false;
+            let mut drifted = false;
+            let dt_ms = match next_u64() % 4 {
+                0 => 16,
+                1 => 30,
+                2 => 60,
+                _ => 120,
+            };
+
+            {
+                let mut st = state.lock().unwrap();
+                st.skip_ocr_region_idx = None;
+                match action {
+                    0..=4 => {
+                        selected = 1 - selected;
+                        toggled = true;
+                        if next_u64() % 5 == 0 {
+                            st.skip_ocr_region_idx = Some(selected);
+                        }
+                    }
+                    5..=7 => {
+                        let choices = [212u8, 224, 235, 245];
+                        let next_luma = choices[(next_u64() as usize) % choices.len()];
+                        if next_luma.abs_diff(light_luma) >= 8 {
+                            light_luma = next_luma;
+                            drifted = true;
+                        }
+                    }
+                    8 => {
+                        let choices = [24u8, 34, 46];
+                        let next_dark = choices[(next_u64() as usize) % choices.len()];
+                        if next_dark.abs_diff(dark_luma) >= 8 {
+                            dark_luma = next_dark;
+                            drifted = true;
+                        }
+                    }
+                    _ => {}
+                }
+
+                let (bg0, fg0, bg1, fg1) = if selected == 0 {
+                    (
+                        [light_luma, light_luma, light_luma],
+                        [45, 28, 18],
+                        [dark_luma, dark_luma.saturating_sub(4), dark_luma.saturating_sub(8)],
+                        [240, 240, 240],
+                    )
+                } else {
+                    (
+                        [dark_luma, dark_luma.saturating_sub(4), dark_luma.saturating_sub(8)],
+                        [240, 240, 240],
+                        [light_luma, light_luma, light_luma],
+                        [45, 28, 18],
+                    )
+                };
+                st.regions[0].bg = bg0;
+                st.regions[0].fg = fg0;
+                st.regions[1].bg = bg1;
+                st.regions[1].fg = fg1;
+            }
+
+            now += Duration::from_millis(dt_ms);
+            session.tick(now);
+
+            let st = state.lock().unwrap();
+            let bgs = st
+                .render_bgs
+                .last()
+                .expect("overlay must keep active renders");
+            let c0 = bgs[0].expect("choice 0 bg");
+            let c1 = bgs[1].expect("choice 1 bg");
+            if selected == 0 {
+                assert!(
+                    c0[0] > 180 && c1[0] < 90,
+                    "fuzz step {step} (with_prompt={with_prompt}, toggled={toggled}, drifted={drifted}): inverted palette when choice 0 selected: c0={c0:?}, c1={c1:?}"
+                );
+                if drifted {
+                    assert!(
+                        c0[0].abs_diff(light_luma) <= 6,
+                        "fuzz step {step}: stale light brightness {c0:?} vs live {light_luma}"
+                    );
+                }
+            } else {
+                assert!(
+                    c1[0] > 180 && c0[0] < 90,
+                    "fuzz step {step} (with_prompt={with_prompt}, toggled={toggled}, drifted={drifted}): inverted palette when choice 1 selected: c0={c0:?}, c1={c1:?}"
+                );
+                if drifted {
+                    assert!(
+                        c1[0].abs_diff(light_luma) <= 6,
+                        "fuzz step {step}: stale light brightness {c1:?} vs live {light_luma}"
+                    );
+                }
+            }
+        }
+        session.shutdown();
+    }
+}
+
 

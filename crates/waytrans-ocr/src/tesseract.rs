@@ -1,10 +1,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use libloading::Library;
 use once_cell::sync::Lazy;
@@ -12,6 +9,8 @@ use regex::Regex;
 use waytrans_core::layout::{cluster_text_lines, is_cjk_char, is_cjk_keep_token, is_valid_japanese_dialogue};
 use waytrans_core::preprocess::preprocess_frame;
 use waytrans_core::{Frame, OcrEngine, OcrLine, Rect, Result, WaytransError};
+
+use crate::model_io::{download_file_atomic, DownloadConfig};
 
 static CJK_SPACE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"([一-龯ぁ-んァ-ヶ])\s+([一-龯ぁ-んァ-ヶ])").expect("valid regex")
@@ -89,38 +88,6 @@ fn has_models_in_dir(dir: &Path, langs: &[&str]) -> bool {
     })
 }
 
-static TESSDATA_DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn write_reader_atomically(reader: &mut impl io::Read, dest: &Path) -> io::Result<()> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("model.traineddata");
-    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
-        io::copy(reader, &mut file)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    Ok(())
-}
-
 pub fn ensure_tessdata_dir(tess_lang: &str, fast: bool) -> Option<PathBuf> {
     let sub_langs: Vec<&str> = tess_lang.split('+').map(str::trim).collect();
 
@@ -130,39 +97,15 @@ pub fn ensure_tessdata_dir(tess_lang: &str, fast: bool) -> Option<PathBuf> {
             return Some(fast_dir);
         }
         if sub_langs.iter().all(|s| *s == "jpn" || *s == "jpn_vert") {
-            let _guard = TESSDATA_DOWNLOAD_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if has_models_in_dir(&fast_dir, &sub_langs) {
-                return Some(fast_dir);
-            }
-            let agent = ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(5))
-                .timeout_read(Duration::from_secs(15))
-                .build();
+            let config = DownloadConfig::fast_background();
             let mut ok = true;
             for &(name, url) in TESSDATA_FAST_URLS {
                 if !sub_langs.contains(&name) {
                     continue;
                 }
                 let dest = fast_dir.join(format!("{name}.traineddata"));
-                if dest.exists() && fs::metadata(&dest).map(|m| m.len() > 500_000).unwrap_or(false) {
-                    continue;
-                }
-                match agent
-                    .get(url)
-                    .set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) waytrans")
-                    .call()
-                {
-                    Ok(resp) => {
-                        let mut reader = resp.into_reader();
-                        if write_reader_atomically(&mut reader, &dest).is_err() {
-                            ok = false;
-                        }
-                    }
-                    Err(_) => {
-                        ok = false;
-                    }
+                if download_file_atomic(url, &dest, 500_000, &config).is_err() {
+                    ok = false;
                 }
             }
             if ok && has_models_in_dir(&fast_dir, &sub_langs) {
@@ -200,10 +143,7 @@ pub fn setup_japanese_models() -> Result<()> {
         "Setting up high-accuracy Japanese OCR models in {}...",
         target_dir.display()
     );
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+    let config = DownloadConfig::setup();
 
     for &(name, url) in TESSDATA_BEST_URLS {
         let dest = target_dir.join(format!("{name}.traineddata"));
@@ -217,13 +157,8 @@ pub fn setup_japanese_models() -> Result<()> {
             }
         }
         println!("  ⬇ Downloading {name}.traineddata from GitHub (tessdata_best)...");
-        let resp = agent
-            .get(url)
-            .set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) waytrans")
-            .call()
+        download_file_atomic(url, &dest, 1_000_000, &config)
             .map_err(|e| WaytransError::Ocr(format!("Failed to download {name}.traineddata: {e}")))?;
-        let mut reader = resp.into_reader();
-        write_reader_atomically(&mut reader, &dest)?;
         println!("  ✓ Successfully downloaded {name}.traineddata");
     }
     println!("Model setup complete!");
@@ -1020,40 +955,5 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert!(nx0 <= 210, "expanded left {nx0} must include dropped leading glyphs at x=210");
         assert!(nx0 > 80, "expanded left {nx0} must not cross wide gutter into unrelated column");
         assert_eq!(nx1, 410);
-    }
-
-    #[test]
-    fn write_reader_atomically_commits_complete_file_and_cleans_up_on_error() {
-        struct FailingReader;
-        impl io::Read for FailingReader {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "simulated stream error"))
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!(
-            "waytrans_atomic_write_test_{}_{}",
-            std::process::id(),
-            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-
-        let ok_dest = dir.join("jpn.traineddata");
-        let mut cursor = io::Cursor::new(b"complete-model-bytes");
-        write_reader_atomically(&mut cursor, &ok_dest).unwrap();
-        assert_eq!(fs::read(&ok_dest).unwrap(), b"complete-model-bytes");
-
-        let fail_dest = dir.join("jpn_vert.traineddata");
-        let mut failing = FailingReader;
-        assert!(write_reader_atomically(&mut failing, &fail_dest).is_err());
-        assert!(!fail_dest.exists());
-
-        let entries: Vec<String> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec!["jpn.traineddata"]);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

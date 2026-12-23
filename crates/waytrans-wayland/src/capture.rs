@@ -912,7 +912,7 @@ pub fn check_capture_dependencies(need_slurp: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn which_exists(cmd: &str) -> bool {
+pub fn which_exists(cmd: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| {
             std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file())

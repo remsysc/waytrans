@@ -34,8 +34,10 @@ use waytrans_core::{
 
 enum OverlayCmd {
     Render {
-        items: Vec<PreparedDraw>,
-        ack: SyncSender<()>,
+        items: Vec<OverlayItem>,
+        source_obstacles: Vec<Rect>,
+        scan_offset: (i32, i32),
+        ack: SyncSender<Vec<Rect>>,
     },
     SetVisible {
         visible: bool,
@@ -73,6 +75,7 @@ struct WaylandApp {
     width: u32,
     height: u32,
     visible: bool,
+    exit: bool,
     current_items: Vec<PreparedDraw>,
     font_system: FontSystem,
     swash_cache: SwashCache,
@@ -1109,7 +1112,7 @@ pub fn prepare_draw_items(
         }
     }
 
-    resolve_subtitle_collisions(items, mon_h, &[], true);
+    resolve_subtitle_collisions(items, mon_h, source_obstacles, true);
 
     let mut prepared = Vec::with_capacity(items.len());
     let mut masks = Vec::with_capacity(items.len());
@@ -1227,7 +1230,9 @@ impl OutputHandler for WaylandApp {
 }
 
 impl LayerShellHandler for WaylandApp {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {}
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
+        self.exit = true;
+    }
 
     fn configure(
         &mut self,
@@ -1270,13 +1275,8 @@ delegate_shm!(WaylandApp);
 delegate_layer!(WaylandApp);
 delegate_registry!(WaylandApp);
 
-/// Native Wayland `zwlr_layer_shell_v1` click-through subtitle overlay.
 pub struct WaylandLayerOverlay {
     tx: Sender<OverlayCmd>,
-    mon_w: i32,
-    mon_h: i32,
-    font_system: FontSystem,
-    appearance: OverlayAppearance,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -1318,10 +1318,11 @@ impl WaylandLayerOverlay {
             width: mon_w,
             height: mon_h,
             visible: true,
+            exit: false,
             current_items: Vec::new(),
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
-            appearance: appearance.clone(),
+            appearance,
         };
 
         let _ = event_queue.roundtrip(&mut app);
@@ -1362,35 +1363,45 @@ impl WaylandLayerOverlay {
             }
         }
 
-        let resolved_w = app.width as i32;
-        let resolved_h = app.height as i32;
-
         let (tx, rx): (Sender<OverlayCmd>, Receiver<OverlayCmd>) = mpsc::channel();
         let worker = thread::spawn(move || loop {
             let _ = event_queue.dispatch_pending(&mut app);
             let _ = conn.flush();
+            if app.exit {
+                break;
+            }
 
             match rx.recv_timeout(Duration::from_millis(4)) {
-                Ok(OverlayCmd::Render { items, ack }) => {
-                    if app.current_items == items {
-                        let _ = ack.send(());
-                        continue;
+                Ok(OverlayCmd::Render {
+                    mut items,
+                    source_obstacles,
+                    scan_offset,
+                    ack,
+                }) => {
+                    let (prepared, masks) = prepare_draw_items(
+                        &mut items,
+                        &source_obstacles,
+                        scan_offset,
+                        app.width as i32,
+                        app.height as i32,
+                        &mut app.font_system,
+                        &app.appearance,
+                    );
+                    if app.current_items != prepared {
+                        app.current_items = prepared;
+                        app.draw_current();
+                        let _ = conn.flush();
+                        let _ = event_queue.roundtrip(&mut app);
                     }
-                    app.current_items = items;
-                    app.draw_current();
-                    let _ = conn.flush();
-                    let _ = event_queue.roundtrip(&mut app);
-                    let _ = ack.send(());
+                    let _ = ack.send(masks);
                 }
                 Ok(OverlayCmd::SetVisible { visible, ack }) => {
-                    if app.visible == visible {
-                        let _ = ack.send(());
-                        continue;
+                    if app.visible != visible {
+                        app.visible = visible;
+                        app.draw_current();
+                        let _ = conn.flush();
+                        let _ = event_queue.roundtrip(&mut app);
                     }
-                    app.visible = visible;
-                    app.draw_current();
-                    let _ = conn.flush();
-                    let _ = event_queue.roundtrip(&mut app);
                     let _ = ack.send(());
                 }
                 Ok(OverlayCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1400,10 +1411,6 @@ impl WaylandLayerOverlay {
 
         Ok(Self {
             tx,
-            mon_w: resolved_w,
-            mon_h: resolved_h,
-            font_system: FontSystem::new(),
-            appearance,
             worker: Some(worker),
         })
     }
@@ -1416,33 +1423,31 @@ impl OverlayRenderer for WaylandLayerOverlay {
         source_obstacles: &[Rect],
         scan_offset: (i32, i32),
     ) -> Result<Vec<Rect>> {
-        let (prepared, masks) = prepare_draw_items(
-            items,
-            source_obstacles,
-            scan_offset,
-            self.mon_w,
-            self.mon_h,
-            &mut self.font_system,
-            &self.appearance,
-        );
-
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        let _ = self.tx.send(OverlayCmd::Render {
-            items: prepared,
-            ack: ack_tx,
-        });
-        let _ = ack_rx.recv_timeout(Duration::from_millis(400));
-        Ok(masks)
+        self.tx
+            .send(OverlayCmd::Render {
+                items: items.to_vec(),
+                source_obstacles: source_obstacles.to_vec(),
+                scan_offset,
+                ack: ack_tx,
+            })
+            .map_err(|e| WaytransError::Overlay(format!("overlay render send failed: {e}")))?;
+        ack_rx
+            .recv_timeout(Duration::from_millis(400))
+            .map_err(|e| WaytransError::Overlay(format!("overlay render ack failed: {e}")))
     }
 
     fn set_visible(&mut self, visible: bool) -> Result<()> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        let _ = self.tx.send(OverlayCmd::SetVisible {
-            visible,
-            ack: ack_tx,
-        });
-        let _ = ack_rx.recv_timeout(Duration::from_millis(400));
-        Ok(())
+        self.tx
+            .send(OverlayCmd::SetVisible {
+                visible,
+                ack: ack_tx,
+            })
+            .map_err(|e| WaytransError::Overlay(format!("overlay visibility send failed: {e}")))?;
+        ack_rx
+            .recv_timeout(Duration::from_millis(400))
+            .map_err(|e| WaytransError::Overlay(format!("overlay visibility ack failed: {e}")))
     }
 
     fn shutdown(&mut self) {
@@ -1983,8 +1988,7 @@ mod tests {
     fn dialogue_banner_inplace_layout_stays_tight_covers_source_and_balances_wrap() {
         use std::path::PathBuf;
         use waytrans_core::diff::{
-            sample_background_patch, sample_local_background_gradient,
-            sample_local_background_rgba, sample_text_block_style,
+            sample_background_patch, sample_text_block_style,
         };
         use waytrans_core::layout::compute_smart_placement;
         use waytrans_core::types::DialogueBlock;
@@ -2039,6 +2043,7 @@ mod tests {
             let (pos_x, pos_y, font_size, max_w, est_h) =
                 compute_smart_placement(&block, trans, w as i32, h as i32, (0, 0));
             let rect = Rect::from_xywh(left, top, right - left, bottom - top);
+            let text_style = sample_text_block_style(&frame, rect);
             items.push(OverlayItem {
                 pos_x,
                 pos_y,
@@ -2053,12 +2058,13 @@ mod tests {
                 src_bottom_mon: bottom,
                 mask_mode: MaskMode::InkPatch,
                 bg_patch: sample_background_patch(&frame, rect).map(std::sync::Arc::new),
-                bg_rgba: sample_local_background_rgba(&frame, rect).map(|mut c| {
+                bg_rgba: text_style.map(|s| {
+                    let mut c = s.bg_rgba;
                     c[3] = waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
                     c
                 }),
-                bg_gradient: sample_local_background_gradient(&frame, rect),
-                text_style: sample_text_block_style(&frame, rect),
+                bg_gradient: text_style.and_then(|s| s.bg_gradient),
+                text_style,
             });
         }
         let mut font_system = FontSystem::new();
@@ -2216,7 +2222,7 @@ mod tests {
             waytrans_core::diff::underlay_signature(&composed_rgb(&composed), dlg_rect).unwrap();
 
         let mut next_base = pm.clone();
-        let bg_fill = sample_local_background_rgba(&frame, dlg_rect).unwrap();
+        let bg_fill = sample_text_block_style(&frame, dlg_rect).unwrap().bg_rgba;
         let bw = next_base.width() as usize;
         for py in 200usize..341usize {
             for px in 93usize..845usize {
@@ -2974,8 +2980,7 @@ mod tests {
     fn speaker_nameplate_on_dialogue_banner_renders_with_ink_patch_and_stays_bounded() {
         use std::path::PathBuf;
         use waytrans_core::diff::{
-            sample_background_patch, sample_local_background_gradient,
-            sample_local_background_rgba, sample_text_block_style,
+            sample_background_patch, sample_text_block_style,
         };
         use waytrans_core::layout::compute_smart_placement;
         use waytrans_core::{DialogueBlock, Frame};
@@ -3036,8 +3041,8 @@ mod tests {
                 src_bottom_mon: speaker_rect.bottom,
                 mask_mode: MaskMode::from_role("speaker"),
                 bg_patch: sample_background_patch(&frame, speaker_rect).map(std::sync::Arc::new),
-                bg_rgba: sample_local_background_rgba(&frame, speaker_rect),
-                bg_gradient: sample_local_background_gradient(&frame, speaker_rect),
+                bg_rgba: speaker_style.map(|s| s.bg_rgba),
+                bg_gradient: speaker_style.and_then(|s| s.bg_gradient),
                 text_style: speaker_style,
             },
             OverlayItem {

@@ -4,7 +4,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 
 use crate::appearance::relative_luminance;
-use crate::diff::sample_local_background_rgba;
+use crate::diff::sample_text_block_style;
 use crate::types::{significant_overlap, DialogueBlock, Frame, OcrLine, OverlayItem, Rect};
 
 static DATE_CLOCK_HUD_RE: Lazy<Regex> = Lazy::new(|| {
@@ -372,8 +372,8 @@ fn can_merge_paragraph_rows(upper: &[OcrLine], lower: &[OcrLine], frame: Option<
             bottom: l_bottom,
         };
         if let (Some([ur, ug, ub, _]), Some([lr, lg, lb, _])) = (
-            sample_local_background_rgba(frame, u_rect),
-            sample_local_background_rgba(frame, l_rect),
+            sample_text_block_style(frame, u_rect).map(|s| s.bg_rgba),
+            sample_text_block_style(frame, l_rect).map(|s| s.bg_rgba),
         ) {
             let u_luma = relative_luminance([ur, ug, ub]);
             let l_luma = relative_luminance([lr, lg, lb]);

@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use ort::session::Session;
 use ort::value::Tensor;
 use waytrans_core::{Frame, OcrEngine, OcrLine, Rect, Result, WaytransError};
 
-use crate::onnx::{
-    apply_rgb_masks_cow, download_file_atomic, ensure_ort_runtime, load_dictionary,
-    load_onnx_session, run_rec_batch,
+pub use crate::ort_runtime::ModelPaths as MeikiModelPaths;
+use crate::ort_runtime::{
+    apply_rgb_masks_cow, check_ort_available, load_dictionary, load_onnx_session, run_rec_batch,
+    setup_models, LazyOrtSessions, ModelSpec, DEFAULT_DICT_URL, DEFAULT_REC_URL,
 };
 
 const MEIKI_DET_WIDTH: u32 = 960;
@@ -16,96 +16,22 @@ const MEIKI_DET_THRESHOLD: f32 = 0.55;
 
 const DEFAULT_MEIKI_DET_URL: &str =
     "https://huggingface.co/rtr46/meiki.text.detect.v0/resolve/main/meiki.text.detect.v0.1.960x544.onnx";
-const DEFAULT_MEIKI_REC_URL: &str =
-    "https://huggingface.co/breezedeus/cnocr-ppocr-japan_PP-OCRv3/resolve/main/japan_PP-OCRv3_rec_infer.onnx";
-const DEFAULT_MEIKI_DICT_URL: &str =
-    "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/japan_dict.txt";
 
-/// Paths to the MeikiOCR D-FINE detector (`det.onnx`), recognizer (`rec.onnx`), and dictionary (`dict.txt`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MeikiModelPaths {
-    pub det_model: PathBuf,
-    pub rec_model: PathBuf,
-    pub dict_file: PathBuf,
-}
+pub const MEIKI_MODEL_SPEC: ModelSpec = ModelSpec {
+    label: "MeikiOCR",
+    subdir: "meiki",
+    dir_env: "WAYTRANS_MEIKI_MODEL_DIR",
+    det_url_env: "WAYTRANS_MEIKI_DET_URL",
+    rec_url_env: "WAYTRANS_MEIKI_REC_URL",
+    dict_url_env: "WAYTRANS_MEIKI_DICT_URL",
+    default_det_url: DEFAULT_MEIKI_DET_URL,
+    default_rec_url: DEFAULT_REC_URL,
+    default_dict_url: DEFAULT_DICT_URL,
+    cli_engine_flag: "meiki",
+};
 
-impl MeikiModelPaths {
-    pub fn from_dir(dir: &Path) -> Self {
-        Self {
-            det_model: dir.join("det.onnx"),
-            rec_model: dir.join("rec.onnx"),
-            dict_file: dir.join("dict.txt"),
-        }
-    }
-
-    pub fn default_dir() -> PathBuf {
-        if let Ok(p) = std::env::var("WAYTRANS_MEIKI_MODEL_DIR") {
-            if !p.trim().is_empty() {
-                return PathBuf::from(p);
-            }
-        }
-        dirs::data_local_dir()
-            .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("/tmp"))
-                    .join(".local/share")
-            })
-            .join("waytrans")
-            .join("models")
-            .join("meiki")
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        let mut missing = Vec::new();
-        for (label, path) in [
-            ("det.onnx", &self.det_model),
-            ("rec.onnx", &self.rec_model),
-            ("dict.txt", &self.dict_file),
-        ] {
-            if !path.is_file() {
-                missing.push(format!("{label} ({})", path.display()));
-            }
-        }
-        if !missing.is_empty() {
-            return Err(WaytransError::Ocr(format!(
-                "MeikiOCR models not found: {}. Run `waytrans --setup-models --ocr-engine meiki`, place det.onnx/rec.onnx/dict.txt in {}, or set WAYTRANS_MEIKI_MODEL_DIR.",
-                missing.join(", "),
-                self.det_model
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .display()
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Download MeikiOCR D-FINE detector + Japanese recognizer + dictionary into the model directory.
 pub fn setup_meiki_models(model_dir: Option<&Path>) -> Result<MeikiModelPaths> {
-    let dir = model_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(MeikiModelPaths::default_dir);
-    let paths = MeikiModelPaths::from_dir(&dir);
-
-    let det_url = std::env::var("WAYTRANS_MEIKI_DET_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MEIKI_DET_URL.to_string());
-    let rec_url = std::env::var("WAYTRANS_MEIKI_REC_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MEIKI_REC_URL.to_string());
-    let dict_url = std::env::var("WAYTRANS_MEIKI_DICT_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MEIKI_DICT_URL.to_string());
-
-    println!("Setting up MeikiOCR models in {}...", dir.display());
-    download_file_atomic(&det_url, &paths.det_model, 100_000)?;
-    download_file_atomic(&rec_url, &paths.rec_model, 100_000)?;
-    download_file_atomic(&dict_url, &paths.dict_file, 1_000)?;
-    println!("MeikiOCR models ready.");
-    Ok(paths)
+    setup_models(&MEIKI_MODEL_SPEC, model_dir)
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +42,6 @@ pub struct DfineDetTensor {
     pub scale: f32,
 }
 
-/// Letterbox-resize raw RGB frame into `[0.0, 1.0]` NCHW tensor for D-FINE detection.
 pub fn preprocess_dfine_det_frame(
     frame: &Frame,
     mask_rects: &[Rect],
@@ -160,8 +85,6 @@ pub fn preprocess_dfine_det_frame(
     }
 }
 
-/// Extract text line bounding boxes from D-FINE `[x1, y1, x2, y2]` box predictions and confidence scores.
-/// Accepts either normalized `[0..=1]` coordinates or letterboxed pixel coordinates `[0..=det_w, 0..=det_h]`.
 pub fn extract_dfine_boxes(
     boxes: &[f32],
     scores: &[f32],
@@ -230,18 +153,17 @@ struct MeikiSessions {
     dict: Vec<String>,
 }
 
-/// MeikiOCR engine using D-FINE text line detection + CTC Japanese recognition.
 pub struct MeikiOcr {
     paths: MeikiModelPaths,
-    sessions: Mutex<Option<MeikiSessions>>,
+    sessions: LazyOrtSessions<MeikiSessions>,
 }
 
 impl MeikiOcr {
     pub fn new(model_dir: Option<PathBuf>) -> Self {
-        let dir = model_dir.unwrap_or_else(MeikiModelPaths::default_dir);
+        let dir = model_dir.unwrap_or_else(|| MeikiModelPaths::default_dir(&MEIKI_MODEL_SPEC));
         Self {
             paths: MeikiModelPaths::from_dir(&dir),
-            sessions: Mutex::new(None),
+            sessions: LazyOrtSessions::new(),
         }
     }
 
@@ -250,43 +172,7 @@ impl MeikiOcr {
     }
 
     pub fn check_available(&self) -> Result<String> {
-        let rt = ensure_ort_runtime()?;
-        self.paths.validate()?;
-        Ok(format!("{} ({})", rt.version, rt.dylib_path))
-    }
-
-    fn ensure_sessions(&self) -> Result<()> {
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| WaytransError::Ocr("MeikiOCR session mutex poisoned".into()))?;
-        if guard.is_some() {
-            return Ok(());
-        }
-        let rt = ensure_ort_runtime()?;
-        self.paths.validate()?;
-        let dict = load_dictionary(&self.paths.dict_file)?;
-        let intra_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 4))
-            .unwrap_or(2);
-        let (det, det_input_name, _) =
-            load_onnx_session(&rt.env, &self.paths.det_model, intra_threads)?;
-        let det_needs_orig_sizes = det
-            .inputs()
-            .iter()
-            .any(|i| i.name() == "orig_target_sizes");
-        let (rec, rec_input_name, rec_output_name) =
-            load_onnx_session(&rt.env, &self.paths.rec_model, intra_threads)?;
-        *guard = Some(MeikiSessions {
-            det,
-            det_input_name,
-            det_needs_orig_sizes,
-            rec,
-            rec_input_name,
-            rec_output_name,
-            dict,
-        });
-        Ok(())
+        check_ort_available(&self.paths, &MEIKI_MODEL_SPEC)
     }
 }
 
@@ -303,103 +189,130 @@ impl OcrEngine for MeikiOcr {
         if frame.width == 0 || frame.height == 0 {
             return Ok(Vec::new());
         }
-        self.ensure_sessions()?;
         let masked_frame = apply_rgb_masks_cow(frame, mask_rects);
         let det_tensor =
             preprocess_dfine_det_frame(&masked_frame, &[], MEIKI_DET_WIDTH, MEIKI_DET_HEIGHT);
 
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| WaytransError::Ocr("MeikiOCR session mutex poisoned".into()))?;
-        let sessions = guard
-            .as_mut()
-            .ok_or_else(|| WaytransError::Ocr("MeikiOCR sessions failed to initialize".into()))?;
+        self.sessions.with_initialized(
+            &self.paths,
+            &MEIKI_MODEL_SPEC,
+            |rt, paths, intra_threads| {
+                let dict = load_dictionary(&paths.dict_file)?;
+                let (det, det_input_name, _) =
+                    load_onnx_session(&rt.env, &paths.det_model, intra_threads)?;
+                let det_needs_orig_sizes = det
+                    .inputs()
+                    .iter()
+                    .any(|i| i.name() == "orig_target_sizes");
+                let (rec, rec_input_name, rec_output_name) =
+                    load_onnx_session(&rt.env, &paths.rec_model, intra_threads)?;
+                Ok(MeikiSessions {
+                    det,
+                    det_input_name,
+                    det_needs_orig_sizes,
+                    rec,
+                    rec_input_name,
+                    rec_output_name,
+                    dict,
+                })
+            },
+            |sessions| {
+                let det_input = Tensor::from_array((
+                    [1usize, 3, det_tensor.height as usize, det_tensor.width as usize],
+                    det_tensor.data,
+                ))
+                .map_err(|e| {
+                    WaytransError::Ocr(format!("Failed building Meiki det input: {e}"))
+                })?;
 
-        let det_input = Tensor::from_array((
-            [1usize, 3, det_tensor.height as usize, det_tensor.width as usize],
-            det_tensor.data,
-        ))
-        .map_err(|e| WaytransError::Ocr(format!("Failed building Meiki det input: {e}")))?;
-
-        let det_outputs = if sessions.det_needs_orig_sizes {
-            let orig_sizes = Tensor::from_array((
-                [1usize, 2],
-                vec![det_tensor.width as i64, det_tensor.height as i64],
-            ))
-            .map_err(|e| WaytransError::Ocr(format!("Failed building orig_target_sizes: {e}")))?;
-            sessions
-                .det
-                .run(ort::inputs![
-                    sessions.det_input_name.as_str() => det_input,
-                    "orig_target_sizes" => orig_sizes
-                ])
-                .map_err(|e| WaytransError::Ocr(format!("Meiki D-FINE inference failed: {e}")))?
-        } else {
-            sessions
-                .det
-                .run(ort::inputs![sessions.det_input_name.as_str() => det_input])
-                .map_err(|e| WaytransError::Ocr(format!("Meiki D-FINE inference failed: {e}")))?
-        };
-
-        let mut boxes_vec: Option<Vec<f32>> = None;
-        let mut scores_vec: Option<Vec<f32>> = None;
-        for (name, val) in det_outputs.iter() {
-            if let Ok((shape, data)) = val.try_extract_tensor::<f32>() {
-                if name.contains("box") || shape.last() == Some(&4) {
-                    boxes_vec = Some(data.to_vec());
-                } else if name.contains("score") || shape.len() == 2 || shape.len() == 1 {
-                    scores_vec = Some(data.to_vec());
-                }
-            }
-        }
-        drop(det_outputs);
-
-        let (Some(raw_boxes), Some(raw_scores)) = (boxes_vec, scores_vec) else {
-            return Err(WaytransError::Ocr(
-                "Meiki D-FINE output did not contain expected boxes and scores tensors".into(),
-            ));
-        };
-
-        let boxes = extract_dfine_boxes(
-            &raw_boxes,
-            &raw_scores,
-            det_tensor.scale,
-            det_tensor.width,
-            det_tensor.height,
-            frame.width,
-            frame.height,
-            MEIKI_DET_THRESHOLD,
-        );
-        if boxes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let box_pairs: Vec<(Rect, Rect)> = boxes
-            .into_iter()
-            .map(|rect| {
-                let h = rect.height().max(1);
-                let pad_left = ((h as f32 * 0.04).round() as i32).clamp(1, 3);
-                let pad_right = ((h as f32 * 0.16).round() as i32).clamp(4, 14);
-                let pad_y = ((h as f32 * 0.08).round() as i32).clamp(2, 6);
-                let padded = Rect {
-                    left: (rect.left - pad_left).clamp(0, frame.width as i32 - 1),
-                    top: (rect.top - pad_y).clamp(0, frame.height as i32 - 1),
-                    right: (rect.right + pad_right).clamp(rect.left + 1, frame.width as i32),
-                    bottom: (rect.bottom + pad_y).clamp(rect.top + 1, frame.height as i32),
+                let det_outputs = if sessions.det_needs_orig_sizes {
+                    let orig_sizes = Tensor::from_array((
+                        [1usize, 2],
+                        vec![det_tensor.width as i64, det_tensor.height as i64],
+                    ))
+                    .map_err(|e| {
+                        WaytransError::Ocr(format!("Failed building orig_target_sizes: {e}"))
+                    })?;
+                    sessions
+                        .det
+                        .run(ort::inputs![
+                            sessions.det_input_name.as_str() => det_input,
+                            "orig_target_sizes" => orig_sizes
+                        ])
+                        .map_err(|e| {
+                            WaytransError::Ocr(format!("Meiki D-FINE inference failed: {e}"))
+                        })?
+                } else {
+                    sessions
+                        .det
+                        .run(ort::inputs![sessions.det_input_name.as_str() => det_input])
+                        .map_err(|e| {
+                            WaytransError::Ocr(format!("Meiki D-FINE inference failed: {e}"))
+                        })?
                 };
-                (rect, padded)
-            })
-            .collect();
 
-        run_rec_batch(
-            &mut sessions.rec,
-            &sessions.rec_input_name,
-            &sessions.rec_output_name,
-            &sessions.dict,
-            &masked_frame,
-            &box_pairs,
-            min_line_confidence,
+                let mut boxes_vec: Option<Vec<f32>> = None;
+                let mut scores_vec: Option<Vec<f32>> = None;
+                for (name, val) in det_outputs.iter() {
+                    if let Ok((shape, data)) = val.try_extract_tensor::<f32>() {
+                        if name.contains("box") || shape.last() == Some(&4) {
+                            boxes_vec = Some(data.to_vec());
+                        } else if name.contains("score") || shape.len() == 2 || shape.len() == 1 {
+                            scores_vec = Some(data.to_vec());
+                        }
+                    }
+                }
+                drop(det_outputs);
+
+                let (Some(raw_boxes), Some(raw_scores)) = (boxes_vec, scores_vec) else {
+                    return Err(WaytransError::Ocr(
+                        "Meiki D-FINE output did not contain expected boxes and scores tensors"
+                            .into(),
+                    ));
+                };
+
+                let boxes = extract_dfine_boxes(
+                    &raw_boxes,
+                    &raw_scores,
+                    det_tensor.scale,
+                    det_tensor.width,
+                    det_tensor.height,
+                    frame.width,
+                    frame.height,
+                    MEIKI_DET_THRESHOLD,
+                );
+                if boxes.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let box_pairs: Vec<(Rect, Rect)> = boxes
+                    .into_iter()
+                    .map(|rect| {
+                        let h = rect.height().max(1);
+                        let pad_left = ((h as f32 * 0.04).round() as i32).clamp(1, 3);
+                        let pad_right = ((h as f32 * 0.16).round() as i32).clamp(4, 14);
+                        let pad_y = ((h as f32 * 0.08).round() as i32).clamp(2, 6);
+                        let padded = Rect {
+                            left: (rect.left - pad_left).clamp(0, frame.width as i32 - 1),
+                            top: (rect.top - pad_y).clamp(0, frame.height as i32 - 1),
+                            right: (rect.right + pad_right)
+                                .clamp(rect.left + 1, frame.width as i32),
+                            bottom: (rect.bottom + pad_y).clamp(rect.top + 1, frame.height as i32),
+                        };
+                        (rect, padded)
+                    })
+                    .collect();
+
+                run_rec_batch(
+                    &mut sessions.rec,
+                    &sessions.rec_input_name,
+                    &sessions.rec_output_name,
+                    &sessions.dict,
+                    &masked_frame,
+                    &box_pairs,
+                    min_line_confidence,
+                )
+            },
         )
     }
 }
@@ -421,7 +334,6 @@ mod tests {
         assert_eq!(tensor.width, 960);
         assert_eq!(tensor.height, 544);
         assert!((tensor.scale - 0.5).abs() < 1e-4);
-        // Masked pixel at (20, 20) maps to (10, 10) in det space -> 0.0
         assert_eq!(tensor.data[10 * 960 + 10], 0.0);
         frame.rgb[0] = 200;
     }

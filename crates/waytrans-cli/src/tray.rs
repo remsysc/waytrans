@@ -7,39 +7,26 @@ pub struct TrayState {
     pub running: Arc<AtomicBool>,
 }
 
-#[cfg(target_os = "linux")]
 pub struct TrayGuard {
     handle: ksni::Handle<WaytransTray>,
 }
 
-#[cfg(target_os = "linux")]
 impl TrayGuard {
     pub fn refresh(&self) {
         self.handle.update(|_| {});
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for TrayGuard {
     fn drop(&mut self) {
         self.handle.shutdown();
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub struct TrayGuard;
-
-#[cfg(not(target_os = "linux"))]
-impl TrayGuard {
-    pub fn refresh(&self) {}
-}
-
-#[cfg(target_os = "linux")]
 struct WaytransTray {
     state: TrayState,
 }
 
-#[cfg(target_os = "linux")]
 fn build_badge_icon(active: bool) -> Vec<ksni::Icon> {
     let w = 24i32;
     let h = 24i32;
@@ -82,7 +69,6 @@ fn build_badge_icon(active: bool) -> Vec<ksni::Icon> {
     }]
 }
 
-#[cfg(target_os = "linux")]
 impl ksni::Tray for WaytransTray {
     fn id(&self) -> String {
         "waytrans".to_string()
@@ -148,15 +134,9 @@ impl ksni::Tray for WaytransTray {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub fn start_tray(state: TrayState) -> Option<TrayGuard> {
     let service = ksni::TrayService::new(WaytransTray { state });
     let handle = service.handle();
     service.spawn();
     Some(TrayGuard { handle })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn start_tray(_state: TrayState) -> Option<TrayGuard> {
-    None
 }

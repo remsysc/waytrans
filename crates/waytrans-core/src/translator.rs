@@ -168,21 +168,8 @@ pub fn apply_glossary(text: &str, glossary: &HashMap<String, String>) -> String 
     out
 }
 
-/// If glossary substitution resolves an entire CJK block (e.g. a character nameplate)
-/// into target-language text with no remaining CJK characters, return it directly
-/// so machine translation cannot corrupt or rename it.
-fn strip_decorative_vn_brackets(s: &str) -> &str {
-    let mut t = s.trim();
-    for (open, close) in [('【', '】'), ('『', '』'), ('「', '」'), ('[', ']')] {
-        if t.starts_with(open) && t.ends_with(close) {
-            let inner = &t[open.len_utf8()..t.len() - close.len_utf8()];
-            if !inner.trim().is_empty() {
-                t = inner.trim();
-            }
-        }
-    }
-    t
-}
+use crate::context::{build_context_cache_key, compact_jp, enforce_locked_names, ContextPack};
+use crate::vn_layout::{classify_block_roles, strip_decorative_vn_brackets, ClassifiedBlock};
 
 pub fn pure_glossary_translation(
     text: &str,
@@ -944,101 +931,25 @@ pub struct BlockMeta {
     pub speaker: String,
 }
 
+pub fn block_metas_from_classified(classified: &[ClassifiedBlock]) -> Vec<BlockMeta> {
+    classified
+        .iter()
+        .enumerate()
+        .map(|(i, cb)| BlockMeta {
+            index: i,
+            text: cb.block.combined_text.trim().to_string(),
+            role: cb.role.as_str(),
+            speaker: cb.speaker.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
 pub fn detect_block_roles_and_speakers(
     blocks: &[DialogueBlock],
     viewport_height: i32,
 ) -> Vec<BlockMeta> {
-    if blocks.is_empty() {
-        return Vec::new();
-    }
-    let bottom_threshold = if viewport_height > 200 {
-        (viewport_height as f64 * 0.64) as i32
-    } else {
-        650
-    };
-
-    let mut metas: Vec<BlockMeta> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| BlockMeta {
-            index: i,
-            text: b.combined_text.trim().to_string(),
-            role: "dialogue",
-            speaker: String::new(),
-        })
-        .collect();
-
-    let mut speaker_indices = Vec::new();
-    for i in 0..blocks.len() {
-        let sp = metas[i].text.clone();
-        let stripped_sp = strip_decorative_vn_brackets(&sp);
-        let char_len = stripped_sp.chars().count();
-        if stripped_sp.is_empty() || stripped_sp.contains('\n') || char_len > 16 {
-            continue;
-        }
-        let is_mystery_speaker = stripped_sp.chars().all(|c| matches!(c, '？' | '?'));
-        if !is_mystery_speaker
-            && (stripped_sp.contains('、')
-                || stripped_sp.contains('，')
-                || stripped_sp
-                    .chars()
-                    .last()
-                    .map(|c| matches!(c, '。' | '！' | '？' | '!' | '?' | '…'))
-                    .unwrap_or(false))
-        {
-            continue;
-        }
-        let max_vert_gap = ((blocks[i].height() as f64 * 2.5) as i32).max(110);
-        let mut child_indices = Vec::new();
-        for j in 0..blocks.len() {
-            if i == j {
-                continue;
-            }
-            let gap = blocks[j].top - blocks[i].bottom;
-            let speaker_narrow = (blocks[i].width() as f64) < (blocks[j].width() as f64) * 0.55;
-            if blocks[j].top > blocks[i].top
-                && (-16..=max_vert_gap).contains(&gap)
-                && (blocks[j].left - blocks[i].left).abs() <= 120
-                && speaker_narrow
-                && (metas[j].text.chars().count() > char_len
-                    || (blocks[j].width() as f64) > (blocks[i].width() as f64) * 1.3)
-            {
-                child_indices.push(j);
-            }
-        }
-        if !child_indices.is_empty() {
-            metas[i].role = "speaker";
-            speaker_indices.push(i);
-            for j in child_indices {
-                if metas[j].speaker.is_empty() {
-                    metas[j].speaker = sp.clone();
-                }
-            }
-        }
-    }
-
-    let mut prompt_count = 0usize;
-    let mut choice_count = 0usize;
-    for (i, b) in blocks.iter().enumerate() {
-        if speaker_indices.contains(&i) {
-            continue;
-        }
-        if b.top >= bottom_threshold || b.width() > 580 {
-            metas[i].role = "prompt";
-            prompt_count += 1;
-        } else {
-            metas[i].role = "choice";
-            choice_count += 1;
-        }
-    }
-    if !(prompt_count > 0 && choice_count > 0) {
-        for (i, m) in metas.iter_mut().enumerate() {
-            if !speaker_indices.contains(&i) {
-                m.role = "dialogue";
-            }
-        }
-    }
-    metas
+    let classified = classify_block_roles(blocks, viewport_height);
+    block_metas_from_classified(&classified)
 }
 
 pub fn parse_llm_json_array(raw_text: &str, expected_len: usize) -> Option<Vec<String>> {
@@ -1949,8 +1860,10 @@ impl TranslatorService {
         target_lang: &str,
         scene_sig: &str,
         last_turn_key: &str,
+        context_pack: Option<&ContextPack>,
     ) {
-        for (i, (m, tr)) in metas.iter().zip(out.into_iter()).enumerate() {
+        let profile = self.profile.as_deref().unwrap_or("");
+        for (i, (m, mut tr)) in metas.iter().zip(out.into_iter()).enumerate() {
             if llm_hit_glossary[i] || llm_hit_cache[i] {
                 continue;
             }
@@ -1961,7 +1874,19 @@ impl TranslatorService {
                 continue;
             }
             if !tr.is_empty() {
-                let turn_ctx = format!("{}|{}", m.speaker, last_turn_key);
+                if let Some(pack) = context_pack {
+                    let (corrected, _) = enforce_locked_names(&tr, pack);
+                    tr = corrected;
+                }
+                let turn_ctx = Self::build_turn_cache_ctx(
+                    self.engine,
+                    source_lang,
+                    target_lang,
+                    profile,
+                    m,
+                    last_turn_key,
+                    context_pack,
+                );
                 self.store_translation(
                     self.engine,
                     source_lang,
@@ -1985,6 +1910,61 @@ impl TranslatorService {
         }
     }
 
+    fn build_turn_cache_ctx(
+        engine: Engine,
+        source_lang: &str,
+        target_lang: &str,
+        profile: &str,
+        meta: &BlockMeta,
+        last_turn_key: &str,
+        context_pack: Option<&ContextPack>,
+    ) -> String {
+        if let Some(pack) = context_pack {
+            let speaker_target = if !meta.speaker.is_empty() {
+                meta.speaker.as_str()
+            } else if meta.role == "speaker" {
+                meta.text.as_str()
+            } else {
+                ""
+            };
+            let target_compact = compact_jp(speaker_target);
+            let speaker_id = if target_compact.is_empty() {
+                None
+            } else {
+                pack.speaker_cards
+                    .iter()
+                    .find(|c| {
+                        compact_jp(&c.canonical_jp) == target_compact
+                            || c.aliases.iter().any(|a| compact_jp(a) == target_compact)
+                    })
+                    .map(|c| c.id)
+            };
+            build_context_cache_key(
+                engine.as_str(),
+                source_lang,
+                target_lang,
+                profile,
+                speaker_id,
+                pack.glossary_version,
+                last_turn_key,
+            )
+        } else {
+            format!("{}|{}", meta.speaker, last_turn_key)
+        }
+    }
+
+    fn history_from_context_pack(pack: &ContextPack) -> Vec<DialogueTurn> {
+        pack.cross_scene_turns
+            .iter()
+            .chain(pack.current_scene_turns.iter())
+            .map(|t| DialogueTurn {
+                speaker: t.speaker.clone().unwrap_or_default(),
+                source: t.source.clone(),
+                translation: t.translation.clone(),
+            })
+            .collect()
+    }
+
     pub fn translate_contextual_blocks(
         &self,
         blocks: &[DialogueBlock],
@@ -1993,10 +1973,57 @@ impl TranslatorService {
         source_lang: &str,
         target_lang: &str,
     ) -> Vec<String> {
+        self.translate_contextual_blocks_internal(
+            blocks,
+            None,
+            None,
+            dialogue_history,
+            viewport_height,
+            source_lang,
+            target_lang,
+        )
+    }
+
+    pub fn translate_contextual_blocks_with_context(
+        &self,
+        blocks: &[DialogueBlock],
+        classified: Option<&[ClassifiedBlock]>,
+        context_pack: Option<&ContextPack>,
+        viewport_height: i32,
+        source_lang: &str,
+        target_lang: &str,
+    ) -> Vec<String> {
+        let pack_history = context_pack.map(Self::history_from_context_pack);
+        let history = pack_history.as_deref().unwrap_or(&[]);
+        self.translate_contextual_blocks_internal(
+            blocks,
+            classified,
+            context_pack,
+            history,
+            viewport_height,
+            source_lang,
+            target_lang,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn translate_contextual_blocks_internal(
+        &self,
+        blocks: &[DialogueBlock],
+        classified: Option<&[ClassifiedBlock]>,
+        context_pack: Option<&ContextPack>,
+        dialogue_history: &[DialogueTurn],
+        viewport_height: i32,
+        source_lang: &str,
+        target_lang: &str,
+    ) -> Vec<String> {
         if blocks.is_empty() {
             return Vec::new();
         }
-        let metas = detect_block_roles_and_speakers(blocks, viewport_height);
+        let metas = match classified {
+            Some(cb) if cb.len() == blocks.len() => block_metas_from_classified(cb),
+            _ => detect_block_roles_and_speakers(blocks, viewport_height),
+        };
         let scene_sig: String = metas
             .iter()
             .map(|m| m.text.as_str())
@@ -2005,6 +2032,7 @@ impl TranslatorService {
 
         if self.engine != Engine::Google {
             let active_glossary = self.active_glossary();
+            let profile = self.profile.as_deref().unwrap_or("");
             let last_turn_key = dialogue_history
                 .last()
                 .map(|t| format!("{}:{}", t.speaker, t.source))
@@ -2039,7 +2067,15 @@ impl TranslatorService {
                         continue;
                     }
                 }
-                let turn_ctx = format!("{}|{}", m.speaker, last_turn_key);
+                let turn_ctx = Self::build_turn_cache_ctx(
+                    self.engine,
+                    source_lang,
+                    target_lang,
+                    profile,
+                    m,
+                    &last_turn_key,
+                    context_pack,
+                );
                 if let Some(hit) = self.lookup_cached(
                     self.engine,
                     &m.text,
@@ -2069,6 +2105,7 @@ impl TranslatorService {
                     target_lang,
                     &scene_sig,
                     &last_turn_key,
+                    context_pack,
                 );
                 return llm_results;
             }
@@ -2080,21 +2117,13 @@ impl TranslatorService {
             return self.batch_translate_texts(&texts, source_lang, target_lang);
         }
 
-        let bottom_threshold = if viewport_height > 200 {
-            (viewport_height as f64 * 0.64) as i32
-        } else {
-            650
-        };
         let mut prompt_indices = Vec::new();
         let mut choice_indices = Vec::new();
-        for (i, b) in blocks.iter().enumerate() {
-            if metas.get(i).map(|m| m.role == "speaker").unwrap_or(false) {
-                continue;
-            }
-            if b.top >= bottom_threshold || b.width() > 580 {
-                prompt_indices.push(i);
-            } else {
-                choice_indices.push(i);
+        for (i, m) in metas.iter().enumerate() {
+            match m.role {
+                "prompt" => prompt_indices.push(i),
+                "choice" => choice_indices.push(i),
+                _ => {}
             }
         }
         let has_choices_and_prompt = !prompt_indices.is_empty() && !choice_indices.is_empty();
@@ -2994,6 +3023,7 @@ mod tests {
             "en",
             "scene-1",
             "",
+            None,
         );
 
         assert_eq!(llm_results[0], "Original cached line A");
