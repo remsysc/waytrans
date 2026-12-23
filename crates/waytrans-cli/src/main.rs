@@ -28,14 +28,8 @@ use waytrans_ocr::{
 #[cfg(target_os = "linux")]
 use waytrans_wayland::{
     check_slurp_dependency, copy_to_clipboard, get_active_monitor_geometry,
-    get_open_window_identities, notify_fallback, select_region_slurp, CaptureBackendPreference,
-    GrimCapture, WaylandCapture, WaylandLayerOverlay,
-};
-
-#[cfg(target_os = "windows")]
-use waytrans_windows::{
-    copy_to_clipboard, get_active_monitor_geometry, get_open_window_identities, notify_fallback,
-    signal_stop_live, WindowsCapture, WindowsLiveInstance, WindowsOverlay,
+    get_monitor_for_point, get_open_window_identities, notify_fallback, select_region_slurp,
+    CaptureBackendPreference, GrimCapture, WaylandCapture, WaylandLayerOverlay,
 };
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -697,7 +691,7 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     };
 
-    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+    let (mut mon_x, mut mon_y, mut mon_w, mut mon_h) = get_active_monitor_geometry();
     let (scan_x, scan_y, scan_w, scan_h) = if use_fullscreen {
         match args.zone {
             CliZone::Bottom => {
@@ -714,6 +708,14 @@ fn run_live_loop(args: &Args) -> i32 {
                     notify_fallback("Live Mode", "Selected region was too small.", "waytrans");
                     let _ = fs::remove_file(&pid_path);
                     return 0;
+                }
+                if let Some(mon) =
+                    get_monitor_for_point(rx + (rw / 2) as i32, ry + (rh / 2) as i32)
+                {
+                    mon_x = mon.x;
+                    mon_y = mon.y;
+                    mon_w = mon.width;
+                    mon_h = mon.height;
                 }
                 (rx, ry, rw, rh)
             }
@@ -755,13 +757,21 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     };
     let capture_backend_name = capture.backend_name();
+    let (_, _, active_scan_w, active_scan_h) = capture.scan_geometry();
+    let (_, _, overlay_mon_w, overlay_mon_h) = capture.monitor_geometry();
+    let target_output = capture.monitor_name();
     info!(
         "Live capture backend: {} (captures_own_overlay={})",
         capture_backend_name,
         capture.captures_own_overlay()
     );
 
-    let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
+    let overlay = match WaylandLayerOverlay::new_for_output(
+        overlay_mon_w,
+        overlay_mon_h,
+        target_output.as_deref(),
+        appearance,
+    ) {
         Ok(o) => o,
         Err(e) => {
             notify_fallback("Overlay Error", &e.to_string(), "waytrans");
@@ -773,7 +783,7 @@ fn run_live_loop(args: &Args) -> i32 {
     notify_fallback(
         "Game HUD Mode Active",
         &format!(
-            "🎮 Monitoring ({scan_w}x{scan_h}) [{engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
+            "🎮 Monitoring ({active_scan_w}x{active_scan_h}) [{engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
         ),
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
@@ -878,7 +888,13 @@ fn run_oneshot(args: &Args) -> i32 {
         }
     };
     let (rx, ry, rw, rh) = region;
-    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
+    let (mon_x, mon_y, mon_w, mon_h, mon_name) =
+        if let Some(mon) = get_monitor_for_point(rx + (rw / 2) as i32, ry + (rh / 2) as i32) {
+            (mon.x, mon.y, mon.width, mon.height, mon.name)
+        } else {
+            let (x, y, w, h) = get_active_monitor_geometry();
+            (x, y, w, h, None)
+        };
     let mut capture = GrimCapture::new(rx, ry, rw, rh, mon_x, mon_y, mon_w, mon_h);
     let frame = match capture.capture() {
         Ok(f) => f,
@@ -966,7 +982,9 @@ fn run_oneshot(args: &Args) -> i32 {
     }
     if !args.no_overlay {
         let appearance = resolve_overlay_appearance(args).unwrap_or_default();
-        if let Ok(mut overlay) = WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
+        if let Ok(mut overlay) =
+            WaylandLayerOverlay::new_for_output(mon_w, mon_h, mon_name.as_deref(), appearance)
+        {
             let scan_offset = (rx - mon_x, ry - mon_y);
             let mut items = build_oneshot_overlay_items(
                 &frame,
@@ -989,251 +1007,19 @@ fn run_oneshot(args: &Args) -> i32 {
     0
 }
 
-#[cfg(target_os = "windows")]
-fn stop_live() -> bool {
-    signal_stop_live()
-}
-
-#[cfg(target_os = "windows")]
-fn run_live_loop(args: &Args) -> i32 {
-    let Some(instance) = WindowsLiveInstance::acquire() else {
-        signal_stop_live();
-        println!("Live translation stopped.");
-        return 0;
-    };
-
-    let ocr = DynamicOcr::new(
-        args.ocr_engine.into(),
-        true,
-        true,
-        args.onnx_model_dir.clone(),
-    );
-    if let Err(e) = ocr.check_available() {
-        notify_fallback("Live Mode Error", &e.to_string(), "waytrans");
-        return 1;
-    }
-
-    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
-    let (scan_x, scan_y, scan_w, scan_h) = match args.zone {
-        CliZone::Bottom => {
-            let sh = ((mon_h as f64 * 0.35) as u32).max(1);
-            (mon_x, mon_y + (mon_h - sh) as i32, mon_w, sh)
-        }
-        CliZone::All => (mon_x, mon_y, mon_w, mon_h),
-    };
-
-        let (engine, resolved_api_url, resolved_model) =
-        resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
-
-    let capture =
-        match WindowsCapture::new(scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h) {
-            Ok(c) => c,
-            Err(e) => {
-                notify_fallback("Capture Error", &e.to_string(), "waytrans");
-                return 1;
-            }
-        };
-
-    let appearance = match resolve_overlay_appearance(args) {
-        Ok(a) => a,
-        Err(e) => {
-            notify_fallback("Config Error", &e.to_string(), "waytrans");
-            return 1;
-        }
-    };
-    let overlay = match WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, appearance) {
-        Ok(o) => o,
-        Err(e) => {
-            notify_fallback("Overlay Error", &e.to_string(), "waytrans");
-            return 1;
-        }
-    };
-
-    let resolved_profile = args.profile.clone().or_else(|| {
-        get_active_window_identity()
-            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
-    });
-    let translator = Arc::new(
-        TranslatorService::new(
-            engine,
-            resolved_api_url.clone(),
-            resolved_model.clone(),
-            None,
-        )
-        .with_profile(resolved_profile),
-    );
-    translator.load_persistent_cache();
-
-    let running = Arc::new(AtomicBool::new(true));
-    {
-        let r = Arc::clone(&running);
-        let _ = ctrlc::set_handler(move || {
-            r.store(false, Ordering::SeqCst);
-        });
-    }
-
-    let tray_state = tray::TrayState {
-        enabled: Arc::new(AtomicBool::new(true)),
-        running: Arc::clone(&running),
-            };
-    let _tray_guard = if !args.no_tray {
-        tray::start_tray(tray_state.clone())
-    } else {
-        None
-    };
-
-    let base_interval = Duration::from_secs_f64(args.interval.max(0.05));
-    let effective_psm = if matches!(args.zone, CliZone::Bottom) {
-        6
-    } else {
-        11
-    };
-    let config = LiveSessionConfig::new(
-        args.source.clone(),
-        args.target.clone(),
-        effective_psm,
-                base_interval,
-    );
-    let mut session = LiveSession::new(
-        capture,
-        ocr,
-        overlay,
-        Arc::clone(&translator),
-        config,
-        Instant::now(),
-    );
-
-    while running.load(Ordering::SeqCst) && !instance.stop_requested() {
-        let is_enabled = tray_state.enabled.load(Ordering::Relaxed);
-        session.set_paused(!is_enabled);
-        if !is_enabled {
-            thread::sleep(Duration::from_millis(100));
-            continue;
-        }
-        let current_style = *tray_state.style.lock().unwrap();
-        session.set_style(current_style);
-        let next_delay = session.tick(Instant::now());
-        thread::sleep(next_delay);
-    }
-
-    session.shutdown();
-    translator.save_persistent_cache();
-    if engine == Engine::OpenAi {
-        unload_local_ollama_model(resolved_api_url.as_deref(), resolved_model.as_deref());
-    }
-    info!("Windows live translation stopped cleanly");
-    0
-}
-
-#[cfg(target_os = "windows")]
-fn run_oneshot(args: &Args) -> i32 {
-    let (mon_x, mon_y, mon_w, mon_h) = get_active_monitor_geometry();
-    let mut capture =
-        match WindowsCapture::new(mon_x, mon_y, mon_w, mon_h, mon_x, mon_y, mon_w, mon_h) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("Capture error: {e}");
-                return 1;
-            }
-        };
-    let frame = match capture.capture() {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Capture error: {e}");
-            return 1;
-        }
-    };
-    let ocr = DynamicOcr::new(
-        args.ocr_engine.into(),
-        false,
-        false,
-        args.onnx_model_dir.clone(),
-    );
-    let blocks = match read_blocks_from_frame(&ocr, &frame, &args.source, args.psm, &[], 45.0, 62.0)
-    {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("OCR error: {e}");
-            return 1;
-        }
-    };
-    if blocks.is_empty() {
-        return 0;
-    }
-    let source_text: String = blocks
-        .iter()
-        .map(|b| b.combined_text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let resolved_profile = args.profile.clone().or_else(|| {
-        get_active_window_identity()
-            .and_then(|(title, class)| find_profile_for_window(&title, &class, None))
-    });
-    let (engine, resolved_api_url, resolved_model) =
-        resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
-    let translator = TranslatorService::new(engine, resolved_api_url, resolved_model, None)
-        .with_profile(resolved_profile);
-    let translations = translator.translate_contextual_blocks(
-        &blocks,
-        frame.height as i32,
-        &[],
-        &args.source,
-        &args.target,
-    );
-    let translated_lines: Vec<&str> = translations
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let translated = if !translated_lines.is_empty() {
-        translated_lines.join("\n")
-    } else {
-        match translator.translate_single(&source_text, &args.source, &args.target) {
-            Ok(t) if !t.trim().is_empty() => t,
-            Ok(_) => return 0,
-            Err(e) => {
-                eprintln!("Translation error: {e}");
-                return 1;
-            }
-        }
-    };
-    if !args.no_clipboard {
-        copy_to_clipboard(&translated);
-    }
-    if !args.no_overlay {
-        let appearance = resolve_overlay_appearance(args).unwrap_or_default();
-        if let Ok(mut overlay) = WindowsOverlay::new(mon_x, mon_y, mon_w, mon_h, appearance) {
-            let mut items = build_oneshot_overlay_items(
-                &frame,
-                &blocks,
-                &translations,
-                &translated,
-                mon_w as i32,
-                mon_h as i32,
-                (0, 0),
-            );
-            let _ = overlay.update_subtitles(&mut items, &[], (0, 0));
-            let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
-            thread::sleep(Duration::from_secs(wait_secs));
-            overlay.shutdown();
-        }
-    }
-    0
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(target_os = "linux"))]
 fn run_live_loop(_args: &Args) -> i32 {
     eprintln!("Live capture/overlay backend is not yet implemented on this platform.");
     1
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(target_os = "linux"))]
 fn run_oneshot(_args: &Args) -> i32 {
     eprintln!("Oneshot capture/overlay backend is not yet implemented on this platform.");
     1
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(target_os = "linux"))]
 fn stop_live() -> bool {
     false
 }

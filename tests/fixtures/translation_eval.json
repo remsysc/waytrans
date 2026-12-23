@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic translation evaluation corpus covering name traps, idiom traps, pronoun traps, and the five Persona 4 Golden problem sentences from docs/prd/translation-quality.md.",
+  "cases": [
+    {
+      "id": "p4g_name_yosuke_speaker",
+      "category": "name_trap",
+      "profile": "persona4",
+      "role": "speaker",
+      "source": "花村 陽介",
+      "mock_response": "Yosuke Hanamura",
+      "must_include": ["Yosuke Hanamura"],
+      "must_exclude": ["Yousuke", "Hanamura-kun"],
+      "term_group": "yosuke",
+      "canonical_term": "Yosuke"
+    },
+    {
+      "id": "p4g_name_nanako_speaker",
+      "category": "name_trap",
+      "profile": "persona4",
+      "role": "speaker",
+      "source": "菜々子",
+      "mock_response": "Nanako",
+      "must_include": ["Nanako"],
+      "must_exclude": ["Vegetable", "Child"],
+      "term_group": "nanako",
+      "canonical_term": "Nanako"
+    },
+    {
+      "id": "p4g_name_contact_yukiko",
+      "category": "name_trap",
+      "profile": "persona4",
+      "role": "choice",
+      "source": "雪子に連絡を",
+      "mock_response": "Contact Yukiko",
+      "must_include": ["Yukiko"],
+      "must_exclude": ["temple", "snow", "Snow Child"],
+      "term_group": "yukiko",
+      "canonical_term": "Yukiko"
+    },
+    {
+      "id": "p4g_name_contact_chie",
+      "category": "name_trap",
+      "profile": "persona4",
+      "role": "choice",
+      "source": "千枝に連絡を",
+      "mock_response": "Contact Chie",
+      "must_include": ["Chie"],
+      "must_exclude": ["Ryuji", "thousand", "branch"],
+      "term_group": "chie",
+      "canonical_term": "Chie"
+    },
+    {
+      "id": "p4g_name_nanako_full",
+      "category": "name_trap",
+      "profile": "persona4",
+      "role": "dialogue",
+      "source": "菜々子はもう寝たのか？",
+      "mock_response": "Did Nanako already go to sleep?",
+      "must_include": ["Nanako"],
+      "must_exclude": ["Vegetable", "Child"],
+      "term_group": "nanako",
+      "canonical_term": "Nanako"
+    },
+    {
+      "id": "p4g_name_yosuke_dialogue",
+      "category": "name_trap",
+      "profile": "persona4",
+      "role": "dialogue",
+      "source": "陽介、ちょっと待ってくれ。",
+      "mock_response": "Yosuke, wait a second.",
+      "must_include": ["Yosuke"],
+      "must_exclude": ["Yousuke"],
+      "term_group": "yosuke",
+      "canonical_term": "Yosuke"
+    },
+    {
+      "id": "p4g_idiom_what_on_earth",
+      "category": "idiom_trap",
+      "profile": "persona4",
+      "role": "dialogue",
+      "speaker": "花村 陽介",
+      "source": "どうなってんだ一体…？",
+      "mock_response": "What on earth is going on...?",
+      "must_include": ["What"],
+      "must_exclude": ["one body", "unified"],
+      "term_group": null,
+      "canonical_term": null
+    },
+    {
+      "id": "p4g_idiom_cant_be_helped",
+      "category": "idiom_trap",
+      "profile": "persona4",
+      "role": "dialogue",
+      "speaker": "花村 陽介",
+      "source": "しょうがないな、行くか。",
+      "mock_response": "Can't be helped. Shall we go?",
+      "must_include": ["helped"],
+      "must_exclude": ["no ginger", "no way to do"],
+      "term_group": null,
+      "canonical_term": null
+    },
+    {
+      "id": "p4g_idiom_dont_mind",
+      "category": "idiom_trap",
+      "profile": "persona4",
+      "role": "dialogue",
+      "speaker": "里中 千枝",
+      "source": "あんまり気にするなよ。",
+      "mock_response": "Don't worry about it too much.",
+      "must_include": ["worry"],
+      "must_exclude": ["make it spirit", "do spirit"],
+      "term_group": null,
+      "canonical_term": null
+    },
+    {
+      "id": "p4g_pronoun_ask_her",
+      "category": "pronoun_trap",
+      "profile": "persona4",
+      "role": "dialogue",
+      "speaker": "花村 陽介",
+      "history": [
+        {
+          "speaker": "天城 雪子",
+          "source": "私、見てしまったんです。",
+          "translation": "I saw it."
+        }
+      ],
+      "source": "彼女にちゃんと聞いたのか？",
+      "mock_response": "Did you actually ask her?",
+      "must_include": ["her"],
+      "must_exclude": ["him", "girlfriend"],
+      "term_group": null,
+      "canonical_term": null
+    },
+    {
+      "id": "p4g_pronoun_leave_it_to_me",
+      "category": "pronoun_trap",
+      "profile": "persona4",
+      "role": "dialogue",
+      "speaker": "花村 陽介",
+      "source": "ここは俺に任せろ！",
+      "mock_response": "Leave this to me!",
+      "must_include": ["me"],
+      "must_exclude": ["him", "her"],
+      "term_group": null,
+      "canonical_term": null
+    },
+    {
+      "id": "p4g_pronoun_chie_she",
+      "category": "pronoun_trap",
+      "profile": "persona4",
+      "role": "dialogue",
+      "speaker": "花村 陽介",
+      "history": [
+        {
+          "speaker": "里中 千枝",
+          "source": "あたしが先に行くよ！",
+          "translation": "I'll go ahead!"
+        }
+      ],
+      "source": "あいつ、また先走ってるな。",
+      "mock_response": "She's rushing ahead again.",
+      "must_include": ["She"],
+      "must_exclude": ["He"],
+      "term_group": null,
+      "canonical_term": null
+    }
+  ]
+}

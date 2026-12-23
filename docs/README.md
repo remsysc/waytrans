@@ -1,6 +1,6 @@
 # Waytrans documentation map
 
-This index maps every document in the `waytrans` repository, lists the five Rust workspace crates, and records stale documentation found against the current Rust codebase.
+This index maps every document in the `waytrans` repository, lists the four Rust workspace crates, and records stale documentation found against the current Rust codebase.
 
 ## Repository document inventory
 
@@ -26,7 +26,7 @@ The table below covers every documentation, specification, and website page in t
 
 ## Workspace crate map
 
-The Rust workspace in [Cargo.toml](../Cargo.toml) sets `edition = "2021"` and `version = "1.0.0-alpha.2"` across five crates.
+The Rust workspace in [Cargo.toml](../Cargo.toml) sets `edition = "2021"` and `version = "1.0.0-alpha.2"` across four crates.
 
 ```bash
 wc -l crates/*/*/*.rs crates/*/*.rs 2>/dev/null
@@ -37,7 +37,6 @@ wc -l crates/*/*/*.rs crates/*/*.rs 2>/dev/null
 | `waytrans-core` | [crates/waytrans-core](../crates/waytrans-core) | Core types, frame diffing, `SurfacePalette` caching, preprocessing, layout/collision, multi-frame tracking, async translation worker, caching, and glossary profiles |
 | `waytrans-ocr` | [crates/waytrans-ocr](../crates/waytrans-ocr) | ONNX Runtime (`ort`) scene-text detection/recognition and dynamic `libtesseract` FFI (`libloading`), TSV parsing, CJK gutter splitting, model downloads, and fixture tests |
 | `waytrans-wayland` | [crates/waytrans-wayland](../crates/waytrans-wayland) | `xdg-desktop-portal` + PipeWire capture (with `grim` fallback), Wayland `OutputHandler` geometry, `zwlr_layer_shell_v1` click-through overlay via `tiny-skia` and `cosmic-text`, `wl-copy`, and `notify-send` |
-| `waytrans-windows` | [crates/waytrans-windows](../crates/waytrans-windows) | `Windows.Graphics.Capture` (`captures_own_overlay() == false`) and click-through `WDA_EXCLUDEFROMCAPTURE` layered overlay |
 | `waytrans-cli` | [crates/waytrans-cli](../crates/waytrans-cli) | CLI parser, `build.rs` git version stamp, single-instance lock, live HUD loop, one-shot flow, and `ksni` system tray |
 
 ## Stale documentation observed

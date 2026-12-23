@@ -1,4 +1,5 @@
 pub mod appearance;
+pub mod context;
 pub mod diff;
 pub mod layout;
 pub mod live;
