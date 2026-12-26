@@ -9,10 +9,10 @@ use crate::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
 use crate::context::{ContextPack, ContextStore, Role, TurnRecord, DEFAULT_CONTEXT_BUDGET_CHARS};
 use crate::diff::{
     border_ring_luma_drift, border_ring_matches, border_ring_polarity_delta,
-    border_ring_signature,
-    compute_image_signature, has_significant_change, region_patch_signature,
-    sample_background_patch, sample_text_block_style, underlay_cell_coverage,
-    underlay_signature, underlay_signature_changed_masked,
+    border_ring_signature, compute_image_signature, has_significant_change,
+    patch_changed_only_by_luma_transform, region_patch_signature, sample_background_patch,
+    sample_text_block_style, underlay_cell_coverage, underlay_signature,
+    underlay_signature_changed_masked,
 };
 use crate::layout::compute_smart_placement;
 use crate::ocr::read_blocks_from_frame;
@@ -78,11 +78,16 @@ fn build_frame_evidence(
                         .map(|g| g.border_unchanged(frame, s))
                         .unwrap_or(false),
                     source_unchanged: None,
+                    source_luma_only: false,
                     refreshed_patch_sig: None,
                 }
             } else if let Some(dirty_rects) = selective_dirty_rects {
                 let is_dirty = dirty_rects.iter().any(|&r| r == s.src_rect);
-                let src_ok = !is_dirty || source_patch_unchanged(frame, s);
+                let (src_ok, source_luma_only) = if is_dirty {
+                    source_patch_status(frame, s)
+                } else {
+                    (true, false)
+                };
                 let refreshed_patch_sig = if is_dirty {
                     region_patch_signature(frame, s.src_rect)
                 } else {
@@ -91,14 +96,16 @@ fn build_frame_evidence(
                 StickyEvidence {
                     inplace_unchanged: !is_dirty,
                     source_unchanged: Some(src_ok),
+                    source_luma_only,
                     refreshed_patch_sig,
                 }
             } else {
-                let src_ok = source_patch_unchanged(frame, s);
+                let (src_ok, source_luma_only) = source_patch_status(frame, s);
                 let refreshed_patch_sig = region_patch_signature(frame, s.src_rect);
                 StickyEvidence {
                     inplace_unchanged: false,
                     source_unchanged: Some(src_ok),
+                    source_luma_only,
                     refreshed_patch_sig,
                 }
             }
@@ -851,14 +858,20 @@ fn intrusion_signature(
     hits.join("|")
 }
 
-fn source_patch_unchanged(frame: &Frame, sub: &StickySubtitle) -> bool {
+fn source_patch_status(frame: &Frame, sub: &StickySubtitle) -> (bool, bool) {
     let Some(ref prev_sig) = sub.src_patch_sig else {
-        return false;
+        return (false, false);
     };
     let Some(curr_sig) = region_patch_signature(frame, sub.src_rect) else {
-        return false;
+        return (false, false);
     };
-    !has_significant_change(prev_sig, &curr_sig, 200, 12, 6)
+    if !has_significant_change(prev_sig, &curr_sig, 200, 12, 6) {
+        return (true, false);
+    }
+    if patch_changed_only_by_luma_transform(prev_sig, &curr_sig) {
+        return (true, true);
+    }
+    (false, false)
 }
 
 fn resolve_classified_blocks(
