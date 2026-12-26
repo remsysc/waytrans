@@ -20,6 +20,75 @@ fn erase_rect(buf: &mut [u8], w: usize, h: usize, rect: Rect, scale: f64, fill: 
     }
 }
 
+fn local_median_background_u8(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    block: usize,
+    stride: usize,
+) -> Vec<u8> {
+    if w == 0 || h == 0 || src.len() < w * h {
+        return Vec::new();
+    }
+    let block = block.max(1);
+    let stride = stride.max(1);
+    let grid_w = w.div_ceil(stride);
+    let grid_h = h.div_ceil(stride);
+    let mut grid = vec![0u8; grid_w * grid_h];
+    let mut hist = [0u32; 256];
+
+    for gy in 0..grid_h {
+        let center_y = gy * stride + stride / 2;
+        let mut y0 = center_y.saturating_sub(block / 2);
+        if y0 + block > h {
+            y0 = h.saturating_sub(block);
+        }
+        let y1 = (y0 + block).min(h);
+        for gx in 0..grid_w {
+            let center_x = gx * stride + stride / 2;
+            let mut x0 = center_x.saturating_sub(block / 2);
+            if x0 + block > w {
+                x0 = w.saturating_sub(block);
+            }
+            let x1 = (x0 + block).min(w);
+
+            hist.fill(0);
+            let mut count = 0u32;
+            for y in y0..y1 {
+                let row = &src[y * w + x0..y * w + x1];
+                for &v in row {
+                    hist[v as usize] += 1;
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let target = count / 2;
+            let mut acc = 0u32;
+            let mut median = 0u8;
+            for (v, &c) in hist.iter().enumerate() {
+                acc += c;
+                if acc > target {
+                    median = v as u8;
+                    break;
+                }
+            }
+            grid[gy * grid_w + gx] = median;
+        }
+    }
+
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        let gy = (y / stride).min(grid_h - 1);
+        for x in 0..w {
+            let gx = (x / stride).min(grid_w - 1);
+            out[y * w + x] = grid[gy * grid_w + gx];
+        }
+    }
+    out
+}
+
 fn box_blur_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
     if w == 0 || h == 0 {
         return Vec::new();
@@ -376,6 +445,7 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
     }
 
     let local_bg = box_blur_u8(&gray, w_s, h_s, 24);
+    let local_bg_median = local_median_background_u8(&gray, w_s, h_s, 48, 24);
     let local_max_bg = box_blur_u8(&max_rgb, w_s, h_s, 24);
     let local_min_bg = box_blur_u8(&min_rgb, w_s, h_s, 24);
 
@@ -400,8 +470,9 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
 
     let mut bw = vec![255u8; n];
     for i in 0..n {
-        let dark_inside =
-            (local_bg[i] as i16 - gray[i] as i16) > 28 && local_bg[i] > 160 && gray[i] < 145;
+        let dark_inside = (local_bg_median[i] as i16 - gray[i] as i16) > 28
+            && local_bg_median[i] > 160
+            && gray[i] < 145;
         let near_chromatic_light =
             near_light[i] != 0 && local_max_bg[i] as i16 - local_bg[i] as i16 > 24;
         if light_mask[i] != 0 || (dark_inside && !near_chromatic_light) {
@@ -835,5 +906,41 @@ mod tests {
         // Interior glyphs must still survive as black (0)
         assert_eq!(px(176, 622), 0, "interior pill glyph 1 must survive");
         assert_eq!(px(226, 622), 0, "interior pill glyph 2 must survive");
+    }
+
+    #[test]
+    fn dense_white_glyph_gaps_on_dark_background_stay_open() {
+        let mut f = Frame::new(200, 120, vec![0u8; 200 * 120 * 3]);
+        fill_rect(&mut f, 0, 0, 200, 120, [140, 120, 77]);
+        for gx in [80usize, 91, 102] {
+            fill_rect(&mut f, gx, 38, gx + 7, 82, [255, 255, 255]);
+        }
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        assert_eq!(px(83, 60), 0, "white glyph stroke must remain foreground");
+        assert_eq!(
+            px(88, 60),
+            255,
+            "brown gap between adjacent white strokes must not be misclassified as dark text"
+        );
+    }
+
+    #[test]
+    fn local_median_background_ignores_thin_foreground_strokes() {
+        let w = 64usize;
+        let h = 64usize;
+        let mut src = vec![120u8; w * h];
+        for y in 8..56 {
+            for x in [20usize, 28, 36] {
+                src[y * w + x..y * w + x + 4].fill(255);
+            }
+        }
+        let bg = local_median_background_u8(&src, w, h, 48, 24);
+        assert_eq!(bg[32 * w + 25], 120);
     }
 }
