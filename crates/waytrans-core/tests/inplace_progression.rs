@@ -114,9 +114,9 @@ impl AlphaScene {
             }
             let body = Rect::from_xywh(
                 reg.rect.left + 6,
-                reg.rect.top + 6,
+                reg.rect.top + 10,
                 (reg.rect.width() - 12).max(6),
-                (reg.rect.height() - 12).max(6),
+                ((reg.rect.height() * 44) / 100).max(12),
             );
             fill(&mut rgb, body, reg.fg);
         }
