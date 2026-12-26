@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::tracking::{
-    FrameEvidence, StickySubtitle, SubtitleReconciler, SurfacePalette,
+    FrameEvidence, StickyEvidence, StickySubtitle, SubtitleReconciler, SurfacePalette,
 };
 use waytrans_core::types::{
     DialogueBlock, Frame, MaskMode, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect,
@@ -24,6 +24,8 @@ struct TextRegion {
     bg: [u8; 3],
     fg: [u8; 3],
     visible: bool,
+    /// Choice/menu regions stay readable while the dialogue region dims.
+    follows_ocr_mode: bool,
 }
 
 struct Scene {
@@ -53,6 +55,7 @@ impl Scene {
                 bg: [52, 54, 130],
                 fg: [232, 232, 240],
                 visible: true,
+                follows_ocr_mode: true,
             }],
             ocr_mode: OcrMode::Full,
             overlay_visible: true,
@@ -239,7 +242,12 @@ impl OcrEngine for DimAwareOcr {
             if diff >= 30 {
                 continue;
             }
-            match ocr_mode {
+            let effective_mode = if reg.follows_ocr_mode {
+                ocr_mode
+            } else {
+                OcrMode::Full
+            };
+            match effective_mode {
                 OcrMode::Full => out.push(OcrLine {
                     text: reg.text.clone(),
                     left: reg.rect.left,
@@ -462,4 +470,238 @@ fn reconciler_treats_low_contrast_prefix_as_fragment_not_replacement() {
         "prefix must not be queued as a new translatable block; new_blocks={:?}",
         res.new_blocks
     );
+}
+
+fn persona3_sticky(src_rect: Rect) -> StickySubtitle {
+    StickySubtitle {
+        bg_patch: None,
+        source_text: "それでは、早く出発しましょう。".into(),
+        trans: "Shall we depart then?".into(),
+        src_rect,
+        pos_x: src_rect.left,
+        pos_y: src_rect.top,
+        font_size: 22,
+        max_width: src_rect.width(),
+        est_height: src_rect.height(),
+        src_patch_sig: Some(vec![1; 256]),
+        border_sig: None,
+        bg_rgba: None,
+        bg_gradient: None,
+        text_style: None,
+        surface_palette: SurfacePalette::default(),
+        underlay_sig: None,
+        right_tail_sig: None,
+        mask_mode: MaskMode::InkPatch,
+        miss_count: 0,
+    }
+}
+
+#[test]
+fn reconciler_preserves_full_line_and_refreshes_patch_on_partial_prefix_despite_source_change()
+{
+    let src_rect = Rect::from_xywh(300, 230, 520, 34);
+    let sticky = persona3_sticky(src_rect);
+    let prefix = DialogueBlock {
+        lines: Vec::new(),
+        left: 300,
+        top: 230,
+        right: 300 + 520 / 4,
+        bottom: 264,
+        combined_text: "それでは".into(),
+        avg_line_height: 34,
+    };
+    let evidence = FrameEvidence {
+        sticky: vec![StickyEvidence {
+            inplace_unchanged: false,
+            source_unchanged: Some(false),
+            source_luma_only: false,
+            refreshed_patch_sig: Some(vec![7; 256]),
+        }],
+    };
+
+    let mut reconciler = SubtitleReconciler::new(2);
+    let mut current = vec![sticky];
+    for scan in 0..4 {
+        let res = reconciler.reconcile(
+            &current,
+            std::slice::from_ref(&prefix),
+            std::slice::from_ref(&prefix),
+            &evidence,
+        );
+        assert_eq!(
+            res.surviving.len(),
+            1,
+            "scan {scan}: full-line sticky must survive a partial prefix even when pixel evidence reports source_changed; new_blocks={:?}",
+            res.new_blocks
+        );
+        assert_eq!(res.surviving[0].trans, "Shall we depart then?");
+        assert_eq!(
+            res.surviving[0].src_patch_sig,
+            Some(vec![7; 256]),
+            "scan {scan}: partial OCR of the same line must move the patch baseline to the new dimmed frame so subsequent empty/missed OCR is not treated as a source change"
+        );
+        assert!(
+            res.new_blocks.is_empty(),
+            "scan {scan}: truncated prefix must never be queued for translation; new_blocks={:?}",
+            res.new_blocks
+        );
+        assert!(!res.removed_any);
+        current = res.surviving;
+    }
+}
+
+#[test]
+fn reconciles_punctuation_and_space_omission_in_partial_prefix_as_fragment() {
+    let src_rect = Rect::from_xywh(300, 230, 520, 34);
+    let sticky = persona3_sticky(src_rect);
+    let mut reconciler = SubtitleReconciler::new(2);
+    for text in ["それでは早く", "それでは 早く", "それでは、早く"] {
+        let prefix = DialogueBlock {
+            lines: Vec::new(),
+            left: 300,
+            top: 230,
+            right: 300 + 520 / 2,
+            bottom: 264,
+            combined_text: text.into(),
+            avg_line_height: 34,
+        };
+        let res = reconciler.reconcile(
+            std::slice::from_ref(&sticky),
+            std::slice::from_ref(&prefix),
+            std::slice::from_ref(&prefix),
+            &FrameEvidence::with_source_unchanged(1, true),
+        );
+        assert_eq!(
+            res.surviving.len(),
+            1,
+            "fragment {text:?} with omitted punctuation/spacing must still match the full source line"
+        );
+        assert!(
+            res.new_blocks.is_empty(),
+            "fragment {text:?} must not be queued; new_blocks={:?}",
+            res.new_blocks
+        );
+    }
+}
+
+#[test]
+fn luma_only_dimmed_sticky_is_not_scene_cut_evicted_by_disjoint_choice_ocr() {
+    let src_rect = Rect::from_xywh(300, 230, 520, 34);
+    let sticky = persona3_sticky(src_rect);
+    let choice = DialogueBlock {
+        lines: Vec::new(),
+        left: 480,
+        top: 120,
+        right: 640,
+        bottom: 160,
+        combined_text: "はい".into(),
+        avg_line_height: 40,
+    };
+    let evidence = FrameEvidence {
+        sticky: vec![StickyEvidence {
+            inplace_unchanged: false,
+            source_unchanged: Some(true),
+            source_luma_only: true,
+            refreshed_patch_sig: Some(vec![3; 256]),
+        }],
+    };
+    let mut reconciler = SubtitleReconciler::new(2);
+    let mut current = vec![sticky];
+    for scan in 0..3 {
+        let res = reconciler.reconcile(
+            &current,
+            std::slice::from_ref(&choice),
+            std::slice::from_ref(&choice),
+            &evidence,
+        );
+        assert_eq!(
+            res.surviving.len(),
+            1,
+            "scan {scan}: dimmed dialogue box must not be evicted by the scene-cut gate just because OCR now sees only the choice menu; surviving={:?}",
+            res.surviving
+        );
+        assert_eq!(res.surviving[0].trans, "Shall we depart then?");
+        assert_eq!(res.surviving[0].src_patch_sig, Some(vec![3; 256]));
+        assert!(!res.removed_any);
+        current = res.surviving;
+    }
+}
+
+#[test]
+fn dimmed_dialogue_box_stays_intact_while_choice_menu_is_ocr_visible() {
+    let mut scene = Scene::persona3_dialogue();
+    scene.regions.push(TextRegion {
+        text: "はい".into(),
+        rect: Rect::from_xywh(500, 120, 120, 40),
+        bg: [42, 44, 96],
+        fg: [236, 236, 242],
+        visible: true,
+        follows_ocr_mode: false,
+    });
+    let state = Arc::new(Mutex::new(scene));
+    let t0 = Instant::now();
+    let mut session = spawn(Arc::clone(&state), t0);
+    let mut now = tick_until_full(&mut session, &state, t0);
+    now += Duration::from_secs(2);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.visibility_events.clear();
+        st.dim_dialogue_box(0.55);
+        st.ocr_mode = OcrMode::Empty;
+    }
+    tick_for(&mut session, &mut now, 1500, 60);
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.renders
+                .last()
+                .is_some_and(|r| r.iter().any(|t| t == "Shall we depart then?")),
+            "dimming with a choice menu visible must keep the full dialogue translation; renders={:?}",
+            st.renders
+        );
+        assert!(
+            !st.renders.iter().any(|r| r.is_empty()),
+            "dialogue overlay must never be dropped while dimmed; renders={:?}",
+            st.renders
+        );
+    }
+
+    now += Duration::from_secs(2);
+    {
+        let mut st = state.lock().unwrap();
+        st.dim_dialogue_box(0.85);
+        st.ocr_mode = OcrMode::LeftPrefix;
+    }
+    tick_for(&mut session, &mut now, 1600, 60);
+    let st = state.lock().unwrap();
+    assert!(st.partial_prefix_lines > 0);
+    assert!(
+        st.renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "Shall we depart then?")),
+        "choice menu + low-contrast prefix OCR must keep the full dialogue translation; renders={:?}",
+        st.renders
+    );
+    assert!(
+        !st.renders
+            .iter()
+            .any(|r| r.iter().any(|t| t == "Shall we?")),
+        "partial prefix translation must never render; renders={:?}",
+        st.renders
+    );
+    let last_rects = st.render_rects.last().cloned().unwrap_or_default();
+    assert!(
+        last_rects
+            .iter()
+            .any(|&(x, y, w, h)| (x - 300).abs() <= 8
+                && (y - 230).abs() <= 8
+                && w > 300
+                && h >= 30),
+        "full-line dialogue placement must remain intact; rects={:?}",
+        last_rects
+    );
+    drop(st);
+    session.shutdown();
 }

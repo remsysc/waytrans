@@ -847,18 +847,29 @@ pub fn has_significant_change(
 /// True when `curr` is the same source patch as `prev` under a positive affine luminance
 /// transform (`curr = gain * prev + offset`), such as a game uniformly dimming a dialogue box
 /// behind a modal scrim while the text layout stays identical.
+///
+/// Cells that stayed identical are allowed alongside transformed cells so partial dimming still
+/// matches when an undimmed menu/choice pill overlaps part of the dialogue text box.
 pub fn patch_changed_only_by_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
     if prev.len() != curr.len() || prev.len() < 32 {
         return false;
     }
-    let n = prev.len() as f64;
+    const UNCHANGED_DELTA: u8 = 1;
+    let changed: Vec<(f64, f64)> = prev
+        .iter()
+        .zip(curr.iter())
+        .filter(|(&p, &c)| p.abs_diff(c) > UNCHANGED_DELTA)
+        .map(|(&p, &c)| (p as f64, c as f64))
+        .collect();
+    if changed.len() < 8 {
+        return false;
+    }
+    let n = changed.len() as f64;
     let mut sum_p = 0.0f64;
     let mut sum_c = 0.0f64;
     let mut sum_pp = 0.0f64;
     let mut sum_pc = 0.0f64;
-    for (&p, &c) in prev.iter().zip(curr.iter()) {
-        let pf = p as f64;
-        let cf = c as f64;
+    for &(pf, cf) in &changed {
         sum_p += pf;
         sum_c += cf;
         sum_pp += pf * pf;
@@ -872,17 +883,17 @@ pub fn patch_changed_only_by_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
     }
     let cov = sum_pc - n * mean_p * mean_c;
     let gain = cov / var_p;
-    if !(0.15..=2.5).contains(&gain) {
+    if !(0.08..=8.0).contains(&gain) {
         return false;
     }
     let offset = mean_c - gain * mean_p;
-    if offset.abs() > 140.0 {
+    if offset.abs() > 180.0 {
         return false;
     }
     let mut sq_err = 0.0f64;
-    for (&p, &c) in prev.iter().zip(curr.iter()) {
-        let pred = (gain * p as f64 + offset).clamp(0.0, 255.0);
-        let err = pred - c as f64;
+    for &(p, c) in &changed {
+        let pred = (gain * p + offset).clamp(0.0, 255.0);
+        let err = pred - c;
         sq_err += err * err;
     }
     let rms = (sq_err / n).sqrt();
@@ -2526,6 +2537,35 @@ mod tests {
             &[100; 256],
             &[55; 256]
         ));
+
+        let deep_dim: Vec<u8> = base
+            .iter()
+            .map(|&p| ((p as f64 * 0.2).round() as u8).max(1))
+            .collect();
+        assert!(patch_changed_only_by_luma_transform(&base, &deep_dim));
+        assert!(
+            patch_changed_only_by_luma_transform(&deep_dim, &base),
+            "restoring from a deep dim (5x gain) must be recognized as the same layout"
+        );
+
+        let mut partially_dimmed = dimmed.clone();
+        for i in 0..96 {
+            partially_dimmed[i] = base[i];
+        }
+        assert!(
+            patch_changed_only_by_luma_transform(&base, &partially_dimmed),
+            "partial dimming with an undimmed overlapping menu region must still match"
+        );
+
+        let mut mixed_layout = base.clone();
+        for i in (0..64).step_by(2) {
+            mixed_layout[i] = 200;
+            mixed_layout[i + 1] = 30;
+        }
+        assert!(
+            !patch_changed_only_by_luma_transform(&base, &mixed_layout),
+            "layout changes mixed with untouched cells must be rejected"
+        );
     }
 }
 

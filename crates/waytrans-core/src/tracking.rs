@@ -12,6 +12,8 @@ use crate::types::{
 
 static SOFT_PUNCT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[…・.。、\s]+|[…・.。、\s]+$").expect("valid regex"));
+static ALL_SOFT_PUNCT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"[…・.。、\s]+").expect("valid regex"));
 
 /// Character-level LCS ratio in `[0.0, 1.0]`.
 pub fn text_similarity(a: &str, b: &str) -> f64 {
@@ -85,17 +87,28 @@ pub fn is_grown_sentence(old_text: &str, new_text: &str) -> bool {
     new_clean.starts_with(&old_clean) || new_clean.contains(&old_clean)
 }
 
+fn normalize_fragment_text(s: &str) -> String {
+    let trimmed = s.trim();
+    let compact = ALL_SOFT_PUNCT_RE.replace_all(trimmed, "");
+    if compact.is_empty() {
+        trimmed.to_string()
+    } else {
+        compact.into_owned()
+    }
+}
+
 /// True when `fragment` looks like a truncated OCR fragment of the longer `source` line
 /// occupying the same row inside the source box (for example low-contrast OCR recovering
-/// only the leftmost prefix of a dimmed dialogue line).
+/// only the leftmost prefix of a dimmed dialogue line). Internal whitespace and soft
+/// punctuation are ignored because low-contrast OCR often drops or adds them inside a line.
 pub fn is_ocr_fragment_of_source(
     source: &str,
     fragment: &str,
     fragment_rect: Rect,
     source_rect: Rect,
 ) -> bool {
-    let source_clean = clean_soft_punct(source);
-    let fragment_clean = clean_soft_punct(fragment);
+    let source_clean = normalize_fragment_text(source);
+    let fragment_clean = normalize_fragment_text(fragment);
     let fragment_len = fragment_clean.chars().count();
     let source_len = source_clean.chars().count();
     if fragment_len < 2 || fragment_len >= source_len {
@@ -377,9 +390,11 @@ impl SubtitleReconciler {
         evidence: &FrameEvidence,
     ) -> ReconcileResult {
         let any_sticky_inplace = evidence.sticky.iter().any(|e| e.inplace_unchanged);
+        let any_sticky_luma_only = evidence.sticky.iter().any(|e| e.source_luma_only);
         let all_raw_disjoint = !sticky_subtitles.is_empty()
             && !raw_blocks.is_empty()
             && !any_sticky_inplace
+            && !any_sticky_luma_only
             && raw_blocks.iter().all(|rb| {
                 sticky_subtitles
                     .iter()
@@ -493,11 +508,12 @@ impl SubtitleReconciler {
             let replaced_in_raw = raw_blocks.iter().any(|rb| {
                 significant_overlap(sub.src_rect, rb.rect(), 0.30)
                     && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
-                    && !(source_unchanged == Some(true) && is_partial_fragment(rb))
+                    && !is_partial_fragment(rb)
             });
-            if !replaced_in_raw && source_unchanged == Some(true) {
+            let partial_fragment_in_raw = raw_blocks.iter().any(|rb| is_partial_fragment(rb));
+            if !replaced_in_raw && (source_unchanged == Some(true) || partial_fragment_in_raw) {
                 sub.miss_count = 0;
-                if source_luma_only {
+                if source_luma_only || partial_fragment_in_raw {
                     if let Some(sig) = refreshed_patch_sig {
                         sub.src_patch_sig = Some(sig.clone());
                     }
@@ -515,6 +531,7 @@ impl SubtitleReconciler {
                 significant_overlap(sub.src_rect, sb.rect(), 0.30)
                     && (!is_same_source_text(&sub.source_text, &sb.combined_text, 0.80)
                         || is_grown_sentence(&sub.source_text, &sb.combined_text))
+                    && !is_partial_fragment(sb)
             });
             if replaced_by_new {
                 removed_any = true;
@@ -526,6 +543,7 @@ impl SubtitleReconciler {
             let replaced_in_raw = raw_blocks.iter().any(|rb| {
                 significant_overlap(sub.src_rect, rb.rect(), 0.30)
                     && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+                    && !is_partial_fragment(rb)
             });
             let evict_immediately =
                 source_changed && (raw_blocks.is_empty() || replaced_in_raw || sub.miss_count >= 2);
