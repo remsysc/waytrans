@@ -279,6 +279,11 @@ pub struct StickyEvidence {
     pub inplace_unchanged: bool,
     pub source_unchanged: Option<bool>,
     pub source_luma_only: bool,
+    /// The subtitle surface changed polarity (for example a highlighted choice pill
+    /// becoming unhighlighted) while its source text stayed the same. OCR on the
+    /// refreshed surface may miss or misread the inverted pill, so the reconciler must
+    /// preserve the cached translation and let the surface refresh handle the new style.
+    pub surface_only_change: bool,
     pub refreshed_patch_sig: Option<Vec<u8>>,
 }
 
@@ -295,6 +300,7 @@ impl FrameEvidence {
                     inplace_unchanged: false,
                     source_unchanged: Some(unchanged),
                     source_luma_only: false,
+                    surface_only_change: false,
                     refreshed_patch_sig: None,
                 })
                 .collect(),
@@ -435,6 +441,7 @@ impl SubtitleReconciler {
             let inplace_unchanged = ev.is_some_and(|e| e.inplace_unchanged);
             let source_unchanged = ev.and_then(|e| e.source_unchanged);
             let source_luma_only = ev.is_some_and(|e| e.source_luma_only);
+            let surface_only_change = ev.is_some_and(|e| e.surface_only_change);
             let refreshed_patch_sig = ev.and_then(|e| e.refreshed_patch_sig.as_ref());
             let mut sub = sub_orig.clone();
             let is_partial_fragment = |rb: &DialogueBlock| {
@@ -445,6 +452,18 @@ impl SubtitleReconciler {
                     sub.src_rect,
                 )
             };
+
+            if surface_only_change {
+                sub.miss_count = 0;
+                if let Some(sig) = refreshed_patch_sig {
+                    sub.src_patch_sig = Some(sig.clone());
+                }
+                let idx = surviving.len();
+                surviving.push(sub);
+                patch_locked_indices.push(idx);
+                refreshed_indices.push(idx);
+                continue;
+            }
 
             let extended_in_raw = raw_blocks.iter().any(|rb| {
                 same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)

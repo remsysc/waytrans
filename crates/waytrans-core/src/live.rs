@@ -69,10 +69,12 @@ fn build_frame_evidence(
     guard: Option<&SelfCaptureGuard>,
     inplace_covered: bool,
     selective_dirty_rects: Option<&[Rect]>,
+    surface_only_rects: &[Rect],
 ) -> FrameEvidence {
     let items = sticky
         .iter()
         .map(|s| {
+            let surface_only_change = surface_only_rects.iter().any(|&r| r == s.src_rect);
             if inplace_covered {
                 StickyEvidence {
                     inplace_unchanged: guard
@@ -80,6 +82,7 @@ fn build_frame_evidence(
                         .unwrap_or(false),
                     source_unchanged: None,
                     source_luma_only: false,
+                    surface_only_change,
                     refreshed_patch_sig: None,
                 }
             } else if let Some(dirty_rects) = selective_dirty_rects {
@@ -89,7 +92,7 @@ fn build_frame_evidence(
                 } else {
                     (true, false)
                 };
-                let refreshed_patch_sig = if is_dirty {
+                let refreshed_patch_sig = if is_dirty || surface_only_change {
                     region_patch_signature(frame, s.src_rect)
                 } else {
                     s.src_patch_sig.clone()
@@ -98,6 +101,7 @@ fn build_frame_evidence(
                     inplace_unchanged: !is_dirty,
                     source_unchanged: Some(src_ok),
                     source_luma_only,
+                    surface_only_change,
                     refreshed_patch_sig,
                 }
             } else {
@@ -107,6 +111,7 @@ fn build_frame_evidence(
                     inplace_unchanged: false,
                     source_unchanged: Some(src_ok),
                     source_luma_only,
+                    surface_only_change,
                     refreshed_patch_sig,
                 }
             }
@@ -120,6 +125,9 @@ fn refresh_subtitle_surface_from_clean_frame(
     frame: &Frame,
     curr_border: Vec<u8>,
 ) {
+    if let Some(sig) = region_patch_signature(frame, sub.src_rect) {
+        sub.src_patch_sig = Some(sig);
+    }
     sub.bg_patch = if sub.mask_mode == MaskMode::InkPatch {
         sample_background_patch(frame, sub.src_rect).map(Arc::new)
     } else {
@@ -1512,6 +1520,7 @@ where
         let mut style_refreshed = false;
         let mut paired_polarity_flip = false;
         let mut mutating_style_refreshed = false;
+        let mut surface_only_rects: Vec<Rect> = Vec::new();
         let mut maybe_frame = frame_opt;
         if let Some(ref frame) = maybe_frame {
             let masks = self
@@ -1549,6 +1558,10 @@ where
                 let is_paired_flip = has_pos_flip && has_neg_flip;
                 if is_paired_flip {
                     paired_polarity_flip = true;
+                    surface_only_rects = flipped_indices
+                        .iter()
+                        .filter_map(|&idx| self.sticky_subtitles.get(idx).map(|s| s.src_rect))
+                        .collect();
                 }
 
                 let mut warm_palette_handled = false;
@@ -1717,7 +1730,84 @@ where
                 if underlay_changed {
                     frame_changed = true;
                 }
+                if self.self_capture_guard.is_none() && !self.sticky_subtitles.is_empty() {
+                    let mut flipped_indices: Vec<usize> = Vec::new();
+                    let mut has_pos_flip = false;
+                    let mut has_neg_flip = false;
+                    for (idx, s) in self.sticky_subtitles.iter().enumerate() {
+                        let Some(ref prev_border) = s.border_sig else {
+                            continue;
+                        };
+                        let Some(curr_border) = border_ring_signature(frame, s.src_rect, 20, &[])
+                        else {
+                            continue;
+                        };
+                        match border_ring_polarity_delta(prev_border, &curr_border) {
+                            1 => {
+                                has_pos_flip = true;
+                                flipped_indices.push(idx);
+                            }
+                            -1 => {
+                                has_neg_flip = true;
+                                flipped_indices.push(idx);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if has_pos_flip && has_neg_flip {
+                        paired_polarity_flip = true;
+                        surface_only_rects = flipped_indices
+                            .iter()
+                            .filter_map(|&idx| self.sticky_subtitles.get(idx).map(|s| s.src_rect))
+                            .collect();
+                        let swapped = try_swap_sticky_palette(
+                            &mut self.sticky_subtitles,
+                            &flipped_indices,
+                            |s| border_ring_signature(frame, s.src_rect, 20, &[]),
+                        );
+                        if swapped {
+                            style_refreshed = true;
+                            material_style_refreshed = true;
+                            let excluded: Vec<Rect> = flipped_indices
+                                .iter()
+                                .filter_map(|&idx| self.sticky_subtitles.get(idx))
+                                .map(|s| Rect {
+                                    left: 0,
+                                    top: (s.src_rect.top - 24).max(0),
+                                    right: frame.width as i32,
+                                    bottom: (s.src_rect.bottom + 24).min(frame.height as i32),
+                                })
+                                .collect();
+                            let outside_changed = self
+                                .state
+                                .last_img_sig
+                                .as_deref()
+                                .map(|prev| {
+                                    has_change_outside_rects(
+                                        prev,
+                                        &img_sig,
+                                        frame.width,
+                                        frame.height,
+                                        &excluded,
+                                        12,
+                                        8,
+                                    )
+                                })
+                                .unwrap_or(true);
+                            if !outside_changed {
+                                peek_outcome = PeekOutcome::PaletteSwapped;
+                                frame_changed = false;
+                                self.settle_gate.sync_idle(img_sig.clone());
+                            } else {
+                                frame_changed = true;
+                            }
+                        } else {
+                            frame_changed = true;
+                        }
+                    }
+                }
                 if !frame_changed
+                    && !style_refreshed
                     && !self.state.must_scan(now)
                     && !deferred_peek_due
                     && !applied_async_translation
@@ -1743,17 +1833,30 @@ where
                     let dirty_indices = guard.dirty_subtitle_indices(&frame, &self.sticky_subtitles);
                     let mut has_pos_flip = false;
                     let mut has_neg_flip = false;
+                    let mut flipped_indices: Vec<usize> = Vec::new();
                     for &idx in &dirty_indices {
                         if let Some(s) = self.sticky_subtitles.get(idx) {
                             match guard.border_polarity_delta(&frame, s) {
-                                1 => has_pos_flip = true,
-                                -1 => has_neg_flip = true,
+                                1 => {
+                                    has_pos_flip = true;
+                                    flipped_indices.push(idx);
+                                }
+                                -1 => {
+                                    has_neg_flip = true;
+                                    flipped_indices.push(idx);
+                                }
                                 _ => {}
                             }
                         }
                     }
                     let high_confidence_flip = has_pos_flip && has_neg_flip;
-                    paired_polarity_flip = high_confidence_flip;
+                    if high_confidence_flip {
+                        paired_polarity_flip = true;
+                        surface_only_rects = flipped_indices
+                            .iter()
+                            .filter_map(|&idx| self.sticky_subtitles.get(idx).map(|s| s.src_rect))
+                            .collect();
+                    }
                     if !dirty_indices.is_empty()
                         && !eviction_peek_due
                         && (high_confidence_flip || has_pos_flip || has_neg_flip)
@@ -1872,7 +1975,7 @@ where
                 return self.state.next_poll_delay(self.config.base_interval);
             }
 
-            let ocr_masks = match &peek_outcome {
+            let mut ocr_masks = match &peek_outcome {
                 PeekOutcome::SelectiveRevealed { clean_masks, .. } => clean_masks.clone(),
                 PeekOutcome::FullRevealed
                 | PeekOutcome::PaletteSwapped
@@ -1882,6 +1985,7 @@ where
                     .map(|g| g.ocr_masks(&self.sticky_subtitles, peek_outcome.is_full_reveal()))
                     .unwrap_or_default(),
             };
+            ocr_masks.extend(surface_only_rects.iter().copied());
 
             let mut raw_blocks = match self.read_and_process_blocks(&frame, &ocr_masks) {
                 Ok(b) => b,
@@ -1928,6 +2032,7 @@ where
                     guard_ref,
                     inplace_covered,
                     selective_dirty_rects,
+                    &surface_only_rects,
                 );
                 self.reconciler.reconcile(
                     &self.sticky_subtitles,
@@ -1990,6 +2095,7 @@ where
                                 None,
                                 false,
                                 None,
+                                &surface_only_rects,
                             );
                             rec = self.reconciler.reconcile(
                                 &self.sticky_subtitles,

@@ -34,6 +34,7 @@ struct CompositorState {
     ocr_calls: usize,
     block_reveal: bool,
     skip_ocr_region_idx: Option<usize>,
+    ocr_text_override: Option<(usize, String)>,
     stale_fresh_on_show: u32,
     pending_stale_fresh: bool,
     composite_bg_patches: bool,
@@ -83,6 +84,7 @@ impl CompositorState {
             ocr_calls: 0,
             block_reveal: false,
             skip_ocr_region_idx: None,
+            ocr_text_override: None,
             stale_fresh_on_show: 0,
             pending_stale_fresh: false,
             composite_bg_patches: false,
@@ -351,8 +353,12 @@ impl OcrEngine for PixelAwareJapaneseOcr {
                 + px[1].abs_diff(reg.fg[1]) as u32
                 + px[2].abs_diff(reg.fg[2]) as u32;
             if fg_diff < 30 {
+                let text = match &st.ocr_text_override {
+                    Some((idx, alt)) if *idx == reg_idx => alt.clone(),
+                    _ => reg.text.clone(),
+                };
                 out.push(OcrLine {
-                    text: reg.text.clone(),
+                    text,
                     left: reg.rect.left,
                     top: reg.rect.top,
                     width: reg.rect.width(),
@@ -1959,6 +1965,116 @@ fn self_capture_choice_highlight_toggle_resamples_even_on_transient_ocr_miss() {
             "choice 1 must resample light bg; got {:?}",
             updated_bgs[1]
         );
+    }
+    session.shutdown();
+}
+
+#[test]
+fn self_capture_cold_choice_toggle_preserves_translation_when_new_white_pill_misreads() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.ocr_calls = 0;
+        // Toggle highlight DOWN: bottom choice becomes the bright white pill.
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+        // Simulate OCR misreading the newly highlighted white pill as a different line.
+        st.ocr_text_override = Some((1, "別の会話に変わったよ！".into()));
+    }
+
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let rendered = st
+            .renders
+            .last()
+            .cloned()
+            .expect("cold highlight toggle must redraw in place");
+        assert_eq!(rendered.len(), 3, "both choices and dialogue must stay overlaid");
+        assert!(
+            rendered.contains(&translate_persona4("まだ戻らない")),
+            "cached translation of newly highlighted choice must be preserved even when its inverted pill misreads; rendered={rendered:?}"
+        );
+        assert!(
+            !rendered.contains(&translate_persona4("別の会話に変わったよ！")),
+            "OCR misread on a polarity-flipped pill must not replace its translation; rendered={rendered:?}"
+        );
+        let bgs = st.render_bgs.last().cloned().unwrap();
+        let fgs = st.render_fgs.last().cloned().unwrap();
+        assert_eq!(bgs.len(), 3);
+        assert!(
+            bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+            "newly highlighted choice must resample white bg; got {:?}",
+            bgs[1]
+        );
+        assert!(
+            fgs[1].map(|c| c[0] < 100).unwrap_or(false),
+            "newly highlighted choice must resample dark fg; got {:?}",
+            fgs[1]
+        );
+        assert!(
+            bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+            "deselected choice must resample dark bg; got {:?}",
+            bgs[0]
+        );
+    }
+
+    // Keep the misread active for a few frames; the preserved translation must not
+    // evict on subsequent OCR misses either.
+    for _ in 0..4 {
+        now += Duration::from_millis(60);
+        session.tick(now);
+    }
+    {
+        let st = state.lock().unwrap();
+        let rendered = st.renders.last().cloned().unwrap();
+        assert_eq!(
+            rendered.len(),
+            3,
+            "inflated OCR miss must not evict flipped choice translations; rendered={rendered:?}"
+        );
+        assert!(rendered.contains(&translate_persona4("まだ戻らない")));
+    }
+
+    // Toggle back UP: palette samples recorded from the clean revealed frame must make
+    // this warm toggle render immediately with zero OCR.
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.ocr_calls = 0;
+        st.regions[0].bg = [235, 235, 235];
+        st.regions[0].fg = [45, 28, 18];
+        st.regions[1].bg = [34, 30, 26];
+        st.regions[1].fg = [240, 240, 240];
+    }
+    now += Duration::from_millis(16);
+    session.tick(now);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.ocr_calls, 0,
+            "second highlight toggle must hit cached surface palette with zero OCR"
+        );
+        let rendered = st.renders.last().cloned().unwrap();
+        assert_eq!(rendered.len(), 3);
+        assert!(rendered.contains(&translate_persona4("部屋で見てみる")));
+        assert!(rendered.contains(&translate_persona4("まだ戻らない")));
+        let bgs = st.render_bgs.last().cloned().unwrap();
+        assert!(bgs[0].map(|c| c[0] > 200).unwrap_or(false));
+        assert!(bgs[1].map(|c| c[0] < 80).unwrap_or(false));
     }
     session.shutdown();
 }
