@@ -2764,3 +2764,158 @@ fn noop_peek_arms_backoff_that_gates_subsequent_underlay_peeks() {
     drop(st);
     session.shutdown();
 }
+
+#[test]
+fn stale_async_choice_translation_is_rejected_when_menu_fades_out() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let worker = TranslationWorker::spawn_with_fn(move |req| {
+        let _ = started_tx.send(());
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2));
+        req.context_blocks
+            .iter()
+            .map(|b| translate_persona4(&b.combined_text))
+            .collect()
+    });
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, worker, t0);
+    let mut now = t0;
+    let mut started = false;
+    for _ in 0..20 {
+        session.tick(now);
+        now += Duration::from_millis(30);
+        if started_rx.try_recv().is_ok() {
+            started = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started, "initial OCR must issue a translation request");
+
+    // Menu fades out to a bright scene while translation is still in flight.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].visible_in_game = false;
+        st.regions[1].visible_in_game = false;
+        st.base_bg = [250, 250, 250];
+        st.renders.clear();
+    }
+    let _ = release_tx.send(());
+    std::thread::sleep(Duration::from_millis(30));
+    now += Duration::from_millis(40);
+    session.tick(now);
+
+    let renders = state.lock().unwrap().renders.clone();
+    let rendered = renders.last().cloned().unwrap_or_default();
+    assert!(
+        rendered.contains(&translate_persona4("マヨナカテレビを見てみようか…")),
+        "still-visible dialogue translation must render; renders={renders:?}"
+    );
+    let stale_choices = [
+        translate_persona4("部屋で見てみる"),
+        translate_persona4("まだ戻らない"),
+    ];
+    assert!(
+        !renders
+            .iter()
+            .any(|r| r.iter().any(|t| stale_choices.contains(t))),
+        "stale in-flight choice translation must not render after menu fades out; renders={renders:?}"
+    );
+    session.shutdown();
+}
+
+
+#[test]
+fn in_flight_choice_translation_survives_highlight_toggle_with_inverted_surface() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let worker = TranslationWorker::spawn_with_fn(move |req| {
+        let _ = started_tx.send(());
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2));
+        req.context_blocks
+            .iter()
+            .map(|b| translate_persona4(&b.combined_text))
+            .collect()
+    });
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, worker, t0);
+    let mut now = t0;
+    let mut started = false;
+    for _ in 0..20 {
+        session.tick(now);
+        now += Duration::from_millis(30);
+        if started_rx.try_recv().is_ok() {
+            started = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started, "initial OCR must issue a translation request");
+
+    // Toggle highlight while the first translation is still in flight.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+    }
+    let _ = release_tx.send(());
+    std::thread::sleep(Duration::from_millis(30));
+    now += Duration::from_millis(40);
+    session.tick(now);
+
+    let st = state.lock().unwrap();
+    let rendered = st.renders.last().cloned().unwrap_or_default();
+    assert!(
+        rendered.contains(&translate_persona4("部屋で見てみる")),
+        "deselected choice translation must survive toggle; rendered={rendered:?}"
+    );
+    assert!(
+        rendered.contains(&translate_persona4("まだ戻らない")),
+        "newly highlighted choice translation must survive toggle; rendered={rendered:?}"
+    );
+    assert!(
+        rendered.contains(&translate_persona4("マヨナカテレビを見てみようか…")),
+        "dialogue translation must survive toggle; rendered={rendered:?}"
+    );
+    let bgs = st.render_bgs.last().cloned().unwrap();
+    let fgs = st.render_fgs.last().cloned().unwrap();
+    assert_eq!(bgs.len(), 3);
+    assert_eq!(fgs.len(), 3);
+    assert!(
+        bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+        "choice 0 must resample dark bg; got {:?}",
+        bgs[0]
+    );
+    assert!(
+        fgs[0].map(|c| c[0] > 180).unwrap_or(false),
+        "choice 0 must resample light fg; got {:?}",
+        fgs[0]
+    );
+    assert!(
+        bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+        "choice 1 must resample light bg; got {:?}",
+        bgs[1]
+    );
+    assert!(
+        fgs[1].map(|c| c[0] < 100).unwrap_or(false),
+        "choice 1 must resample dark fg; got {:?}",
+        fgs[1]
+    );
+    drop(st);
+    session.shutdown();
+}

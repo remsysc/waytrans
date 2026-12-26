@@ -902,6 +902,55 @@ pub fn patch_changed_only_by_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
     rms <= max_rms
 }
 
+/// True when `curr` is the same source patch as `prev` under an inverted affine luminance
+/// transform (`curr = offset - gain * prev`), such as a highlighted choice pill flipping
+/// between dark-on-light and light-on-dark while the text layout stays identical.
+/// A vanished source or unrelated scene does not preserve the contrast structure, so it
+/// fails the fit even when the surrounding border changes polarity.
+pub fn patch_changed_only_by_inverted_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
+    if prev.len() != curr.len() || prev.len() < 32 {
+        return false;
+    }
+    let n = prev.len() as f64;
+    let mut sum_p = 0.0f64;
+    let mut sum_c = 0.0f64;
+    let mut sum_pp = 0.0f64;
+    let mut sum_pc = 0.0f64;
+    for (&p, &c) in prev.iter().zip(curr.iter()) {
+        let pf = p as f64;
+        let cf = c as f64;
+        sum_p += pf;
+        sum_c += cf;
+        sum_pp += pf * pf;
+        sum_pc += pf * cf;
+    }
+    let mean_p = sum_p / n;
+    let mean_c = sum_c / n;
+    let var_p = sum_pp - n * mean_p * mean_p;
+    if var_p < n * 12.0 {
+        return false;
+    }
+    let cov = sum_pc - n * mean_p * mean_c;
+    let gain = cov / var_p;
+    if !(-2.5..=-0.15).contains(&gain) {
+        return false;
+    }
+    let offset = mean_c - gain * mean_p;
+    if !(0.0..=420.0).contains(&offset) {
+        return false;
+    }
+    let mut sq_err = 0.0f64;
+    for (&p, &c) in prev.iter().zip(curr.iter()) {
+        let pred = (gain * p as f64 + offset).clamp(0.0, 255.0);
+        let err = pred - c as f64;
+        sq_err += err * err;
+    }
+    let rms = (sq_err / n).sqrt();
+    let pred_std = (var_p / n).sqrt() * gain.abs();
+    let max_rms = (pred_std * 0.30).clamp(9.0, 20.0);
+    rms <= max_rms
+}
+
 pub fn border_ring_matches(prev_sig: &[u8], curr_sig: &[u8]) -> bool {
     if prev_sig.len() != curr_sig.len() || curr_sig.is_empty() {
         return false;
@@ -2621,6 +2670,53 @@ mod tests {
             !patch_changed_only_by_luma_transform(&base, &mixed_layout),
             "layout changes mixed with untouched cells must be rejected"
         );
+    }
+
+    #[test]
+    fn inverted_luma_transform_detection_accepts_highlight_flip_and_rejects_fades() {
+        let base: Vec<u8> = (0..256)
+            .map(|i| match (i / 3) % 4 {
+                0 | 2 => 45,
+                1 => 235,
+                _ => 120,
+            })
+            .collect();
+        let inverted: Vec<u8> = base
+            .iter()
+            .map(|&p| (289.0 - 1.084 * p as f64).round().clamp(0.0, 255.0) as u8)
+            .collect();
+        assert!(patch_changed_only_by_inverted_luma_transform(
+            &base, &inverted
+        ));
+        assert!(patch_changed_only_by_inverted_luma_transform(
+            &inverted, &base
+        ));
+
+        let dimmed: Vec<u8> = base
+            .iter()
+            .map(|&p| (p as f64 * 0.55).round() as u8)
+            .collect();
+        assert!(!patch_changed_only_by_inverted_luma_transform(
+            &base, &dimmed
+        ));
+
+        let layout_changed: Vec<u8> = (0..256)
+            .map(|i| if (i / 2) % 2 == 0 { 240 } else { 20 })
+            .collect();
+        assert!(!patch_changed_only_by_inverted_luma_transform(
+            &base,
+            &layout_changed
+        ));
+
+        // Vanished text fading to a uniform bright scene must not look like an inverted pill.
+        assert!(!patch_changed_only_by_inverted_luma_transform(
+            &base,
+            &[250; 256]
+        ));
+        assert!(!patch_changed_only_by_inverted_luma_transform(
+            &[250; 256],
+            &base
+        ));
     }
 }
 

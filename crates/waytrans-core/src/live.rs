@@ -10,9 +10,9 @@ use crate::context::{ContextPack, ContextStore, Role, TurnRecord, DEFAULT_CONTEX
 use crate::diff::{
     border_ring_luma_drift, border_ring_matches, border_ring_polarity_delta,
     border_ring_signature, compute_image_signature, has_significant_change,
-    patch_changed_only_by_luma_transform, region_patch_signature, sample_background_patch,
-    sample_text_block_style, underlay_cell_coverage, underlay_signature,
-    underlay_signature_changed_masked,
+    patch_changed_only_by_inverted_luma_transform, patch_changed_only_by_luma_transform,
+    region_patch_signature, sample_background_patch, sample_text_block_style,
+    underlay_cell_coverage, underlay_signature, underlay_signature_changed_masked,
 };
 use crate::layout::compute_smart_placement;
 use crate::ocr::read_blocks_from_frame;
@@ -1414,7 +1414,16 @@ where
                                 _ => false,
                             };
                             let should_refresh_surface = if patch_changed {
-                                if !polarity_flipped || pending.mask_mode != MaskMode::OpaqueFill {
+                                let inverted_surface = match (&patch_sig, &live_patch_sig) {
+                                    (Some(prev), Some(curr)) => {
+                                        patch_changed_only_by_inverted_luma_transform(prev, curr)
+                                    }
+                                    _ => false,
+                                };
+                                if !polarity_flipped
+                                    || pending.mask_mode != MaskMode::OpaqueFill
+                                    || !inverted_surface
+                                {
                                     rejected_stale = true;
                                     continue;
                                 }
