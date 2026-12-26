@@ -19,7 +19,7 @@ use waytrans_core::translator::{
 };
 use waytrans_core::{
     load_appearance_config, AppearanceOverrides, ContrastMode, DialogueBlock, Engine, Frame,
-    MaskMode, OverlayAppearance, OverlayItem, OverlayRenderer, ScreenCapture,
+    MaskMode, OcclusionMode, OverlayAppearance, OverlayItem, OverlayRenderer, ScreenCapture,
 };
 use waytrans_ocr::{
     read_blocks_from_frame, setup_japanese_models, setup_onnx_models, DynamicOcr, OcrBackendKind,
@@ -63,6 +63,23 @@ enum CliInputMode {
     Vision,
     Clipboard,
     Stdin,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliOverlayOcclusion {
+    Clip,
+    Hide,
+    Off,
+}
+
+impl From<CliOverlayOcclusion> for OcclusionMode {
+    fn from(m: CliOverlayOcclusion) -> Self {
+        match m {
+            CliOverlayOcclusion::Clip => OcclusionMode::Clip,
+            CliOverlayOcclusion::Hide => OcclusionMode::Hide,
+            CliOverlayOcclusion::Off => OcclusionMode::Off,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -303,6 +320,15 @@ struct Args {
         help = "Directory containing ONNX OCR models (det.onnx, rec.onnx, dict.txt)"
     )]
     onnx_model_dir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_OVERLAY_OCCLUSION",
+        value_enum,
+        default_value_t = CliOverlayOcclusion::Clip,
+        help = "Behavior when higher-z windows overlap the game ('clip', 'hide', or 'off')"
+    )]
+    overlay_occlusion: CliOverlayOcclusion,
 
     /// Disable system tray icon in live mode
     #[arg(long)]
@@ -822,9 +848,10 @@ fn run_live_loop(args: &Args) -> i32 {
         args.source.clone(),
         args.target.clone(),
         effective_psm,
-                base_interval,
+        base_interval,
     )
-    .with_smart_vn_pipeline(args.settle_frames);
+    .with_smart_vn_pipeline(args.settle_frames)
+    .with_occlusion_mode(args.overlay_occlusion.into());
     let mut session = LiveSession::new(
         capture,
         ocr,

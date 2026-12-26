@@ -1861,6 +1861,7 @@ impl TranslatorService {
         scene_sig: &str,
         last_turn_key: &str,
         context_pack: Option<&ContextPack>,
+        proved_speaker_slot: bool,
     ) {
         let profile = self.profile.as_deref().unwrap_or("");
         for (i, (m, mut tr)) in metas.iter().zip(out.into_iter()).enumerate() {
@@ -1873,10 +1874,17 @@ impl TranslatorService {
                 llm_results[i] = exact;
                 continue;
             }
-            if !tr.is_empty() {
+            if proved_speaker_slot && m.role == "speaker" {
                 if let Some(pack) = context_pack {
-                    let (corrected, _) = enforce_locked_names(&tr, pack);
-                    tr = corrected;
+                    tr = ground_proved_speaker_translation(&m.text, &tr, pack);
+                }
+            }
+            if !tr.is_empty() {
+                if !(proved_speaker_slot && m.role == "speaker") {
+                    if let Some(pack) = context_pack {
+                        let (corrected, _) = enforce_locked_names(&tr, pack);
+                        tr = corrected;
+                    }
                 }
                 let turn_ctx = Self::build_turn_cache_ctx(
                     self.engine,
@@ -1981,6 +1989,7 @@ impl TranslatorService {
             viewport_height,
             source_lang,
             target_lang,
+            false,
         )
     }
 
@@ -1993,6 +2002,28 @@ impl TranslatorService {
         source_lang: &str,
         target_lang: &str,
     ) -> Vec<String> {
+        self.translate_contextual_blocks_with_context_and_slots(
+            blocks,
+            classified,
+            context_pack,
+            viewport_height,
+            source_lang,
+            target_lang,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_contextual_blocks_with_context_and_slots(
+        &self,
+        blocks: &[DialogueBlock],
+        classified: Option<&[ClassifiedBlock]>,
+        context_pack: Option<&ContextPack>,
+        viewport_height: i32,
+        source_lang: &str,
+        target_lang: &str,
+        proved_speaker_slot: bool,
+    ) -> Vec<String> {
         let pack_history = context_pack.map(Self::history_from_context_pack);
         let history = pack_history.as_deref().unwrap_or(&[]);
         self.translate_contextual_blocks_internal(
@@ -2003,6 +2034,7 @@ impl TranslatorService {
             viewport_height,
             source_lang,
             target_lang,
+            proved_speaker_slot,
         )
     }
 
@@ -2016,6 +2048,7 @@ impl TranslatorService {
         viewport_height: i32,
         source_lang: &str,
         target_lang: &str,
+        proved_speaker_slot: bool,
     ) -> Vec<String> {
         if blocks.is_empty() {
             return Vec::new();
@@ -2056,6 +2089,15 @@ impl TranslatorService {
                     continue;
                 }
                 if m.role == "speaker" {
+                    if proved_speaker_slot {
+                        if let Some(pack) = context_pack {
+                            if let Some(card_name) = match_speaker_card_name(&m.text, pack) {
+                                llm_results[i] = card_name;
+                                llm_hit_glossary[i] = true;
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(hit) = self.lookup_speaker_cached(
                         self.engine,
                         &m.text,
@@ -2106,6 +2148,7 @@ impl TranslatorService {
                     &scene_sig,
                     &last_turn_key,
                     context_pack,
+                    proved_speaker_slot,
                 );
                 return llm_results;
             }
@@ -2333,9 +2376,161 @@ impl TranslatorService {
     }
 }
 
+fn char_levenshtein_leq_one(a: &str, b: &str) -> bool {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (al, bl) = (ac.len(), bc.len());
+    if al == 0 || bl == 0 {
+        return false;
+    }
+    if ac == bc {
+        return true;
+    }
+    if al.max(bl) < 2 || al.abs_diff(bl) > 1 {
+        return false;
+    }
+    if al == bl {
+        return ac.iter().zip(bc.iter()).filter(|(x, y)| x != y).count() <= 1;
+    }
+    let (short, long) = if al < bl { (&ac, &bc) } else { (&bc, &ac) };
+    let (mut i, mut j, mut diffs) = (0usize, 0usize, 0usize);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else {
+            diffs += 1;
+            if diffs > 1 {
+                return false;
+            }
+            j += 1;
+        }
+    }
+    true
+}
+
+fn match_speaker_card_name(source_jp: &str, pack: &ContextPack) -> Option<String> {
+    let target = compact_jp(source_jp);
+    if target.is_empty() {
+        return None;
+    }
+    for card in &pack.speaker_cards {
+        if card.romanized.trim().is_empty() {
+            continue;
+        }
+        if compact_jp(&card.canonical_jp) == target
+            || card.aliases.iter().any(|a| compact_jp(a) == target)
+        {
+            return Some(card.romanized.clone());
+        }
+    }
+    for card in &pack.speaker_cards {
+        if card.romanized.trim().is_empty() {
+            continue;
+        }
+        if char_levenshtein_leq_one(&compact_jp(&card.canonical_jp), &target)
+            || card
+                .aliases
+                .iter()
+                .any(|a| char_levenshtein_leq_one(&compact_jp(a), &target))
+        {
+            return Some(card.romanized.clone());
+        }
+    }
+    None
+}
+
+pub fn ground_proved_speaker_translation(
+    source_jp: &str,
+    candidate_tr: &str,
+    pack: &ContextPack,
+) -> String {
+    if let Some(card_name) = match_speaker_card_name(source_jp, pack) {
+        return card_name;
+    }
+    let trimmed = candidate_tr.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cand_lower = trimmed.to_ascii_lowercase();
+    let is_known_character = pack
+        .speaker_cards
+        .iter()
+        .any(|c| !c.romanized.trim().is_empty() && c.romanized.trim().to_ascii_lowercase() == cand_lower);
+    if is_known_character {
+        return trimmed.to_string();
+    }
+    if pack
+        .term_locks
+        .iter()
+        .any(|(_, tgt)| tgt.trim().to_ascii_lowercase() == cand_lower)
+    {
+        return String::new();
+    }
+    if cand_lower.len() >= 4 {
+        let from_recent_topic = pack
+            .current_scene_turns
+            .iter()
+            .chain(pack.cross_scene_turns.iter())
+            .any(|t| {
+                let is_turn_speaker = t
+                    .speaker
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase() == cand_lower)
+                    .unwrap_or(false);
+                !is_turn_speaker && t.translation.to_ascii_lowercase().contains(&cand_lower)
+            });
+        if from_recent_topic {
+            return String::new();
+        }
+    }
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proved_speaker_slot_grounding_blocks_context_topic_hallucination_and_prefers_ed1_card() {
+        use crate::context::{CharacterCard, CharacterId, Role, TurnRecord};
+
+        let pack = ContextPack {
+            glossary_version: 1,
+            speaker_cards: vec![CharacterCard {
+                id: CharacterId(1),
+                canonical_jp: "陽介".to_string(),
+                aliases: vec!["花村陽介".to_string()],
+                romanized: "Yosuke".to_string(),
+                pronouns: Some("he/him".to_string()),
+                note: None,
+                lines_spoken: 12,
+            }],
+            term_locks: vec![("マヨナカテレビ".to_string(), "Mayonaka TV".to_string())],
+            current_scene_turns: vec![TurnRecord {
+                scene_gen: 1,
+                speaker: Some("Yosuke".to_string()),
+                role: Role::Dialogue,
+                source: "マヨナカテレビの話、聞いたか？".to_string(),
+                translation: "Did you hear about the Mayonaka TV rumor?".to_string(),
+            }],
+            cross_scene_turns: Vec::new(),
+            summary: None,
+        };
+
+        assert_eq!(
+            ground_proved_speaker_translation("ノイズ", "Mayonaka TV", &pack),
+            ""
+        );
+        assert_eq!(
+            ground_proved_speaker_translation("陽个", "Mayonaka TV", &pack),
+            "Yosuke"
+        );
+        assert_eq!(
+            ground_proved_speaker_translation("謎の男", "Mysterious Man", &pack),
+            "Mysterious Man"
+        );
+    }
 
     #[test]
     fn parses_llm_json_variants() {
@@ -3024,6 +3219,7 @@ mod tests {
             "scene-1",
             "",
             None,
+            false,
         );
 
         assert_eq!(llm_results[0], "Original cached line A");

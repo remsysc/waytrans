@@ -28,7 +28,9 @@ use crate::types::{
     MaskMode, OcrEngine, OverlayItem, OverlayRenderer, PlacedOverlayBlock, Rect,
     Result as CoreResult, ScreenCapture, TextBlockStyle,
 };
-use crate::vn_layout::{classify_block_roles, BlockRole, ClassifiedBlock, VnLayoutTracker};
+use crate::vn_layout::{
+    classify_block_roles, BlockRole, ClassifiedBlock, VnLayoutProfile, VnLayoutTracker,
+};
 
 fn try_swap_sticky_palette<F>(
     sticky: &mut [StickySubtitle],
@@ -931,12 +933,13 @@ pub struct LiveSessionConfig {
     pub source_lang: String,
     pub target_lang: String,
     pub psm: i32,
-        pub base_interval: Duration,
+    pub base_interval: Duration,
     pub min_confidence: f32,
     pub min_line_confidence: f32,
     pub pixel_settle_frames: u32,
     pub enable_static_hud_filter: bool,
     pub enable_vn_archetype_layout: bool,
+    pub occlusion_mode: crate::types::OcclusionMode,
 }
 
 impl LiveSessionConfig {
@@ -950,12 +953,13 @@ impl LiveSessionConfig {
             source_lang: source_lang.into(),
             target_lang: target_lang.into(),
             psm,
-                        base_interval,
+            base_interval,
             min_confidence: 30.0,
             min_line_confidence: 62.0,
             pixel_settle_frames: 0,
             enable_static_hud_filter: true,
             enable_vn_archetype_layout: false,
+            occlusion_mode: crate::types::OcclusionMode::Clip,
         }
     }
 
@@ -963,6 +967,11 @@ impl LiveSessionConfig {
         self.pixel_settle_frames = settle_frames;
         self.enable_static_hud_filter = true;
         self.enable_vn_archetype_layout = true;
+        self
+    }
+
+    pub fn with_occlusion_mode(mut self, mode: crate::types::OcclusionMode) -> Self {
+        self.occlusion_mode = mode;
         self
     }
 }
@@ -988,6 +997,9 @@ pub struct LiveSession<C, O, R> {
     reconciler: SubtitleReconciler,
     sticky_subtitles: Vec<StickySubtitle>,
     context_store: ContextStore,
+    layout_profile_key: Option<String>,
+    last_occluding_rects: Vec<Rect>,
+    hidden_for_occlusion: bool,
     last_classified_blocks: Vec<ClassifiedBlock>,
     last_raw_blocks: Vec<DialogueBlock>,
 }
@@ -1034,6 +1046,12 @@ where
             .as_ref()
             .and_then(|t| t.profile.clone())
             .unwrap_or_default();
+        let layout_profile_key = (!profile.is_empty()).then(|| profile.clone());
+        let vn_layout = layout_profile_key
+            .as_deref()
+            .and_then(|key| VnLayoutProfile::load_from_path(&VnLayoutProfile::default_path(key)).ok())
+            .map(|p| VnLayoutTracker::from_profile(p, 12))
+            .unwrap_or_default();
 
         Self {
             capture,
@@ -1051,11 +1069,14 @@ where
             self_capture_guard,
             settle_gate,
             hud_filter: StaticHudFilter::default(),
-            vn_layout: VnLayoutTracker::default(),
+            vn_layout,
             tracker: StableReadTracker::new(tracker_required, 0.85),
             reconciler: SubtitleReconciler::new(2),
             sticky_subtitles: Vec::new(),
             context_store: ContextStore::for_profile(profile),
+            layout_profile_key,
+            last_occluding_rects: Vec::new(),
+            hidden_for_occlusion: false,
             last_classified_blocks: Vec::new(),
             last_raw_blocks: Vec::new(),
         }
@@ -1121,10 +1142,24 @@ where
                 self.scan_offset,
             );
         }
+        let frame_occluded = self.is_layout_occluded(&blocks, viewport_w, viewport_h);
         let classified = if self.config.enable_vn_archetype_layout {
-            self.vn_layout
-                .classify(blocks, viewport_w, viewport_h)
-                .into_classified_blocks()
+            let arch = self.vn_layout.classify_with_occlusion(
+                blocks,
+                viewport_w,
+                viewport_h,
+                frame_occluded,
+            );
+            if self.vn_layout.profile_dirty() {
+                if let Some(ref key) = self.layout_profile_key {
+                    let _ = self
+                        .vn_layout
+                        .to_profile(key)
+                        .save_to_path(&VnLayoutProfile::default_path(key));
+                }
+                self.vn_layout.clear_profile_dirty();
+            }
+            arch.into_classified_blocks()
         } else {
             classify_block_roles(&blocks, viewport_h)
         };
@@ -1200,12 +1235,82 @@ where
         }
     }
 
+    fn is_layout_occluded(
+        &self,
+        blocks: &[DialogueBlock],
+        viewport_w: i32,
+        viewport_h: i32,
+    ) -> bool {
+        if self.config.occlusion_mode == crate::types::OcclusionMode::Off
+            || self.last_occluding_rects.is_empty()
+        {
+            return false;
+        }
+        let scan_occ: Vec<Rect> = self
+            .last_occluding_rects
+            .iter()
+            .map(|r| r.translated(-self.scan_offset.0, -self.scan_offset.1))
+            .collect();
+        if let Some(slot) = self.vn_layout.dialogue_slot() {
+            let slot_rect = slot.rect.to_pixels(viewport_w, viewport_h);
+            if scan_occ.iter().any(|&occ| boxes_overlap(slot_rect, occ, 0)) {
+                return true;
+            }
+        }
+        if let Some(slot) = self.vn_layout.speaker_slot() {
+            let slot_rect = slot.rect.to_pixels(viewport_w, viewport_h);
+            if scan_occ.iter().any(|&occ| boxes_overlap(slot_rect, occ, 0)) {
+                return true;
+            }
+        }
+        blocks
+            .iter()
+            .any(|b| scan_occ.iter().any(|&occ| boxes_overlap(b.rect(), occ, 0)))
+    }
+
+    fn sync_occlusion(&mut self) {
+        match self.config.occlusion_mode {
+            crate::types::OcclusionMode::Off => {
+                if !self.last_occluding_rects.is_empty() {
+                    self.last_occluding_rects.clear();
+                    let _ = self.overlay.set_occluding_rects(&[]);
+                }
+                if self.hidden_for_occlusion {
+                    self.hidden_for_occlusion = false;
+                    let _ = self.overlay.set_visible(true);
+                }
+            }
+            crate::types::OcclusionMode::Clip => {
+                let rects = self.capture.occluding_rects();
+                if rects != self.last_occluding_rects {
+                    self.last_occluding_rects = rects;
+                    let _ = self.overlay.set_occluding_rects(&self.last_occluding_rects);
+                }
+                if self.hidden_for_occlusion {
+                    self.hidden_for_occlusion = false;
+                    let _ = self.overlay.set_visible(true);
+                }
+            }
+            crate::types::OcclusionMode::Hide => {
+                let rects = self.capture.occluding_rects();
+                let focused = self.capture.target_window_focused();
+                self.last_occluding_rects = rects;
+                let should_hide = !focused || !self.last_occluding_rects.is_empty();
+                if should_hide != self.hidden_for_occlusion {
+                    self.hidden_for_occlusion = should_hide;
+                    let _ = self.overlay.set_visible(!should_hide);
+                }
+            }
+        }
+    }
+
     pub fn tick(&mut self, now: Instant) -> Duration {
         if self.state.is_paused() {
             return Duration::from_millis(100);
         }
 
         let (geometry_moved, _geometry_resized) = self.sync_capture_geometry();
+        self.sync_occlusion();
         let mut applied_async_translation = false;
         let mut sticky_followup = false;
         let frame_opt = self.capture.capture().ok();
@@ -2061,6 +2166,7 @@ where
                         viewport_height: self.scan_h as i32,
                         source_lang: self.config.source_lang.clone(),
                         target_lang: self.config.target_lang.clone(),
+                        proved_speaker_slot: self.vn_layout.has_proved_speaker_slot(),
                     });
                 }
             }
@@ -2362,6 +2468,7 @@ impl<R: OverlayRenderer> TextPipeSession<R> {
             viewport_height: self.mon_h as i32,
             source_lang: self.source_lang.clone(),
             target_lang: self.target_lang.clone(),
+            proved_speaker_slot: false,
         });
         true
     }
@@ -2480,6 +2587,7 @@ pub struct TranslationRequest {
     pub viewport_height: i32,
     pub source_lang: String,
     pub target_lang: String,
+    pub proved_speaker_slot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2509,13 +2617,14 @@ pub struct TranslationWorker {
 impl TranslationWorker {
     pub fn spawn(translator: Arc<TranslatorService>) -> Self {
         Self::spawn_with_fn(move |req| {
-            let translations = translator.translate_contextual_blocks_with_context(
+            let translations = translator.translate_contextual_blocks_with_context_and_slots(
                 &req.context_blocks,
                 req.classified_blocks.as_deref(),
                 req.context_pack.as_deref(),
                 req.viewport_height,
                 &req.source_lang,
                 &req.target_lang,
+                req.proved_speaker_slot,
             );
             if !translations.is_empty() && !translations.iter().any(|t| t.trim().is_empty()) {
                 translator.save_persistent_cache();
@@ -2781,6 +2890,7 @@ mod tests {
             viewport_height: 360,
             source_lang: "ja".to_string(),
             target_lang: "en".to_string(),
+            proved_speaker_slot: false,
         }
     }
 
