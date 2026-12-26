@@ -1603,23 +1603,35 @@ fn underlay_signature_changed(prev: &[u8], curr: &[u8]) -> bool {
 pub fn underlay_cell_coverage(rect: Rect, patch: Option<&BackgroundPatch>) -> Vec<u8> {
     let mut out = vec![1; 48 * 16];
     let Some(p) = patch else { return out };
+    let left = rect.left.max(0);
+    let top = rect.top.max(0);
+    let right = rect.right.max(left + 1);
+    let bottom = rect.bottom.max(top + 1);
+    let cw = (right - left) as f64;
+    let ch = (bottom - top) as f64;
     for sy in 0..16 {
+        let cy = top + (((sy as f64 + 0.5) * ch) / 16.0).floor() as i32;
         for sx in 0..48 {
-            let x = rect.left + (((sx as f32 + 0.5) * rect.width() as f32 / 48.).floor() as i32);
-            let y = rect.top + (((sy as f32 + 0.5) * rect.height() as f32 / 16.).floor() as i32);
-            let px = x - p.left;
-            let py = y - p.top;
-            let i = (sy * 48 + sx) as usize;
-            out[i] = if px >= 0
-                && py >= 0
-                && px < p.width as i32
-                && py < p.height as i32
-                && p.mask[py as usize * p.width as usize + px as usize] >= 200
-            {
-                1
-            } else {
-                0
-            };
+            let cx = left + (((sx as f64 + 0.5) * cw) / 48.0).floor() as i32;
+            let mut opaque = true;
+            'neighborhood: for dy in -1..=1 {
+                let y = (cy + dy).clamp(top, bottom - 1);
+                for dx in -1..=1 {
+                    let x = (cx + dx).clamp(left, right - 1);
+                    let px = x - p.left;
+                    let py = y - p.top;
+                    if px < 0
+                        || py < 0
+                        || px >= p.width as i32
+                        || py >= p.height as i32
+                        || p.mask[py as usize * p.width as usize + px as usize] < 255
+                    {
+                        opaque = false;
+                        break 'neighborhood;
+                    }
+                }
+            }
+            out[(sy * 48 + sx) as usize] = u8::from(opaque);
         }
     }
     out
@@ -1631,16 +1643,25 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
     }
     let (mut opaque_strong, mut transparent_strong) = (0, 0);
     for (i, (a, b)) in prev.chunks_exact(6).zip(curr.chunks_exact(6)).enumerate() {
-        let mut d = 0;
-        for c in 0..6 {
-            let delta = b[c] as i16 - a[c] as i16;
-            d = d.max(delta.unsigned_abs());
+        let mut max_d = 0u16;
+        let mut lo_changed = 0u8;
+        let mut hi_changed = 0u8;
+        for c in 0..3 {
+            let dl = a[c].abs_diff(b[c]) as u16;
+            let dh = a[c + 3].abs_diff(b[c + 3]) as u16;
+            max_d = max_d.max(dl).max(dh);
+            if dl > 0 {
+                lo_changed += 1;
+            }
+            if dh > 0 {
+                hi_changed += 1;
+            }
         }
         if covered[i] == 0 {
-            if d >= 12 {
+            if max_d >= 12 {
                 transparent_strong += 1
             }
-        } else if d >= 1 {
+        } else if max_d >= 2 || lo_changed >= 2 || hi_changed >= 2 {
             opaque_strong += 1
         }
     }
@@ -2011,6 +2032,88 @@ mod tests {
             }
         }
         assert!(erased, "white strokes crossing the pillar should be erased");
+    }
+
+    #[test]
+    fn underlay_coverage_requires_full_3x3_opaque_mask_and_rejects_single_channel_lsb_drift() {
+        let rect = Rect::from_xywh(0, 0, 48, 16);
+        let mut mask = vec![128u8; 48 * 16];
+        for y in 1..=3 {
+            for x in 1..=3 {
+                mask[y * 48 + x] = 255;
+            }
+        }
+        mask[5 * 48 + 10] = 255;
+        mask[4 * 48 + 9] = 0;
+        mask[8 * 48 + 20] = 220;
+        assert_eq!(underlay_cell_coverage(rect, None), vec![1u8; 48 * 16]);
+        for y in 7..=9 {
+            for x in 19..=21 {
+                mask[y * 48 + x] = 220;
+            }
+        }
+        let patch = BackgroundPatch {
+            left: 0,
+            top: 0,
+            width: 48,
+            height: 16,
+            rgb: vec![0u8; 48 * 16 * 3],
+            mask,
+        };
+        let covered = underlay_cell_coverage(rect, Some(&patch));
+        let ones: Vec<usize> = covered
+            .iter()
+            .enumerate()
+            .filter(|(_, &v)| v == 1)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ones, vec![2 * 48 + 2]);
+        assert_eq!(covered[5 * 48 + 10], 0);
+        assert_eq!(covered[8 * 48 + 20], 0);
+        assert_eq!(covered[0], 0);
+
+        let prev = vec![100u8; 48 * 16 * 6];
+        let all_covered = vec![1u8; 48 * 16];
+        let mut single_lsb = prev.clone();
+        for i in 0..48 * 16 {
+            single_lsb[i * 6] += 1;
+        }
+        assert!(!underlay_signature_changed_masked(
+            &prev,
+            &single_lsb,
+            &all_covered
+        ));
+        let mut hi_multi_channel = prev.clone();
+        for i in 0..10 {
+            hi_multi_channel[i * 6 + 3] += 1;
+            hi_multi_channel[i * 6 + 4] += 1;
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &hi_multi_channel,
+            &all_covered
+        ));
+
+        let mut two_channels = prev.clone();
+        for i in 0..48 * 16 {
+            two_channels[i * 6] += 1;
+            two_channels[i * 6 + 1] += 1;
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &two_channels,
+            &all_covered
+        ));
+
+        let mut single_channel_two = prev.clone();
+        for i in 0..48 * 16 {
+            single_channel_two[i * 6 + 2] += 2;
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &single_channel_two,
+            &all_covered
+        ));
     }
 
     #[test]

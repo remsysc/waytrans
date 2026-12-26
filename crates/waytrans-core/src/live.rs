@@ -369,6 +369,10 @@ impl SelfCaptureGuard {
         has_subtitles && now >= self.next_inplace_peek_at
     }
 
+    pub fn should_peek_for_underlay(&self, now: Instant) -> bool {
+        self.inplace_peek_backoff_secs == 0.0 || now >= self.next_inplace_peek_at
+    }
+
     pub fn mark_border_changed(&mut self) {
         self.pending_border_peek = true;
     }
@@ -598,6 +602,7 @@ impl SelfCaptureGuard {
         };
         let pre_sigs: Vec<(&StickySubtitle, Vec<u8>)> = sticky
             .iter()
+            .filter(|s| s.mask_mode != MaskMode::Ignore)
             .filter_map(|s| region_patch_signature(&frame_before, s.src_rect).map(|sig| (s, sig)))
             .collect();
 
@@ -624,6 +629,9 @@ impl SelfCaptureGuard {
             .iter()
             .filter_map(|&idx| {
                 let s = sticky.get(idx)?;
+                if s.mask_mode == MaskMode::Ignore {
+                    return None;
+                }
                 region_patch_signature(&frame_before, s.src_rect).map(|sig| (s, sig))
             })
             .collect();
@@ -693,14 +701,51 @@ impl SelfCaptureGuard {
         &mut self,
         capture: &mut dyn ScreenCapture,
         sticky: &mut [StickySubtitle],
+        unmasked_frame: Option<&Frame>,
+        check_all: bool,
         now: Instant,
     ) -> (Option<Vec<u8>>, bool) {
-        let Ok(post_frame) = capture.capture_fresh(self.settle_delay) else {
+        let clean_sigs: Vec<(usize, Vec<u8>)> = unmasked_frame
+            .map(|clean| {
+                sticky
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.miss_count == 0
+                            && s.mask_mode != MaskMode::Ignore
+                            && (check_all || s.underlay_sig.is_none())
+                    })
+                    .filter_map(|(idx, s)| {
+                        region_patch_signature(clean, s.src_rect).map(|sig| (idx, sig))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut post_frame = None;
+        let mut last_candidate = None;
+        for _ in 0..4 {
+            let Ok(candidate) = capture.capture_fresh(self.settle_delay) else {
+                continue;
+            };
+            let all_clean = clean_sigs.iter().all(|(idx, clean_sig)| {
+                sticky
+                    .get(*idx)
+                    .and_then(|s| region_patch_signature(&candidate, s.src_rect))
+                    .map(|curr| has_significant_change(clean_sig, &curr, 120, 8, 3))
+                    .unwrap_or(false)
+            });
+            if all_clean {
+                post_frame = Some(candidate);
+                break;
+            }
+            last_candidate = Some(candidate);
+        }
+        let Some(post_frame) = post_frame.or(last_candidate) else {
             return (None, false);
         };
         let sig = compute_image_signature(&post_frame, &self.active_mask_rects);
         let mut flipped_during_render = false;
-        for s in sticky {
+        for (idx, s) in sticky.iter_mut().enumerate() {
                 if s.miss_count > 0 {
                     continue;
                 }
@@ -740,7 +785,15 @@ impl SelfCaptureGuard {
                     );
                 }
                 s.border_sig = post_border;
-                s.underlay_sig = underlay_signature(&post_frame, s.src_rect);
+                s.underlay_sig = match clean_sigs.iter().find(|(clean_idx, _)| *clean_idx == idx)
+                {
+                    Some((_, clean_sig)) => region_patch_signature(&post_frame, s.src_rect)
+                        .filter(|curr| {
+                            has_significant_change(clean_sig, curr, 120, 8, 3)
+                        })
+                        .and_then(|_| underlay_signature(&post_frame, s.src_rect)),
+                    None => underlay_signature(&post_frame, s.src_rect),
+                };
                 s.right_tail_sig = self
                     .right_tail_rect(s.src_rect, post_frame.width as i32)
                     .and_then(|r| region_patch_signature(&post_frame, r));
@@ -893,6 +946,14 @@ fn record_turns_in_context_store(
         })
         .collect();
     context_store.observe(records);
+}
+
+fn sticky_content_signature(sticky: &[StickySubtitle]) -> String {
+    sticky
+        .iter()
+        .map(|s| format!("{}:{}", s.source_text, s.trans))
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 fn build_overlay_item(
@@ -1208,6 +1269,7 @@ where
         let (geometry_moved, _geometry_resized) = self.sync_capture_geometry();
         let mut applied_async_translation = false;
         let mut sticky_followup = false;
+        let prev_content_sig = sticky_content_signature(&self.sticky_subtitles);
         let frame_opt = self.capture.capture().ok();
 
         if let Some(resp) = self.worker.try_recv_latest() {
@@ -1387,6 +1449,7 @@ where
         let mut peek_outcome = PeekOutcome::None;
         let mut unmasked_scan = false;
         let mut style_refreshed = false;
+        let mut material_style_refreshed = false;
         let mut paired_polarity_flip = false;
         let mut mutating_style_refreshed = false;
         let mut maybe_frame = frame_opt;
@@ -1434,6 +1497,7 @@ where
                         border_ring_signature(frame, s.src_rect, 20, &[])
                     }) {
                         style_refreshed = true;
+                        material_style_refreshed = true;
                         let excluded: Vec<Rect> = flipped_indices
                             .iter()
                             .filter_map(|&idx| self.sticky_subtitles.get(idx))
@@ -1507,6 +1571,7 @@ where
                         }
                     }
                     style_refreshed = true;
+                    material_style_refreshed = true;
                     let outside_changed = self
                         .state
                         .last_img_sig
@@ -1557,6 +1622,7 @@ where
                                     }
                                 }
                                 style_refreshed = true;
+                                material_style_refreshed = true;
                                 mutating_style_refreshed = true;
                             } else if !applied_async_translation && !geometry_moved {
                                 return Duration::from_millis(30).min(self.config.base_interval);
@@ -1606,6 +1672,7 @@ where
             }
         }
 
+        let mut clean_frame_for_settle: Option<Frame> = None;
         let raw_blocks = if let Some(mut frame) = maybe_frame
             .take()
             .filter(|_| frame_changed || self.state.must_scan(now) || deferred_peek_due)
@@ -1649,12 +1716,13 @@ where
                     {
                         guard.pending_border_peek = false;
                         style_refreshed = true;
+                        material_style_refreshed = true;
                         peek_outcome = PeekOutcome::PaletteSwapped;
                     }
                     if !peek_outcome.is_palette_swapped()
                         && (underlay_changed || !dirty_indices.is_empty() || eviction_peek_due)
                     {
-                        if underlay_changed
+                        if (underlay_changed && guard.should_peek_for_underlay(now))
                             || high_confidence_flip
                             || guard.should_peek_inplace(true, now)
                         {
@@ -1680,6 +1748,11 @@ where
                                     );
                                 match clean_opt {
                                     Some(clean_frame) => {
+                                        for &idx in &dirty_indices {
+                                            if let Some(sub) = self.sticky_subtitles.get_mut(idx) {
+                                                sub.underlay_sig = None;
+                                            }
+                                        }
                                         for (idx, s) in self.sticky_subtitles.iter().enumerate() {
                                             if !dirty_indices.contains(&idx) {
                                                 clean_masks.push(s.src_rect);
@@ -1880,6 +1953,11 @@ where
                 }
             }
 
+            let prev_rects: Vec<(String, String, Rect)> = self
+                .sticky_subtitles
+                .iter()
+                .map(|s| (s.source_text.clone(), s.trans.clone(), s.src_rect))
+                .collect();
             self.sticky_subtitles = rec.surviving;
             let frame_is_clean = self.self_capture_guard.is_none() || unmasked_scan;
             if frame_is_clean {
@@ -1920,6 +1998,56 @@ where
                 }
                 for idx in indices_to_refresh {
                     if let Some(sub) = self.sticky_subtitles.get_mut(idx) {
+                        let prev_rect = prev_rects
+                            .iter()
+                            .find(|(source, trans, _)| {
+                                *source == sub.source_text && *trans == sub.trans
+                            })
+                            .map(|(_, _, rect)| *rect)
+                            .unwrap_or(sub.src_rect);
+                        let rect_shifted = (sub.src_rect.left - prev_rect.left).abs() > 3
+                            || (sub.src_rect.top - prev_rect.top).abs() > 3
+                            || (sub.src_rect.right - prev_rect.right).abs() > 3
+                            || (sub.src_rect.bottom - prev_rect.bottom).abs() > 3;
+                        let rect_grew = sub.src_rect.left < prev_rect.left - 1
+                            || sub.src_rect.right > prev_rect.right + 1
+                            || sub.src_rect.top < prev_rect.top - 1
+                            || sub.src_rect.bottom > prev_rect.bottom + 1;
+                        let geometry_changed = rect_shifted || rect_grew;
+                        let polarity_flipped = match &sub.border_sig {
+                            Some(prev_border) => self
+                                .self_capture_guard
+                                .as_ref()
+                                .and_then(|g| g.border_sig_for_block(&frame, sub.src_rect))
+                                .or_else(|| border_ring_signature(&frame, sub.src_rect, 20, &[]))
+                                .map(|curr| border_ring_polarity_delta(prev_border, &curr) != 0)
+                                .unwrap_or(false),
+                            None => false,
+                        };
+                        let old_bg = sub.bg_rgba;
+                        let old_fg = sub.text_style.and_then(|style| style.fg_rgb);
+                        let sampled_style = sample_text_block_style(&frame, sub.src_rect);
+                        let new_bg = sampled_style.as_ref().map(|style| style.bg_rgba);
+                        let bg_materially_changed = match (old_bg, new_bg) {
+                            (Some(a), Some(b)) => (0..3).any(|c| a[c].abs_diff(b[c]) >= 18),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        let new_fg = sampled_style
+                            .as_ref()
+                            .and_then(|style| style.fg_rgb);
+                        let fg_materially_changed = match (old_fg, new_fg) {
+                            (Some(a), Some(b)) => (0..3).any(|c| a[c].abs_diff(b[c]) >= 24),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        if !geometry_changed
+                            && !polarity_flipped
+                            && !bg_materially_changed
+                            && !fg_materially_changed
+                        {
+                            continue;
+                        }
                         let new_patch = if sub.mask_mode == MaskMode::InkPatch {
                             sample_background_patch(&frame, sub.src_rect).map(Arc::new)
                         } else {
@@ -1929,7 +2057,7 @@ where
                             sub.bg_patch = new_patch;
                             style_refreshed = true;
                         }
-                        if let Some(sampled_style) = sample_text_block_style(&frame, sub.src_rect) {
+                        if let Some(sampled_style) = sampled_style {
                             sub.bg_rgba = Some(sampled_style.bg_rgba);
                             sub.bg_gradient = sampled_style.bg_gradient;
                             sub.text_style = Some(sampled_style);
@@ -1957,6 +2085,9 @@ where
                             sub.max_width = max_w;
                             sub.est_height = est_h;
                             style_refreshed = true;
+                        }
+                        if polarity_flipped || bg_materially_changed || fg_materially_changed {
+                            material_style_refreshed = true;
                         }
                         if let Some(border_sig) = self
                             .self_capture_guard
@@ -2071,9 +2202,11 @@ where
                 !self.sticky_subtitles.is_empty(),
             );
             self.last_raw_blocks = raw_blocks.clone();
+            clean_frame_for_settle = Some(frame);
             raw_blocks
             }
         } else {
+            clean_frame_for_settle = maybe_frame.take();
             self.last_raw_blocks.clone()
         };
 
@@ -2113,18 +2246,48 @@ where
             .collect::<Vec<_>>()
             .join("|");
 
-        if text_sig == self.state.last_text_hash
-            && !style_refreshed
-            && !peek_outcome.is_selective_reveal()
-        {
+        if text_sig == self.state.last_text_hash && !style_refreshed {
             if peek_outcome.is_full_reveal() {
                 let _ = self.overlay.set_visible(true);
             }
-            if peek_outcome.has_revealed_frame() {
+            if peek_outcome.is_selective_reveal() {
+                let underlay_self_capture = self.self_capture_guard.is_some();
+                let mut restore_items: Vec<OverlayItem> = self
+                    .sticky_subtitles
+                    .iter()
+                    .map(|s| build_overlay_item(s, self.scan_offset, underlay_self_capture))
+                    .collect();
+                if let Ok(new_masks) = self.overlay.update_subtitles(
+                    &mut restore_items,
+                    &source_obstacles,
+                    self.scan_offset,
+                ) {
+                    if let Some(ref mut guard) = self.self_capture_guard {
+                        guard.update_masks(new_masks, 0);
+                        let (sig_opt, flipped) = guard.settle_after_render(
+                            &mut self.capture,
+                            &mut self.sticky_subtitles,
+                            clean_frame_for_settle.as_ref(),
+                            false,
+                            now,
+                        );
+                        if let Some(sig) = sig_opt {
+                            self.state.last_img_sig = Some(sig);
+                        }
+                        if flipped {
+                            self.state.needs_followup_scan = true;
+                        } else {
+                            guard.record_peek_backoff(now);
+                        }
+                    }
+                }
+            } else if peek_outcome.has_revealed_frame() {
                 if let Some(ref mut guard) = self.self_capture_guard {
                     let (sig_opt, flipped) = guard.settle_after_render(
                         &mut self.capture,
-                                                &mut self.sticky_subtitles,
+                        &mut self.sticky_subtitles,
+                        clean_frame_for_settle.as_ref(),
+                        peek_outcome.is_full_reveal(),
                         now,
                     );
                     if let Some(sig) = sig_opt {
@@ -2140,13 +2303,21 @@ where
             return self.state.next_poll_delay(self.config.base_interval);
         }
 
+        let text_changed = sticky_content_signature(&self.sticky_subtitles) != prev_content_sig;
         self.state.last_text_hash = text_sig;
         if let Some(ref mut guard) = self.self_capture_guard {
-            guard.record_render_committed(
-                !self.sticky_subtitles.is_empty(),
-                peek_outcome.is_full_reveal(),
-                now,
-            );
+            if peek_outcome.has_revealed_frame()
+                && !text_changed
+                && !material_style_refreshed
+            {
+                guard.record_peek_backoff(now);
+            } else {
+                guard.record_render_committed(
+                    !self.sticky_subtitles.is_empty(),
+                    peek_outcome.is_full_reveal(),
+                    now,
+                );
+            }
         }
 
         let underlay_self_capture = self.self_capture_guard.is_some();
@@ -2178,7 +2349,9 @@ where
                 let mask_shrunk = guard.update_masks(new_masks, prev_mask_count);
                 let (sig_opt, flipped) = guard.settle_after_render(
                     &mut self.capture,
-                                        &mut self.sticky_subtitles,
+                    &mut self.sticky_subtitles,
+                    clean_frame_for_settle.as_ref(),
+                    peek_outcome.is_full_reveal(),
                     now,
                 );
                 if let Some(sig) = sig_opt {

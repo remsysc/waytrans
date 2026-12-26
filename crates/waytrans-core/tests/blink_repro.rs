@@ -29,10 +29,15 @@ struct CompositorState {
     render_mask_modes: Vec<Vec<waytrans_core::types::MaskMode>>,
     render_centered: Vec<Vec<bool>>,
     render_has_bg_patch: Vec<Vec<bool>>,
+    render_patches: Vec<Option<(waytrans_core::types::BackgroundPatch, u8)>>,
     visibility_events: Vec<bool>,
     ocr_calls: usize,
     block_reveal: bool,
     skip_ocr_region_idx: Option<usize>,
+    stale_fresh_on_show: u32,
+    pending_stale_fresh: bool,
+    composite_bg_patches: bool,
+    box_pads: (i32, i32, i32, i32),
 }
 
 impl CompositorState {
@@ -73,10 +78,15 @@ impl CompositorState {
             render_mask_modes: Vec::new(),
             render_centered: Vec::new(),
             render_has_bg_patch: Vec::new(),
+            render_patches: Vec::new(),
             visibility_events: Vec::new(),
             ocr_calls: 0,
             block_reveal: false,
             skip_ocr_region_idx: None,
+            stale_fresh_on_show: 0,
+            pending_stale_fresh: false,
+            composite_bg_patches: false,
+            box_pads: (-30, -16, 80, 16),
         }
     }
 
@@ -106,10 +116,10 @@ impl CompositorState {
                 continue;
             }
             let box_rect = Rect {
-                left: reg.rect.left - 30,
-                top: reg.rect.top - 16,
-                right: reg.rect.right + 80,
-                bottom: reg.rect.bottom + 16,
+                left: reg.rect.left + self.box_pads.0,
+                top: reg.rect.top + self.box_pads.1,
+                right: reg.rect.right + self.box_pads.2,
+                bottom: reg.rect.bottom + self.box_pads.3,
             };
             fill(&mut rgb, box_rect, reg.bg);
             let mut x = reg.rect.left + 6;
@@ -128,10 +138,47 @@ impl CompositorState {
         }
 
         if include_overlay && self.overlay_visible {
-            for r in &self.overlay_rects {
-                fill(&mut rgb, *r, [18, 22, 32]);
-                let stripe = Rect::from_xywh(r.left + 12, r.top + 14, (r.width() - 24).max(4), 10);
-                fill(&mut rgb, stripe, [242, 245, 252]);
+            if self.composite_bg_patches {
+                for entry in &self.render_patches {
+                    let Some((patch, alpha)) = entry else {
+                        continue;
+                    };
+                    let alpha = *alpha as u32;
+                    for py in 0..patch.height as i32 {
+                        for px in 0..patch.width as i32 {
+                            let li = py as usize * patch.width as usize + px as usize;
+                            let m = patch.mask[li];
+                            if m == 0 {
+                                continue;
+                            }
+                            let a = (m as u32 * alpha + 127) / 255;
+                            if a == 0 {
+                                continue;
+                            }
+                            let x = patch.left + px;
+                            let y = patch.top + py;
+                            if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                                continue;
+                            }
+                            let idx = (y as usize * w + x as usize) * 3;
+                            let inv_a = 255 - a;
+                            for c in 0..3 {
+                                let src = patch.rgb[li * 3 + c] as u32;
+                                let dst = rgb[idx + c] as u32;
+                                rgb[idx + c] = ((src * a + 127) / 255
+                                    + (dst * inv_a + 127) / 255)
+                                    .min(255) as u8;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for r in &self.overlay_rects {
+                    fill(&mut rgb, *r, [18, 22, 32]);
+                    let stripe =
+                        Rect::from_xywh(r.left + 12, r.top + 14, (r.width() - 24).max(4), 10);
+                    fill(&mut rgb, stripe, [242, 245, 252]);
+                }
             }
         }
 
@@ -157,8 +204,18 @@ impl ScreenCapture for CompositingCapture {
     }
 
     fn capture_fresh(&mut self, _timeout: Duration) -> Result<Frame> {
-        let block_reveal = self.state.lock().unwrap().block_reveal;
-        if block_reveal {
+        let stale = {
+            let mut st = self.state.lock().unwrap();
+            if st.block_reveal {
+                if let Some(ref frame) = self.last_frame {
+                    return Ok(frame.clone());
+                }
+            }
+            let stale = st.pending_stale_fresh;
+            st.pending_stale_fresh = false;
+            stale
+        };
+        if stale {
             if let Some(ref frame) = self.last_frame {
                 return Ok(frame.clone());
             }
@@ -210,6 +267,18 @@ impl OverlayRenderer for CompositingOverlay {
             })
             .collect();
         let has_bg_patch: Vec<bool> = items.iter().map(|i| i.bg_patch.is_some()).collect();
+        let patches: Vec<Option<(waytrans_core::types::BackgroundPatch, u8)>> = items
+            .iter()
+            .map(|i| {
+                i.bg_patch.as_ref().map(|p| {
+                    (
+                        (**p).clone(),
+                        i.bg_rgba.map(|c| c[3]).unwrap_or(255),
+                    )
+                })
+            })
+            .collect();
+        st.render_patches = patches;
         st.renders.push(texts);
         st.render_bgs.push(bgs);
         st.render_fgs.push(fgs);
@@ -233,6 +302,10 @@ impl OverlayRenderer for CompositingOverlay {
 
     fn set_visible(&mut self, visible: bool) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if visible && !st.overlay_visible && st.stale_fresh_on_show > 0 {
+            st.pending_stale_fresh = true;
+            st.stale_fresh_on_show -= 1;
+        }
         st.overlay_visible = visible;
         st.visibility_events.push(visible);
         Ok(())
@@ -300,6 +373,20 @@ fn translate_persona4(text: &str) -> String {
         "別の会話に変わったよ！" => "Changed to a new line!".into(),
         other => format!("TR:{other}"),
     }
+}
+
+fn translucent_dialogue_scene() -> CompositorState {
+    let mut st = CompositorState::persona4_scene();
+    st.regions = vec![TextRegion {
+        text: "マヨナカテレビを見てみようか…".into(),
+        rect: Rect::from_xywh(140, 444, 780, 50),
+        bg: [38, 45, 114],
+        fg: [220, 224, 237],
+        visible_in_game: true,
+    }];
+    st.box_pads = (-2, -2, 8, 7);
+    st.composite_bg_patches = true;
+    st
 }
 
 type ReproSession = LiveSession<CompositingCapture, PixelAwareJapaneseOcr, CompositingOverlay>;
@@ -2367,4 +2454,157 @@ fn fuzz_pipewire_choice_toggles_and_brightness_drift_never_invert_or_stale() {
     }
 }
 
+#[test]
+fn translucent_background_drift_on_static_inkpatch_text_never_blinks_or_resets_backoff() {
+    let state = Arc::new(Mutex::new(translucent_dialogue_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.visibility_events.clear();
+    }
 
+    for step in 0..20u8 {
+        let d = step / 2 + 1;
+        {
+            let mut st = state.lock().unwrap();
+            st.regions[0].bg = [38 + d, 45 + d, 114 + d];
+        }
+        now += Duration::from_millis(60);
+        session.tick(now);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let st = state.lock().unwrap();
+    let hide_blinks = st.visibility_events.iter().filter(|&&v| !v).count();
+    assert_eq!(
+        hide_blinks, 0,
+        "subtle translucent background drift on static InkPatch text must never hide overlay; events={:?}",
+        st.visibility_events
+    );
+    assert_eq!(
+        st.renders.len(),
+        0,
+        "subtle translucent background drift on static InkPatch text must not re-render; renders={:?}",
+        st.renders
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn stale_pipewire_post_render_frame_never_poisons_underlay_into_instant_reblink() {
+    let mut scene = translucent_dialogue_scene();
+    scene.stale_fresh_on_show = 1;
+    let state = Arc::new(Mutex::new(scene));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        st.shimmer_rects = vec![(Rect::from_xywh(120, 415, 16, 60), [250, 240, 220])];
+    }
+
+    now += Duration::from_millis(620);
+    session.tick(now);
+    {
+        let st = state.lock().unwrap();
+        let hides = st.visibility_events.iter().filter(|&&v| !v).count();
+        assert_eq!(
+            hides, 1,
+            "static shimmer must cause exactly one border peek; events={:?}",
+            st.visibility_events
+        );
+        assert_eq!(
+            st.visibility_events.last(),
+            Some(&true),
+            "peek must restore overlay visibility; events={:?}",
+            st.visibility_events
+        );
+    }
+
+    for _ in 0..10 {
+        now += Duration::from_millis(200);
+        session.tick(now);
+    }
+    let st = state.lock().unwrap();
+    let hides = st.visibility_events.iter().filter(|&&v| !v).count();
+    assert_eq!(
+        hides, 1,
+        "stale post-render frame must not poison underlay_sig into repeated reblinks; events={:?}",
+        st.visibility_events
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn noop_peek_arms_backoff_that_gates_subsequent_underlay_peeks() {
+    let state = Arc::new(Mutex::new(translucent_dialogue_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        st.regions[0].bg = [46, 53, 122];
+        st.shimmer_rects = vec![(Rect::from_xywh(120, 415, 16, 60), [250, 240, 220])];
+    }
+
+    now += Duration::from_millis(620);
+    let peek_at = now;
+    session.tick(now);
+    {
+        let st = state.lock().unwrap();
+        let hides = st.visibility_events.iter().filter(|&&v| !v).count();
+        assert_eq!(
+            hides, 1,
+            "no-op peek must hide overlay exactly once; events={:?}",
+            st.visibility_events
+        );
+        assert_eq!(
+            st.visibility_events.last(),
+            Some(&true),
+            "no-op peek must restore overlay visibility; events={:?}",
+            st.visibility_events
+        );
+    }
+
+    {
+        let mut st = state.lock().unwrap();
+        st.visibility_events.clear();
+        st.regions[0].bg = [190, 80, 60];
+    }
+    now += Duration::from_millis(20);
+    session.tick(now);
+    {
+        let st = state.lock().unwrap();
+        let hides = st.visibility_events.iter().filter(|&&v| !v).count();
+        assert_eq!(
+            hides, 0,
+            "underlay perturbation during no-op peek backoff must not hide overlay; events={:?}",
+            st.visibility_events
+        );
+    }
+
+    now = peek_at + Duration::from_millis(1600);
+    session.tick(now);
+    let st = state.lock().unwrap();
+    let hides = st.visibility_events.iter().filter(|&&v| !v).count();
+    assert!(
+        hides >= 1,
+        "underlay change after no-op peek backoff expires must trigger a peek; events={:?}",
+        st.visibility_events
+    );
+    assert_eq!(
+        st.visibility_events.last(),
+        Some(&true),
+        "expired-backoff peek must restore overlay visibility; events={:?}",
+        st.visibility_events
+    );
+    drop(st);
+    session.shutdown();
+}
