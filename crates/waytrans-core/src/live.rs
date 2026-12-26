@@ -1776,7 +1776,6 @@ where
                         );
                         if swapped {
                             style_refreshed = true;
-                            material_style_refreshed = true;
                             let excluded: Vec<Rect> = flipped_indices
                                 .iter()
                                 .filter_map(|&idx| self.sticky_subtitles.get(idx))

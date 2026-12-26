@@ -515,6 +515,7 @@ fn reconciler_preserves_full_line_and_refreshes_patch_on_partial_prefix_despite_
             inplace_unchanged: false,
             source_unchanged: Some(false),
             source_luma_only: false,
+            surface_only_change: false,
             refreshed_patch_sig: Some(vec![7; 256]),
         }],
     };
@@ -602,6 +603,7 @@ fn luma_only_dimmed_sticky_is_not_scene_cut_evicted_by_disjoint_choice_ocr() {
             inplace_unchanged: false,
             source_unchanged: Some(true),
             source_luma_only: true,
+            surface_only_change: false,
             refreshed_patch_sig: Some(vec![3; 256]),
         }],
     };
