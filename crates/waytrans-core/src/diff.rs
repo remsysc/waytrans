@@ -844,6 +844,53 @@ pub fn has_significant_change(
     diff_sum > threshold
 }
 
+/// True when `curr` is the same source patch as `prev` under a positive affine luminance
+/// transform (`curr = gain * prev + offset`), such as a game uniformly dimming a dialogue box
+/// behind a modal scrim while the text layout stays identical.
+pub fn patch_changed_only_by_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
+    if prev.len() != curr.len() || prev.len() < 32 {
+        return false;
+    }
+    let n = prev.len() as f64;
+    let mut sum_p = 0.0f64;
+    let mut sum_c = 0.0f64;
+    let mut sum_pp = 0.0f64;
+    let mut sum_pc = 0.0f64;
+    for (&p, &c) in prev.iter().zip(curr.iter()) {
+        let pf = p as f64;
+        let cf = c as f64;
+        sum_p += pf;
+        sum_c += cf;
+        sum_pp += pf * pf;
+        sum_pc += pf * cf;
+    }
+    let mean_p = sum_p / n;
+    let mean_c = sum_c / n;
+    let var_p = sum_pp - n * mean_p * mean_p;
+    if var_p < n * 12.0 {
+        return false;
+    }
+    let cov = sum_pc - n * mean_p * mean_c;
+    let gain = cov / var_p;
+    if !(0.15..=2.5).contains(&gain) {
+        return false;
+    }
+    let offset = mean_c - gain * mean_p;
+    if offset.abs() > 140.0 {
+        return false;
+    }
+    let mut sq_err = 0.0f64;
+    for (&p, &c) in prev.iter().zip(curr.iter()) {
+        let pred = (gain * p as f64 + offset).clamp(0.0, 255.0);
+        let err = pred - c as f64;
+        sq_err += err * err;
+    }
+    let rms = (sq_err / n).sqrt();
+    let pred_std = (var_p / n).sqrt() * gain;
+    let max_rms = (pred_std * 0.30).clamp(9.0, 20.0);
+    rms <= max_rms
+}
+
 pub fn border_ring_matches(prev_sig: &[u8], curr_sig: &[u8]) -> bool {
     if prev_sig.len() != curr_sig.len() || curr_sig.is_empty() {
         return false;
@@ -2454,6 +2501,31 @@ mod tests {
             *px = if i % 2 == 0 { 184 } else { 176 };
         }
         assert_eq!(border_ring_luma_drift(&base, &noisy), 0);
+    }
+
+    #[test]
+    fn luma_transform_detection_accepts_uniform_dimming_and_rejects_layout_changes() {
+        let base: Vec<u8> = (0..256)
+            .map(|i| (((i * 37 + 17) % 160) + 40) as u8)
+            .collect();
+        let dimmed: Vec<u8> = base
+            .iter()
+            .map(|&p| (p as f64 * 0.55).round() as u8)
+            .collect();
+        assert!(patch_changed_only_by_luma_transform(&base, &dimmed));
+        assert!(patch_changed_only_by_luma_transform(&dimmed, &base));
+
+        let changed_layout: Vec<u8> = (0..256)
+            .map(|i| if (i / 2) % 2 == 0 { 240 } else { 20 })
+            .collect();
+        assert!(!patch_changed_only_by_luma_transform(
+            &base,
+            &changed_layout
+        ));
+        assert!(!patch_changed_only_by_luma_transform(
+            &[100; 256],
+            &[55; 256]
+        ));
     }
 }
 

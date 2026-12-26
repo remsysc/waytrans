@@ -85,6 +85,36 @@ pub fn is_grown_sentence(old_text: &str, new_text: &str) -> bool {
     new_clean.starts_with(&old_clean) || new_clean.contains(&old_clean)
 }
 
+/// True when `fragment` looks like a truncated OCR fragment of the longer `source` line
+/// occupying the same row inside the source box (for example low-contrast OCR recovering
+/// only the leftmost prefix of a dimmed dialogue line).
+pub fn is_ocr_fragment_of_source(
+    source: &str,
+    fragment: &str,
+    fragment_rect: Rect,
+    source_rect: Rect,
+) -> bool {
+    let source_clean = clean_soft_punct(source);
+    let fragment_clean = clean_soft_punct(fragment);
+    let fragment_len = fragment_clean.chars().count();
+    let source_len = source_clean.chars().count();
+    if fragment_len < 2 || fragment_len >= source_len {
+        return false;
+    }
+    if !source_clean.contains(&fragment_clean) {
+        return false;
+    }
+    let vert_overlap =
+        source_rect.bottom.min(fragment_rect.bottom) - source_rect.top.max(fragment_rect.top);
+    let min_h = source_rect.height().min(fragment_rect.height()).max(1);
+    if vert_overlap * 100 < min_h * 35 {
+        return false;
+    }
+    fragment_rect.left >= source_rect.left - 24
+        && fragment_rect.right <= source_rect.right + 32
+        && fragment_rect.width() <= source_rect.width() + 16
+}
+
 pub fn same_row_superset(
     sub_rect: Rect,
     candidate_rect: Rect,
@@ -226,6 +256,7 @@ impl StickySubtitle {
 pub struct StickyEvidence {
     pub inplace_unchanged: bool,
     pub source_unchanged: Option<bool>,
+    pub source_luma_only: bool,
     pub refreshed_patch_sig: Option<Vec<u8>>,
 }
 
@@ -241,6 +272,7 @@ impl FrameEvidence {
                 .map(|_| StickyEvidence {
                     inplace_unchanged: false,
                     source_unchanged: Some(unchanged),
+                    source_luma_only: false,
                     refreshed_patch_sig: None,
                 })
                 .collect(),
@@ -378,8 +410,17 @@ impl SubtitleReconciler {
             let ev = evidence.sticky.get(i);
             let inplace_unchanged = ev.is_some_and(|e| e.inplace_unchanged);
             let source_unchanged = ev.and_then(|e| e.source_unchanged);
+            let source_luma_only = ev.is_some_and(|e| e.source_luma_only);
             let refreshed_patch_sig = ev.and_then(|e| e.refreshed_patch_sig.as_ref());
             let mut sub = sub_orig.clone();
+            let is_partial_fragment = |rb: &DialogueBlock| {
+                is_ocr_fragment_of_source(
+                    &sub.source_text,
+                    &rb.combined_text,
+                    rb.rect(),
+                    sub.src_rect,
+                )
+            };
 
             let extended_in_raw = raw_blocks.iter().any(|rb| {
                 same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)
@@ -393,6 +434,7 @@ impl SubtitleReconciler {
                 let conflicting_raw = raw_blocks.iter().any(|rb| {
                     significant_overlap(sub.src_rect, rb.rect(), 0.35)
                         && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+                        && !is_partial_fragment(rb)
                 });
                 if !conflicting_raw {
                     sub.miss_count = 0;
@@ -423,10 +465,13 @@ impl SubtitleReconciler {
                     refreshed = true;
                 }
                 if let (Some(src_ok), Some(sig)) = (source_unchanged, refreshed_patch_sig) {
-                    if refreshed || !src_ok {
+                    if refreshed || !src_ok || source_luma_only {
                         sub.src_patch_sig = Some(sig.clone());
                         refreshed = true;
                     }
+                }
+                if source_luma_only {
+                    refreshed = true;
                 }
                 let idx = surviving.len();
                 surviving.push(sub);
@@ -448,10 +493,19 @@ impl SubtitleReconciler {
             let replaced_in_raw = raw_blocks.iter().any(|rb| {
                 significant_overlap(sub.src_rect, rb.rect(), 0.30)
                     && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+                    && !(source_unchanged == Some(true) && is_partial_fragment(rb))
             });
             if !replaced_in_raw && source_unchanged == Some(true) {
                 sub.miss_count = 0;
+                if source_luma_only {
+                    if let Some(sig) = refreshed_patch_sig {
+                        sub.src_patch_sig = Some(sig.clone());
+                    }
+                }
                 let idx = surviving.len();
+                if source_luma_only {
+                    refreshed_indices.push(idx);
+                }
                 surviving.push(sub);
                 patch_locked_indices.push(idx);
                 continue;
@@ -488,7 +542,13 @@ impl SubtitleReconciler {
                 significant_overlap(s.src_rect, sb.rect(), 0.35)
                     && (patch_locked_indices.contains(&idx)
                         || (is_same_source_text(&s.source_text, &sb.combined_text, 0.80)
-                            && !is_grown_sentence(&s.source_text, &sb.combined_text)))
+                            && !is_grown_sentence(&s.source_text, &sb.combined_text))
+                        || is_ocr_fragment_of_source(
+                            &s.source_text,
+                            &sb.combined_text,
+                            sb.rect(),
+                            s.src_rect,
+                        ))
             });
             if !already_displayed {
                 new_blocks.push(sb.clone());
