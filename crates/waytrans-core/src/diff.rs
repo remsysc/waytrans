@@ -1700,6 +1700,9 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
         return true;
     }
     let (mut opaque_strong, mut transparent_strong) = (0, 0);
+    let mut covered_total = 0usize;
+    let mut covered_changed = 0usize;
+    let mut covered_max_delta = 0u16;
     for (i, (a, b)) in prev.chunks_exact(6).zip(curr.chunks_exact(6)).enumerate() {
         let mut max_d = 0u16;
         let mut lo_changed = 0u8;
@@ -1723,11 +1726,25 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
             if luma_lo_d.max(luma_hi_d) >= 18 || max_d >= 48 {
                 transparent_strong += 1;
             }
-        } else if max_d >= 2 || lo_changed >= 2 || hi_changed >= 2 {
-            opaque_strong += 1;
+        } else {
+            covered_total += 1;
+            if max_d > 0 {
+                covered_changed += 1;
+            }
+            covered_max_delta = covered_max_delta.max(max_d);
+            if max_d >= 2 || lo_changed >= 2 || hi_changed >= 2 {
+                opaque_strong += 1;
+            }
         }
     }
-    opaque_strong >= 8 || transparent_strong >= 8
+    // A broad, uniform 1-3 LSB drift across most covered cells is compositor /
+    // video-decode noise, not replaced dialogue text. Real same-box text
+    // progression only flips a localized subset of cells (the glyphs), while a
+    // genuine dim/fade changes covered cells by much more than a few LSB.
+    let broad_uniform_covered_drift = covered_total >= 8
+        && covered_changed * 100 >= covered_total * 60
+        && covered_max_delta <= 4;
+    (!broad_uniform_covered_drift && opaque_strong >= 8) || transparent_strong >= 8
 }
 
 #[cfg(test)]
@@ -2156,12 +2173,14 @@ mod tests {
             &all_covered
         ));
 
+        // Broad uniform covered drift of 1-3 LSB across most cells is compositor noise,
+        // not replaced dialogue text.
         let mut two_channels = prev.clone();
         for i in 0..48 * 16 {
             two_channels[i * 6] += 1;
             two_channels[i * 6 + 1] += 1;
         }
-        assert!(underlay_signature_changed_masked(
+        assert!(!underlay_signature_changed_masked(
             &prev,
             &two_channels,
             &all_covered
@@ -2171,27 +2190,63 @@ mod tests {
         for i in 0..48 * 16 {
             single_channel_two[i * 6 + 2] += 2;
         }
-        assert!(underlay_signature_changed_masked(
+        assert!(!underlay_signature_changed_masked(
             &prev,
             &single_channel_two,
+            &all_covered
+        ));
+
+        // Localized multi-channel 1-LSB edits (glyph progression under alpha 254) still trip.
+        let mut localized_two_channels = prev.clone();
+        for i in 0..12 {
+            localized_two_channels[i * 6] += 1;
+            localized_two_channels[i * 6 + 1] += 1;
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &localized_two_channels,
+            &all_covered
+        ));
+
+        // A broad strong dim/fade must still be detected.
+        let mut broad_dim = prev.clone();
+        for i in 0..48 * 16 {
+            for c in 0..6 {
+                broad_dim[i * 6 + c] += 18;
+            }
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &broad_dim,
             &all_covered
         ));
     }
 
     #[test]
-    fn underlay_masked_detects_one_lsb_covered_shift_and_text_but_ignores_uncovered_shimmer() {
+    fn underlay_masked_detects_localized_covered_shift_and_text_but_ignores_uncovered_shimmer_and_broad_drift() {
         let prev = vec![100u8; 24 * 6];
-        let mut covered_shift = prev.clone();
-        for cell in 0..24 {
+        let mut localized_shift = prev.clone();
+        for cell in 0..8 {
             for c in 0..6 {
-                covered_shift[cell * 6 + c] += 1;
+                localized_shift[cell * 6 + c] += 1;
             }
         }
         assert!(underlay_signature_changed_masked(
             &prev,
-            &covered_shift,
+            &localized_shift,
             &[1; 24]
         ));
+
+        let mut broad_drift = prev.clone();
+        for cell in 0..24 {
+            for c in 0..6 {
+                broad_drift[cell * 6 + c] += 2;
+            }
+        }
+        assert!(
+            !underlay_signature_changed_masked(&prev, &broad_drift, &[1; 24]),
+            "uniform 2-LSB drift across every covered cell is compositor noise, not new dialogue"
+        );
 
         let mut shimmer = prev.clone();
         for cell in 0..8 {

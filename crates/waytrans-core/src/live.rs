@@ -19,8 +19,9 @@ use crate::ocr::read_blocks_from_frame;
 use crate::settle::{has_change_outside_rects, PixelSettleGate, SettleDecision, StaticHudFilter};
 use crate::text_pipe::{dialogue_to_anchored_blocks, TextPipeEvent, TextPipeNormalizer};
 use crate::tracking::{
-    same_row_superset, FrameEvidence, StableReadTracker, StickyEvidence, StickySubtitle,
-    SubtitleReconciler, SurfacePalette, SurfacePolarity, SurfaceSample,
+    is_ocr_fragment_of_source, is_same_source_text, rect_geometry_changed, same_row_superset,
+    FrameEvidence, StableReadTracker, StickyEvidence, StickySubtitle, SubtitleReconciler,
+    SurfacePalette, SurfacePolarity, SurfaceSample,
 };
 use crate::translator::TranslatorService;
 use crate::types::{
@@ -551,18 +552,14 @@ impl SelfCaptureGuard {
         &mut self,
         sticky: &[StickySubtitle],
         raw_blocks: &[DialogueBlock],
-        now: Instant,
+        _now: Instant,
     ) -> bool {
         let sig = intrusion_signature(sticky, raw_blocks, &self.active_mask_rects);
-        if sig.is_empty() {
+        if sig.is_empty() || sig == self.last_intrusion_sig {
             return false;
         }
-        if sig != self.last_intrusion_sig || now >= self.next_inplace_peek_at {
-            self.last_intrusion_sig = sig;
-            true
-        } else {
-            false
-        }
+        self.last_intrusion_sig = sig;
+        true
     }
 
     fn wait_for_revealed_frame(
@@ -674,22 +671,31 @@ impl SelfCaptureGuard {
         &mut self,
         has_subtitles: bool,
         revealed_full: bool,
+        content_changed: bool,
         now: Instant,
     ) {
-        self.inplace_peek_backoff_secs = 0.0;
-        self.last_intrusion_sig.clear();
         if revealed_full || !has_subtitles {
             self.pending_border_peek = false;
         }
         self.consecutive_reveal_timeouts = 0;
         if !has_subtitles {
             self.pending_eviction_peek = false;
+            self.inplace_peek_backoff_secs = 0.0;
+            self.last_intrusion_sig.clear();
+            self.next_inplace_peek_at = now;
+            return;
         }
-        self.next_inplace_peek_at = if has_subtitles {
-            now + Duration::from_millis(500)
+        let cooldown = now + Duration::from_millis(500);
+        if content_changed {
+            self.inplace_peek_backoff_secs = 0.0;
+            self.last_intrusion_sig.clear();
+            self.next_inplace_peek_at = cooldown;
         } else {
-            now
-        };
+            // Same-content redraw (style/geometry refresh): do not reset the
+            // peek backoff or forget intrusion state, or static dialogue with
+            // jittery OCR/offset will blink forever at the cooldown cadence.
+            self.next_inplace_peek_at = self.next_inplace_peek_at.max(cooldown);
+        }
     }
 
     pub fn record_peek_backoff(&mut self, now: Instant) {
@@ -814,6 +820,42 @@ impl SelfCaptureGuard {
     }
 }
 
+fn normalize_intrusion_text(text: &str) -> String {
+    let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    stripped
+        .trim_matches(|c: char| "…・.。、".contains(c))
+        .to_string()
+}
+
+fn same_dialogue_row(a: Rect, b: Rect) -> bool {
+    let vert_overlap = a.bottom.min(b.bottom) - a.top.max(b.top);
+    if vert_overlap <= 0 {
+        return false;
+    }
+    let min_h = a.height().min(b.height()).max(1);
+    vert_overlap * 100 >= min_h * 50
+}
+
+fn is_sticky_text_fragment(rb: &DialogueBlock, s: &StickySubtitle) -> bool {
+    if is_ocr_fragment_of_source(&s.source_text, &rb.combined_text, rb.rect(), s.src_rect) {
+        return true;
+    }
+    let frag = normalize_intrusion_text(&rb.combined_text);
+    let src = normalize_intrusion_text(&s.source_text);
+    if frag.is_empty() || src.is_empty() {
+        return false;
+    }
+    let similar =
+        src.contains(&frag) || is_same_source_text(&s.source_text, &rb.combined_text, 0.75);
+    if !similar {
+        return false;
+    }
+    let rb_rect = rb.rect();
+    let near_row = same_dialogue_row(rb_rect, s.src_rect);
+    let near_box = rb_rect.right >= s.src_rect.left - 48 && rb_rect.left <= s.src_rect.right + 48;
+    near_row && (near_box || frag.chars().count() >= 2)
+}
+
 fn intrusion_signature(
     sticky: &[StickySubtitle],
     raw_blocks: &[DialogueBlock],
@@ -824,9 +866,16 @@ fn intrusion_signature(
     }
     let mut hits = Vec::new();
     for rb in raw_blocks {
+        let rb_rect = rb.rect();
         if sticky
             .iter()
-            .any(|other| significant_overlap(rb.rect(), other.src_rect, 0.3))
+            .any(|other| significant_overlap(rb_rect, other.src_rect, 0.3))
+        {
+            continue;
+        }
+        if sticky
+            .iter()
+            .any(|other| is_sticky_text_fragment(rb, other))
         {
             continue;
         }
@@ -840,21 +889,20 @@ fn intrusion_signature(
                 }
             }
             let horiz_reach = (s.src_rect.height() * 4).clamp(120, 260);
-            if rb.top < s.src_rect.bottom + 12
-                && rb.bottom > s.src_rect.top - 12
+            if same_dialogue_row(rb_rect, s.src_rect)
                 && rb.left <= eff_right + horiz_reach
                 && rb.right >= eff_left - 48
             {
-                hits.push(format!(
-                    "{}@{},{}",
-                    rb.combined_text.trim(),
-                    rb.left / 48,
-                    rb.top / 32
-                ));
+                let norm = normalize_intrusion_text(&rb.combined_text);
+                if !norm.is_empty() {
+                    hits.push(norm);
+                }
                 break;
             }
         }
     }
+    hits.sort();
+    hits.dedup();
     hits.join("|")
 }
 
@@ -1462,7 +1510,6 @@ where
         let mut peek_outcome = PeekOutcome::None;
         let mut unmasked_scan = false;
         let mut style_refreshed = false;
-        let mut material_style_refreshed = false;
         let mut paired_polarity_flip = false;
         let mut mutating_style_refreshed = false;
         let mut maybe_frame = frame_opt;
@@ -1510,7 +1557,6 @@ where
                         border_ring_signature(frame, s.src_rect, 20, &[])
                     }) {
                         style_refreshed = true;
-                        material_style_refreshed = true;
                         let excluded: Vec<Rect> = flipped_indices
                             .iter()
                             .filter_map(|&idx| self.sticky_subtitles.get(idx))
@@ -1584,7 +1630,6 @@ where
                         }
                     }
                     style_refreshed = true;
-                    material_style_refreshed = true;
                     let outside_changed = self
                         .state
                         .last_img_sig
@@ -1635,7 +1680,6 @@ where
                                     }
                                 }
                                 style_refreshed = true;
-                                material_style_refreshed = true;
                                 mutating_style_refreshed = true;
                             } else if !applied_async_translation && !geometry_moved {
                                 return Duration::from_millis(30).min(self.config.base_interval);
@@ -1729,7 +1773,6 @@ where
                     {
                         guard.pending_border_peek = false;
                         style_refreshed = true;
-                        material_style_refreshed = true;
                         peek_outcome = PeekOutcome::PaletteSwapped;
                     }
                     if !peek_outcome.is_palette_swapped()
@@ -2018,15 +2061,7 @@ where
                             })
                             .map(|(_, _, rect)| *rect)
                             .unwrap_or(sub.src_rect);
-                        let rect_shifted = (sub.src_rect.left - prev_rect.left).abs() > 3
-                            || (sub.src_rect.top - prev_rect.top).abs() > 3
-                            || (sub.src_rect.right - prev_rect.right).abs() > 3
-                            || (sub.src_rect.bottom - prev_rect.bottom).abs() > 3;
-                        let rect_grew = sub.src_rect.left < prev_rect.left - 1
-                            || sub.src_rect.right > prev_rect.right + 1
-                            || sub.src_rect.top < prev_rect.top - 1
-                            || sub.src_rect.bottom > prev_rect.bottom + 1;
-                        let geometry_changed = rect_shifted || rect_grew;
+                        let geometry_changed = rect_geometry_changed(prev_rect, sub.src_rect);
                         let polarity_flipped = match &sub.border_sig {
                             Some(prev_border) => self
                                 .self_capture_guard
@@ -2076,31 +2111,40 @@ where
                             sub.text_style = Some(sampled_style);
                             style_refreshed = true;
                         }
-                        if let Some(rb) = raw_blocks.iter().find(|rb| {
-                            significant_overlap(rb.rect(), sub.src_rect, 0.3)
-                                || same_row_superset(
-                                    rb.rect(),
-                                    sub.src_rect,
-                                    &rb.combined_text,
-                                    &sub.source_text,
-                                )
-                        }) {
-                            let (pos_x, pos_y, font_size, max_w, est_h) = compute_smart_placement(
-                                rb,
-                                &sub.trans,
-                                self.mon_w as i32,
-                                self.mon_h as i32,
-                                self.scan_offset,
-                            );
-                            sub.pos_x = pos_x;
-                            sub.pos_y = pos_y;
-                            sub.font_size = font_size;
-                            sub.max_width = max_w;
-                            sub.est_height = est_h;
-                            style_refreshed = true;
-                        }
-                        if polarity_flipped || bg_materially_changed || fg_materially_changed {
-                            material_style_refreshed = true;
+                        if geometry_changed {
+                            if let Some(rb) = raw_blocks.iter().find(|rb| {
+                                significant_overlap(rb.rect(), sub.src_rect, 0.3)
+                                    || same_row_superset(
+                                        rb.rect(),
+                                        sub.src_rect,
+                                        &rb.combined_text,
+                                        &sub.source_text,
+                                    )
+                            }) {
+                                let stable_block = DialogueBlock {
+                                    lines: Vec::new(),
+                                    left: sub.src_rect.left,
+                                    top: sub.src_rect.top,
+                                    right: sub.src_rect.right,
+                                    bottom: sub.src_rect.bottom,
+                                    combined_text: sub.source_text.clone(),
+                                    avg_line_height: rb.avg_line_height,
+                                };
+                                let (pos_x, pos_y, font_size, max_w, est_h) =
+                                    compute_smart_placement(
+                                        &stable_block,
+                                        &sub.trans,
+                                        self.mon_w as i32,
+                                        self.mon_h as i32,
+                                        self.scan_offset,
+                                    );
+                                sub.pos_x = pos_x;
+                                sub.pos_y = pos_y;
+                                sub.font_size = font_size;
+                                sub.max_width = max_w;
+                                sub.est_height = est_h;
+                                style_refreshed = true;
+                            }
                         }
                         if let Some(border_sig) = self
                             .self_capture_guard
@@ -2316,18 +2360,17 @@ where
             return self.state.next_poll_delay(self.config.base_interval);
         }
 
-        let text_changed = sticky_content_signature(&self.sticky_subtitles) != prev_content_sig;
+        let content_changed =
+            sticky_content_signature(&self.sticky_subtitles) != prev_content_sig;
         self.state.last_text_hash = text_sig;
         if let Some(ref mut guard) = self.self_capture_guard {
-            if peek_outcome.has_revealed_frame()
-                && !text_changed
-                && !material_style_refreshed
-            {
+            if peek_outcome.has_revealed_frame() && !content_changed {
                 guard.record_peek_backoff(now);
             } else {
                 guard.record_render_committed(
                     !self.sticky_subtitles.is_empty(),
                     peek_outcome.is_full_reveal(),
+                    content_changed,
                     now,
                 );
             }
@@ -3799,5 +3842,153 @@ mod tests {
         assert!(final_items.iter().any(|i| i.src_top_mon == full_body.top));
 
         session.shutdown();
+    }
+
+    fn test_sticky(text: &str, rect: Rect) -> StickySubtitle {
+        StickySubtitle {
+            bg_patch: None,
+            source_text: text.to_string(),
+            trans: format!("TR:{text}"),
+            src_rect: rect,
+            pos_x: rect.left,
+            pos_y: rect.top,
+            font_size: 22,
+            max_width: rect.width(),
+            est_height: rect.height(),
+            src_patch_sig: Some(vec![1; 256]),
+            border_sig: None,
+            bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            surface_palette: SurfacePalette::default(),
+            underlay_sig: None,
+            right_tail_sig: None,
+            mask_mode: MaskMode::InkPatch,
+            miss_count: 0,
+        }
+    }
+
+    fn intrusion_block(text: &str, left: i32, top: i32, right: i32, bottom: i32) -> DialogueBlock {
+        DialogueBlock {
+            lines: Vec::new(),
+            left,
+            top,
+            right,
+            bottom,
+            combined_text: text.to_string(),
+            avg_line_height: bottom - top,
+        }
+    }
+
+    #[test]
+    fn same_content_commit_preserves_backoff_and_intrusion_state() {
+        let t0 = Instant::now();
+        let mut guard = SelfCaptureGuard::new(t0);
+        let sticky = test_sticky(
+            "対シャドウ兵器と聞いた時は、もっとゴツいものを想像していたが…",
+            Rect::from_xywh(300, 230, 600, 50),
+        );
+        let sibling = intrusion_block("別の選択肢", 120, 230, 290, 280);
+        assert!(guard.should_peek_for_intrusion(&[sticky.clone()], &[sibling], t0));
+        let remembered = guard.last_intrusion_sig.clone();
+        assert!(!remembered.is_empty());
+
+        guard.inplace_peek_backoff_secs = 3.0;
+        guard.next_inplace_peek_at = t0 + Duration::from_secs(3);
+        guard.record_render_committed(true, true, false, t0 + Duration::from_secs(1));
+        assert_eq!(
+            guard.inplace_peek_backoff_secs, 3.0,
+            "same-content redraw must not reset inplace peek backoff"
+        );
+        assert_eq!(
+            guard.last_intrusion_sig, remembered,
+            "same-content redraw must not forget an already-handled intrusion hit"
+        );
+        assert_eq!(
+            guard.next_inplace_peek_at,
+            t0 + Duration::from_secs(3),
+            "same-content redraw must not move the backoff deadline earlier"
+        );
+
+        guard.record_render_committed(
+            true,
+            false,
+            true,
+            t0 + Duration::from_secs(4),
+        );
+        assert_eq!(
+            guard.inplace_peek_backoff_secs, 0.0,
+            "real content change resets the backoff window"
+        );
+        assert!(guard.last_intrusion_sig.is_empty());
+        assert_eq!(
+            guard.next_inplace_peek_at,
+            t0 + Duration::from_secs(4) + Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn persistent_intrusion_does_not_retrigger_after_backoff_and_tolerates_jitter() {
+        let t0 = Instant::now();
+        let mut guard = SelfCaptureGuard::new(t0);
+        let sticky = test_sticky(
+            "対シャドウ兵器と聞いた時は、もっとゴツいものを想像していたが…",
+            Rect::from_xywh(300, 230, 600, 50),
+        );
+        let hit = intrusion_block("別の選択肢", 120, 230, 290, 280);
+        assert!(guard.should_peek_for_intrusion(&[sticky.clone()], std::slice::from_ref(&hit), t0));
+        guard.record_peek_backoff(t0);
+
+        let jittered = intrusion_block("別の 選択肢", 124, 232, 294, 282);
+        assert!(
+            !guard.should_peek_for_intrusion(
+                &[sticky.clone()],
+                &[jittered],
+                t0 + Duration::from_secs(5)
+            ),
+            "same persistent nearby hit with jittered coords/whitespace must not re-trigger after backoff"
+        );
+
+        let new_hit = intrusion_block("雪子に", 100, 230, 290, 280);
+        assert!(
+            guard.should_peek_for_intrusion(
+                &[sticky],
+                &[new_hit],
+                t0 + Duration::from_secs(5)
+            ),
+            "a genuinely new adjacent fragment still triggers an intrusion peek"
+        );
+    }
+
+    #[test]
+    fn intrusion_signature_ignores_sticky_fragments_and_above_row_nameplates() {
+        let sticky = test_sticky(
+            "対シャドウ兵器と聞いた時は、もっとゴツいものを想像していたが…",
+            Rect::from_xywh(300, 230, 600, 50),
+        );
+        let edge_fragment = intrusion_block("対シャドウ兵器と", 110, 230, 290, 280);
+        let nameplate_above = intrusion_block("真田 明彦", 300, 190, 470, 222);
+        let genuine = intrusion_block("雪子に", 100, 230, 290, 280);
+        let sig = intrusion_signature(
+            &[sticky.clone()],
+            &[
+                edge_fragment.clone(),
+                nameplate_above.clone(),
+                genuine.clone(),
+            ],
+            &[],
+        );
+        assert_eq!(
+            sig, "雪子に",
+            "sticky-text edge fragments and speaker rows above dialogue must not count as intrusion hits"
+        );
+
+        // The same nearby text with jittered coordinates/whitespace yields the same signature.
+        let a = intrusion_block("真田 明彦", 680, 232, 850, 282);
+        let b = intrusion_block("真田明彦", 686, 234, 856, 284);
+        assert_eq!(
+            intrusion_signature(&[sticky.clone()], &[a], &[]),
+            intrusion_signature(&[sticky], &[b], &[]),
+        );
     }
 }

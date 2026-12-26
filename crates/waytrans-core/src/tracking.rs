@@ -152,6 +152,15 @@ pub fn same_row_superset(
     }
 }
 
+/// True when an OCR bbox moved or resized beyond small per-frame jitter.
+pub fn rect_geometry_changed(old: Rect, new: Rect) -> bool {
+    const TOLERANCE_PX: i32 = 8;
+    (new.left - old.left).abs() > TOLERANCE_PX
+        || (new.top - old.top).abs() > TOLERANCE_PX
+        || (new.right - old.right).abs() > TOLERANCE_PX
+        || (new.bottom - old.bottom).abs() > TOLERANCE_PX
+}
+
 #[inline]
 pub fn same_place(a: &DialogueBlock, b: &DialogueBlock, tol: i32) -> bool {
     (a.left - b.left).abs() <= tol && (a.top - b.top).abs() <= tol
@@ -467,15 +476,7 @@ impl SubtitleReconciler {
                 sub.miss_count = 0;
                 let mut refreshed = false;
                 let new_rect = rb.rect();
-                let rect_shifted = (new_rect.left - sub.src_rect.left).abs() > 3
-                    || (new_rect.top - sub.src_rect.top).abs() > 3
-                    || (new_rect.right - sub.src_rect.right).abs() > 3
-                    || (new_rect.bottom - sub.src_rect.bottom).abs() > 3;
-                let rect_grew = new_rect.left < sub.src_rect.left - 1
-                    || new_rect.right > sub.src_rect.right + 1
-                    || new_rect.top < sub.src_rect.top - 1
-                    || new_rect.bottom > sub.src_rect.bottom + 1;
-                if rect_shifted || rect_grew {
+                if rect_geometry_changed(sub.src_rect, new_rect) {
                     sub.src_rect = new_rect;
                     refreshed = true;
                 }
@@ -902,5 +903,81 @@ mod tests {
             "empty OCR drop must reset disjoint scan streak below SCENE_CUT_DISJOINT_SCAN_THRESHOLD ({})",
             SCENE_CUT_DISJOINT_SCAN_THRESHOLD
         );
+    }
+
+    #[test]
+    fn reconcile_ignores_small_same_text_bbox_jitter_but_accepts_material_shift() {
+        let sticky = StickySubtitle {
+            bg_patch: None,
+            source_text: "対シャドウ兵器と聞いた時は、もっとゴツいものを想像していたが…".into(),
+            trans: "I thought it would be tougher.".into(),
+            src_rect: Rect {
+                left: 300,
+                top: 230,
+                right: 900,
+                bottom: 280,
+            },
+            pos_x: 300,
+            pos_y: 230,
+            font_size: 22,
+            max_width: 600,
+            est_height: 50,
+            src_patch_sig: Some(vec![1; 256]),
+            border_sig: None,
+            bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            surface_palette: SurfacePalette::default(),
+            underlay_sig: None,
+            right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
+            miss_count: 0,
+        };
+        let jittered = blk(
+            "対シャドウ兵器と聞いた時は、もっとゴツいものを想像していたが…",
+            304,
+            226,
+            896,
+            276,
+        );
+
+        let mut rec = SubtitleReconciler::new(2);
+        let res = rec.reconcile(
+            &[sticky.clone()],
+            std::slice::from_ref(&jittered),
+            std::slice::from_ref(&jittered),
+            &FrameEvidence::with_source_unchanged(1, true),
+        );
+        assert_eq!(res.surviving.len(), 1);
+        assert_eq!(
+            res.surviving[0].src_rect, sticky.src_rect,
+            "4px same-text OCR jitter must not move the sticky source rect"
+        );
+        assert!(
+            res.refreshed_indices.is_empty(),
+            "4px same-text OCR jitter must not request a refresh/re-placement: {:?}",
+            res.refreshed_indices
+        );
+
+        let moved = blk(
+            "対シャドウ兵器と聞いた時は、もっとゴツいものを想像していたが…",
+            330,
+            250,
+            930,
+            300,
+        );
+        let res2 = rec.reconcile(
+            &res.surviving,
+            std::slice::from_ref(&moved),
+            std::slice::from_ref(&moved),
+            &FrameEvidence::with_source_unchanged(1, true),
+        );
+        assert_eq!(res2.surviving.len(), 1);
+        assert_eq!(
+            res2.surviving[0].src_rect,
+            moved.rect(),
+            "material 30px box relocation must still update src_rect"
+        );
+        assert_eq!(res2.refreshed_indices, vec![0]);
     }
 }
