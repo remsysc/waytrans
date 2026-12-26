@@ -1603,23 +1603,35 @@ fn underlay_signature_changed(prev: &[u8], curr: &[u8]) -> bool {
 pub fn underlay_cell_coverage(rect: Rect, patch: Option<&BackgroundPatch>) -> Vec<u8> {
     let mut out = vec![1; 48 * 16];
     let Some(p) = patch else { return out };
+    let left = rect.left.max(0);
+    let top = rect.top.max(0);
+    let right = rect.right.max(left + 1);
+    let bottom = rect.bottom.max(top + 1);
+    let cw = (right - left) as f64;
+    let ch = (bottom - top) as f64;
     for sy in 0..16 {
+        let cy = top + (((sy as f64 + 0.5) * ch) / 16.0).floor() as i32;
         for sx in 0..48 {
-            let x = rect.left + (((sx as f32 + 0.5) * rect.width() as f32 / 48.).floor() as i32);
-            let y = rect.top + (((sy as f32 + 0.5) * rect.height() as f32 / 16.).floor() as i32);
-            let px = x - p.left;
-            let py = y - p.top;
-            let i = (sy * 48 + sx) as usize;
-            out[i] = if px >= 0
-                && py >= 0
-                && px < p.width as i32
-                && py < p.height as i32
-                && p.mask[py as usize * p.width as usize + px as usize] >= 200
-            {
-                1
-            } else {
-                0
-            };
+            let cx = left + (((sx as f64 + 0.5) * cw) / 48.0).floor() as i32;
+            let mut opaque = true;
+            'neighborhood: for dy in -1..=1 {
+                let y = (cy + dy).clamp(top, bottom - 1);
+                for dx in -1..=1 {
+                    let x = (cx + dx).clamp(left, right - 1);
+                    let px = x - p.left;
+                    let py = y - p.top;
+                    if px < 0
+                        || py < 0
+                        || px >= p.width as i32
+                        || py >= p.height as i32
+                        || p.mask[py as usize * p.width as usize + px as usize] < 255
+                    {
+                        opaque = false;
+                        break 'neighborhood;
+                    }
+                }
+            }
+            out[(sy * 48 + sx) as usize] = u8::from(opaque);
         }
     }
     out
@@ -1631,16 +1643,25 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
     }
     let (mut opaque_strong, mut transparent_strong) = (0, 0);
     for (i, (a, b)) in prev.chunks_exact(6).zip(curr.chunks_exact(6)).enumerate() {
-        let mut d = 0;
-        for c in 0..6 {
-            let delta = b[c] as i16 - a[c] as i16;
-            d = d.max(delta.unsigned_abs());
+        let mut max_d = 0u16;
+        let mut lo_changed = 0u8;
+        let mut hi_changed = 0u8;
+        for c in 0..3 {
+            let dl = a[c].abs_diff(b[c]) as u16;
+            let dh = a[c + 3].abs_diff(b[c + 3]) as u16;
+            max_d = max_d.max(dl).max(dh);
+            if dl > 0 {
+                lo_changed += 1;
+            }
+            if dh > 0 {
+                hi_changed += 1;
+            }
         }
         if covered[i] == 0 {
-            if d >= 12 {
+            if max_d >= 12 {
                 transparent_strong += 1
             }
-        } else if d >= 1 {
+        } else if max_d >= 2 || lo_changed >= 2 || hi_changed >= 2 {
             opaque_strong += 1
         }
     }
@@ -2094,7 +2115,6 @@ mod tests {
             &all_covered
         ));
     }
-
 
     #[test]
     fn underlay_masked_detects_one_lsb_covered_shift_and_text_but_ignores_uncovered_shimmer() {
