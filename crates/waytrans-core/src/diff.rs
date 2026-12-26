@@ -2014,6 +2014,89 @@ mod tests {
     }
 
     #[test]
+    fn underlay_coverage_requires_full_3x3_opaque_mask_and_rejects_single_channel_lsb_drift() {
+        let rect = Rect::from_xywh(0, 0, 48, 16);
+        let mut mask = vec![128u8; 48 * 16];
+        for y in 1..=3 {
+            for x in 1..=3 {
+                mask[y * 48 + x] = 255;
+            }
+        }
+        mask[5 * 48 + 10] = 255;
+        mask[4 * 48 + 9] = 0;
+        mask[8 * 48 + 20] = 220;
+        assert_eq!(underlay_cell_coverage(rect, None), vec![1u8; 48 * 16]);
+        for y in 7..=9 {
+            for x in 19..=21 {
+                mask[y * 48 + x] = 220;
+            }
+        }
+        let patch = BackgroundPatch {
+            left: 0,
+            top: 0,
+            width: 48,
+            height: 16,
+            rgb: vec![0u8; 48 * 16 * 3],
+            mask,
+        };
+        let covered = underlay_cell_coverage(rect, Some(&patch));
+        let ones: Vec<usize> = covered
+            .iter()
+            .enumerate()
+            .filter(|(_, &v)| v == 1)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ones, vec![2 * 48 + 2]);
+        assert_eq!(covered[5 * 48 + 10], 0);
+        assert_eq!(covered[8 * 48 + 20], 0);
+        assert_eq!(covered[0], 0);
+
+        let prev = vec![100u8; 48 * 16 * 6];
+        let all_covered = vec![1u8; 48 * 16];
+        let mut single_lsb = prev.clone();
+        for i in 0..48 * 16 {
+            single_lsb[i * 6] += 1;
+        }
+        assert!(!underlay_signature_changed_masked(
+            &prev,
+            &single_lsb,
+            &all_covered
+        ));
+        let mut hi_multi_channel = prev.clone();
+        for i in 0..10 {
+            hi_multi_channel[i * 6 + 3] += 1;
+            hi_multi_channel[i * 6 + 4] += 1;
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &hi_multi_channel,
+            &all_covered
+        ));
+
+        let mut two_channels = prev.clone();
+        for i in 0..48 * 16 {
+            two_channels[i * 6] += 1;
+            two_channels[i * 6 + 1] += 1;
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &two_channels,
+            &all_covered
+        ));
+
+        let mut single_channel_two = prev.clone();
+        for i in 0..48 * 16 {
+            single_channel_two[i * 6 + 2] += 2;
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &single_channel_two,
+            &all_covered
+        ));
+    }
+
+
+    #[test]
     fn underlay_masked_detects_one_lsb_covered_shift_and_text_but_ignores_uncovered_shimmer() {
         let prev = vec![100u8; 24 * 6];
         let mut covered_shift = prev.clone();
