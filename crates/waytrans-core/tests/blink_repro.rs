@@ -2495,6 +2495,46 @@ fn translucent_background_drift_on_static_inkpatch_text_never_blinks_or_resets_b
 }
 
 #[test]
+fn translucent_blue_wave_shader_on_static_inkpatch_dialogue_never_blinks() {
+    let state = Arc::new(Mutex::new(translucent_dialogue_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.visibility_events.clear();
+    }
+
+    let wave_blues: [u8; 8] = [86, 98, 114, 128, 142, 130, 112, 94];
+    for step in 0..40usize {
+        let b = wave_blues[step % wave_blues.len()];
+        {
+            let mut st = state.lock().unwrap();
+            st.regions[0].bg = [42, 47, b];
+        }
+        now += Duration::from_millis(200);
+        session.tick(now);
+    }
+
+    let st = state.lock().unwrap();
+    let hide_blinks = st.visibility_events.iter().filter(|&&v| !v).count();
+    assert_eq!(
+        hide_blinks, 0,
+        "animated translucent blue wave on static InkPatch dialogue must never hide overlay; events={:?}",
+        st.visibility_events
+    );
+    assert_eq!(
+        st.renders.len(),
+        0,
+        "animated translucent blue wave on static InkPatch dialogue must not re-render; renders={:?}",
+        st.renders
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
 fn stale_pipewire_post_render_frame_never_poisons_underlay_into_instant_reblink() {
     let mut scene = translucent_dialogue_scene();
     scene.stale_fresh_on_show = 1;

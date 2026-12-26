@@ -1658,11 +1658,15 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
             }
         }
         if covered[i] == 0 {
-            if max_d >= 12 {
-                transparent_strong += 1
+            let luma_lo_d = rgb_to_luma(a[0], a[1], a[2])
+                .abs_diff(rgb_to_luma(b[0], b[1], b[2]));
+            let luma_hi_d = rgb_to_luma(a[3], a[4], a[5])
+                .abs_diff(rgb_to_luma(b[3], b[4], b[5]));
+            if luma_lo_d.max(luma_hi_d) >= 18 || max_d >= 48 {
+                transparent_strong += 1;
             }
         } else if max_d >= 2 || lo_changed >= 2 || hi_changed >= 2 {
-            opaque_strong += 1
+            opaque_strong += 1;
         }
     }
     opaque_strong >= 8 || transparent_strong >= 8
@@ -2149,6 +2153,35 @@ mod tests {
         assert!(underlay_signature_changed_masked(
             &prev, &new_text, &[0; 24]
         ));
+    }
+
+    #[test]
+    fn underlay_masked_ignores_translucent_blue_wave_chroma_drift_but_detects_real_text() {
+        let mut prev = vec![0u8; 48 * 16 * 6];
+        for cell in 0..(48 * 16) {
+            prev[cell * 6..cell * 6 + 3].copy_from_slice(&[41, 48, 82]);
+            prev[cell * 6 + 3..cell * 6 + 6].copy_from_slice(&[51, 49, 142]);
+        }
+        let uncovered = vec![0u8; 48 * 16];
+
+        let mut blue_wave = prev.clone();
+        for cell in 0..96 {
+            blue_wave[cell * 6..cell * 6 + 3].copy_from_slice(&[45, 46, 110]);
+            blue_wave[cell * 6 + 3..cell * 6 + 6].copy_from_slice(&[47, 47, 121]);
+        }
+        assert!(
+            !underlay_signature_changed_masked(&prev, &blue_wave, &uncovered),
+            "translucent blue wave chroma drift (delta B <= 28, delta luma <= 5) must not trip uncovered underlay"
+        );
+
+        let mut iso_luma_chroma_text = prev.clone();
+        for cell in 0..8 {
+            iso_luma_chroma_text[cell * 6 + 3..cell * 6 + 6].copy_from_slice(&[51, 49, 196]);
+        }
+        assert!(
+            underlay_signature_changed_masked(&prev, &iso_luma_chroma_text, &uncovered),
+            "strong high-chroma glyph appearance must still trip uncovered underlay"
+        );
     }
 
     #[test]
