@@ -43,6 +43,10 @@ enum OverlayCmd {
         visible: bool,
         ack: SyncSender<()>,
     },
+    SetOccludingRects {
+        rects: Vec<Rect>,
+        ack: SyncSender<()>,
+    },
     Shutdown,
 }
 
@@ -77,6 +81,7 @@ struct WaylandApp {
     visible: bool,
     exit: bool,
     current_items: Vec<PreparedDraw>,
+    occluding_rects: Vec<Rect>,
     font_system: FontSystem,
     swash_cache: SwashCache,
     appearance: OverlayAppearance,
@@ -218,15 +223,14 @@ impl WaylandApp {
                 clear_pixmap_rect(pixmap, prev);
             }
             if curr_dirty_rect.is_some() {
-                for item in &self.current_items {
-                    render_item_to_pixmap(
-                        pixmap,
-                        &mut self.font_system,
-                        &mut self.swash_cache,
-                        item,
-                        &self.appearance,
-                    );
-                }
+                render_items_to_pixmap_clipped(
+                    pixmap,
+                    &mut self.font_system,
+                    &mut self.swash_cache,
+                    &self.current_items,
+                    &self.appearance,
+                    &self.occluding_rects,
+                );
             }
         }
 
@@ -675,6 +679,22 @@ pub fn render_item_to_pixmap(
     );
 }
 
+pub fn render_items_to_pixmap_clipped(
+    pixmap: &mut Pixmap,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    items: &[PreparedDraw],
+    appearance: &OverlayAppearance,
+    occluding_rects: &[Rect],
+) {
+    for item in items {
+        render_item_to_pixmap(pixmap, font_system, swash_cache, item, appearance);
+    }
+    for &rect in occluding_rects {
+        clear_pixmap_rect(pixmap, rect);
+    }
+}
+
 /// Lay out subtitle items so `Inplace` replacement patches fully cover original text strokes
 /// with outward bleed padding and cleanly fitted typography.
 pub fn prepare_draw_items(
@@ -1112,7 +1132,9 @@ pub fn prepare_draw_items(
         }
     }
 
-    resolve_subtitle_collisions(items, mon_h, source_obstacles, true);
+    let all_inplace = items.iter().all(|i| i.mask_mode != MaskMode::Ignore);
+    let effective_obstacles = if all_inplace { &[][..] } else { source_obstacles };
+    resolve_subtitle_collisions(items, mon_h, effective_obstacles, true);
 
     let mut prepared = Vec::with_capacity(items.len());
     let mut masks = Vec::with_capacity(items.len());
@@ -1320,6 +1342,7 @@ impl WaylandLayerOverlay {
             visible: true,
             exit: false,
             current_items: Vec::new(),
+            occluding_rects: Vec::new(),
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
             appearance,
@@ -1404,6 +1427,15 @@ impl WaylandLayerOverlay {
                     }
                     let _ = ack.send(());
                 }
+                Ok(OverlayCmd::SetOccludingRects { rects, ack }) => {
+                    if app.occluding_rects != rects {
+                        app.occluding_rects = rects;
+                        app.draw_current();
+                        let _ = conn.flush();
+                        let _ = event_queue.roundtrip(&mut app);
+                    }
+                    let _ = ack.send(());
+                }
                 Ok(OverlayCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -1448,6 +1480,19 @@ impl OverlayRenderer for WaylandLayerOverlay {
         ack_rx
             .recv_timeout(Duration::from_millis(400))
             .map_err(|e| WaytransError::Overlay(format!("overlay visibility ack failed: {e}")))
+    }
+
+    fn set_occluding_rects(&mut self, rects: &[Rect]) -> Result<()> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(OverlayCmd::SetOccludingRects {
+                rects: rects.to_vec(),
+                ack: ack_tx,
+            })
+            .map_err(|e| WaytransError::Overlay(format!("overlay occlusion send failed: {e}")))?;
+        ack_rx
+            .recv_timeout(Duration::from_millis(400))
+            .map_err(|e| WaytransError::Overlay(format!("overlay occlusion ack failed: {e}")))
     }
 
     fn shutdown(&mut self) {
@@ -3322,5 +3367,144 @@ mod tests {
             &appearance,
         );
         assert_eq!(count_ink_outside_cover_rect(&pixmap, sp_rect), 0);
+    }
+
+    #[test]
+    fn inplace_stacked_p4g_dialogue_never_self_collides_or_crushes_line_one() {
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+        let line1_src = Rect::from_xywh(340, 820, 920, 38);
+        let line2_src = Rect::from_xywh(340, 864, 880, 38);
+        let source_obstacles = vec![line1_src, line2_src];
+
+        let mut items = vec![
+            OverlayItem {
+                bg_patch: None,
+                pos_x: line1_src.left,
+                pos_y: line1_src.top,
+                font_size: 24,
+                max_width: line1_src.width(),
+                est_height: line1_src.height(),
+                actual_w: line1_src.width(),
+                trans: "So you're saying there really is another world inside the TV...".to_string(),
+                src_left_mon: line1_src.left,
+                src_w: line1_src.width(),
+                src_top_mon: line1_src.top,
+                src_bottom_mon: line1_src.bottom,
+                mask_mode: MaskMode::InkPatch,
+                bg_rgba: Some([34, 24, 16, 255]),
+                bg_gradient: None,
+                text_style: None,
+            },
+            OverlayItem {
+                bg_patch: None,
+                pos_x: line2_src.left,
+                pos_y: line2_src.top,
+                font_size: 24,
+                max_width: line2_src.width(),
+                est_height: line2_src.height(),
+                actual_w: line2_src.width(),
+                trans: "Let's head back to Junes and check it out after school.".to_string(),
+                src_left_mon: line2_src.left,
+                src_w: line2_src.width(),
+                src_top_mon: line2_src.top,
+                src_bottom_mon: line2_src.bottom,
+                mask_mode: MaskMode::InkPatch,
+                bg_rgba: Some([34, 24, 16, 255]),
+                bg_gradient: None,
+                text_style: None,
+            },
+        ];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &source_obstacles,
+            (0, 0),
+            1920,
+            1080,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 2);
+
+        let p1 = &prepared[0];
+        let p2 = &prepared[1];
+        assert!(
+            p1.y <= line1_src.top && p1.y + p1.h >= line1_src.bottom,
+            "line 1 cover {:?} must fully cover source {:?}",
+            (p1.x, p1.y, p1.w, p1.h),
+            line1_src
+        );
+        assert!(
+            p2.y <= line2_src.top && p2.y + p2.h >= line2_src.bottom,
+            "line 2 cover {:?} must fully cover source {:?}",
+            (p2.x, p2.y, p2.w, p2.h),
+            line2_src
+        );
+        assert!(
+            p1.font_size >= 18.0 && p2.font_size >= 18.0,
+            "both stacked lines must remain readable >= 18px, got ({}, {})",
+            p1.font_size,
+            p2.font_size
+        );
+    }
+
+    #[test]
+    fn render_items_to_pixmap_clipped_leaves_zero_pixels_inside_occluding_rects() {
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+        let item = PreparedDraw {
+            bg_patch: None,
+            x: 100,
+            y: 100,
+            w: 400,
+            h: 80,
+            font_size: 22.0,
+            text: "Dialogue behind a floating chat window".to_string(),
+            mask_mode: MaskMode::OpaqueFill,
+            bg_rgba: Some([28, 22, 18, 255]),
+            bg_gradient: None,
+            text_style: None,
+        };
+        let occluding = Rect {
+            left: 260,
+            top: 80,
+            right: 520,
+            bottom: 220,
+        };
+
+        let mut pixmap = Pixmap::new(640, 320).unwrap();
+        render_items_to_pixmap_clipped(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            &[item],
+            &appearance,
+            &[occluding],
+        );
+
+        let stride = pixmap.width() as usize * 4;
+        let data = pixmap.data();
+        let mut drawn_inside_occluded = 0usize;
+        let mut drawn_outside_occluded = 0usize;
+        for y in 100..180 {
+            for x in 100..500 {
+                let alpha = data[y * stride + x * 4 + 3];
+                let in_occ = x as i32 >= occluding.left
+                    && (x as i32) < occluding.right
+                    && y as i32 >= occluding.top
+                    && (y as i32) < occluding.bottom;
+                if alpha > 0 {
+                    if in_occ {
+                        drawn_inside_occluded += 1;
+                    } else {
+                        drawn_outside_occluded += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(drawn_inside_occluded, 0);
+        assert!(drawn_outside_occluded > 0);
     }
 }

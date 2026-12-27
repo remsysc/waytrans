@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
+use waytrans_core::live::{LivePhase, LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::{
     Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result, ScreenCapture,
 };
@@ -328,6 +328,18 @@ fn run_soak(
                 // Settle phase: deterministic ticks with zero wall-clock sleeps.
                 for _ in 0..45 {
                     session.tick(now);
+                    // The translation worker runs on a background thread. Pump it
+                    // to completion at the same synthetic timestamp so OS thread
+                    // scheduling never adds extra 150ms pseudo-ticks (p95 flake).
+                    let spin_deadline = Instant::now() + Duration::from_secs(5);
+                    while matches!(session.state().phase, LivePhase::Translating { .. }) {
+                        assert!(
+                            Instant::now() < spin_deadline,
+                            "translation worker did not respond within 5s"
+                        );
+                        std::thread::yield_now();
+                        session.tick(now);
+                    }
                     now += Duration::from_millis(150);
                     std::thread::yield_now();
                     let current: Vec<String> = state

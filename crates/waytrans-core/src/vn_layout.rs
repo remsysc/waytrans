@@ -1,4 +1,215 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
 use crate::types::{DialogueBlock, OcrLine, Rect};
+
+pub const LAYOUT_SCHEMA_VERSION: u32 = 1;
+const SLOT_PROMOTION_OBSERVATIONS: u32 = 3;
+const SLOT_DRIFT_TOLERANCE: f32 = 0.04;
+const SLOT_MARGIN_NORM: f32 = 0.015;
+const SLOT_DECAY_MISSES: u32 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl NormRect {
+    pub fn from_rect(rect: Rect, scan_w: i32, scan_h: i32) -> Self {
+        let sw = scan_w.max(1) as f32;
+        let sh = scan_h.max(1) as f32;
+        let x = (rect.left as f32 / sw).clamp(0.0, 1.0);
+        let y = (rect.top as f32 / sh).clamp(0.0, 1.0);
+        let right = (rect.right as f32 / sw).clamp(x, 1.0);
+        let bottom = (rect.bottom as f32 / sh).clamp(y, 1.0);
+        Self {
+            x,
+            y,
+            w: (right - x).max(0.001),
+            h: (bottom - y).max(0.001),
+        }
+    }
+
+    pub fn to_pixels(self, scan_w: i32, scan_h: i32) -> Rect {
+        let sw = scan_w.max(1) as f32;
+        let sh = scan_h.max(1) as f32;
+        let left = (self.x * sw).round() as i32;
+        let top = (self.y * sh).round() as i32;
+        let right = ((self.x + self.w) * sw).round().max((left + 1) as f32) as i32;
+        let bottom = ((self.y + self.h) * sh).round().max((top + 1) as f32) as i32;
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn center(self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+
+    pub fn expanded(self, margin: f32) -> Self {
+        let x = (self.x - margin).max(0.0);
+        let y = (self.y - margin).max(0.0);
+        let right = (self.right() + margin).min(1.0);
+        let bottom = (self.bottom() + margin).min(1.0);
+        Self {
+            x,
+            y,
+            w: (right - x).max(0.001),
+            h: (bottom - y).max(0.001),
+        }
+    }
+
+    pub fn contains_point(self, cx: f32, cy: f32) -> bool {
+        cx >= self.x && cx <= self.right() && cy >= self.y && cy <= self.bottom()
+    }
+
+    pub fn iou(self, other: Self) -> f32 {
+        let ix0 = self.x.max(other.x);
+        let iy0 = self.y.max(other.y);
+        let ix1 = self.right().min(other.right());
+        let iy1 = self.bottom().min(other.bottom());
+        let iw = (ix1 - ix0).max(0.0);
+        let ih = (iy1 - iy0).max(0.0);
+        let inter = iw * ih;
+        if inter <= 0.0 {
+            return 0.0;
+        }
+        let union = self.w * self.h + other.w * other.h - inter;
+        if union <= 0.0 {
+            0.0
+        } else {
+            inter / union
+        }
+    }
+
+    fn matches_band(self, obs: Self, tol: f32) -> bool {
+        let (ocx, ocy) = obs.center();
+        if !self.expanded(tol).contains_point(ocx, ocy) {
+            return false;
+        }
+        if self.iou(obs) >= 0.40 {
+            return true;
+        }
+        let (scx, scy) = self.center();
+        let edge_close = (obs.x - self.x).abs() <= tol && (obs.y - self.y).abs() <= tol;
+        let center_close = (ocx - scx).abs() <= tol && (ocy - scy).abs() <= tol;
+        edge_close || center_close
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlotStatus {
+    Candidate,
+    Proved,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutSlot {
+    pub rect: NormRect,
+    pub baseline_line_h_norm: f32,
+    pub dark_background: Option<bool>,
+    pub observations: u32,
+    pub consecutive_misses: u32,
+    pub status: SlotStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VnLayoutProfile {
+    pub schema_version: u32,
+    pub profile_key: String,
+    pub dialogue_slot: Option<LayoutSlot>,
+    pub speaker_slot: Option<LayoutSlot>,
+    pub choice_region: Option<LayoutSlot>,
+}
+
+impl VnLayoutProfile {
+    pub fn empty(profile_key: impl Into<String>) -> Self {
+        Self {
+            schema_version: LAYOUT_SCHEMA_VERSION,
+            profile_key: profile_key.into(),
+            dialogue_slot: None,
+            speaker_slot: None,
+            choice_region: None,
+        }
+    }
+
+    pub fn sanitize_key(raw: &str) -> String {
+        let sanitized: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed = sanitized.trim_matches('_');
+        if trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn default_path(profile_key: &str) -> PathBuf {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        base.join("waytrans")
+            .join("layouts")
+            .join(format!("{}.json", Self::sanitize_key(profile_key)))
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> std::result::Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create layout cache dir {:?}: {e}", parent))?;
+        }
+        let mut payload = self.clone();
+        payload.schema_version = LAYOUT_SCHEMA_VERSION;
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("serialize layout profile: {e}"))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("layout.json");
+        let tmp = path.with_file_name(format!("{file_name}.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, json).map_err(|e| format!("write layout temp {:?}: {e}", tmp))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename layout cache {:?}: {e}", path))
+    }
+
+    pub fn load_from_path(path: &Path) -> std::result::Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("read layout cache {:?}: {e}", path))?;
+        let profile: Self = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse layout cache {:?}: {e}", path))?;
+        if profile.schema_version != LAYOUT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported layout schema_version {} (expected {}) in {:?}",
+                profile.schema_version, LAYOUT_SCHEMA_VERSION, path
+            ));
+        }
+        Ok(profile)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockRole {
@@ -256,11 +467,179 @@ pub fn classify_block_roles(blocks: &[DialogueBlock], viewport_height: i32) -> V
     out
 }
 
+#[derive(Debug, Clone, Default)]
+struct SlotSamples {
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    line_hs: Vec<f32>,
+    last_text: String,
+}
+
+impl SlotSamples {
+    fn reset(&mut self, x: f32, y: f32, line_h: f32, text: &str) {
+        self.xs.clear();
+        self.ys.clear();
+        self.line_hs.clear();
+        self.xs.push(x);
+        self.ys.push(y);
+        self.line_hs.push(line_h);
+        self.last_text = text.to_string();
+    }
+
+    fn push(&mut self, x: f32, y: f32, line_h: f32, text: &str) {
+        const CAP: usize = 16;
+        if self.xs.len() >= CAP {
+            self.xs.remove(0);
+            self.ys.remove(0);
+            self.line_hs.remove(0);
+        }
+        self.xs.push(x);
+        self.ys.push(y);
+        self.line_hs.push(line_h);
+        self.last_text = text.to_string();
+    }
+}
+
+fn median_f32(values: &[f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) * 0.5
+    }
+}
+
+fn update_slot(
+    slot: &mut Option<LayoutSlot>,
+    samples: &mut SlotSamples,
+    obs_rect: NormRect,
+    obs_line_h_norm: f32,
+    obs_text: &str,
+    dirty: &mut bool,
+) {
+    if !obs_text.is_empty() && samples.last_text == obs_text {
+        return;
+    }
+    match slot {
+        None => {
+            samples.reset(obs_rect.x, obs_rect.y, obs_line_h_norm, obs_text);
+            *slot = Some(LayoutSlot {
+                rect: obs_rect,
+                baseline_line_h_norm: obs_line_h_norm,
+                dark_background: None,
+                observations: 1,
+                consecutive_misses: 0,
+                status: SlotStatus::Candidate,
+            });
+        }
+        Some(s) if s.status == SlotStatus::Candidate => {
+            if s.rect.matches_band(obs_rect, SLOT_DRIFT_TOLERANCE) {
+                samples.push(obs_rect.x, obs_rect.y, obs_line_h_norm, obs_text);
+                let med_x = median_f32(&samples.xs);
+                let med_y = median_f32(&samples.ys);
+                let med_lh = median_f32(&samples.line_hs);
+                let max_reasonable_w = (s.rect.w * 2.2).max(0.18);
+                let max_reasonable_h = (s.rect.h * 2.2).max(0.08);
+                let right = if obs_rect.w <= max_reasonable_w {
+                    s.rect.right().max(obs_rect.right())
+                } else {
+                    s.rect.right()
+                };
+                let bottom = if obs_rect.h <= max_reasonable_h {
+                    s.rect.bottom().max(obs_rect.bottom())
+                } else {
+                    s.rect.bottom()
+                };
+                s.rect = NormRect {
+                    x: med_x,
+                    y: med_y,
+                    w: (right - med_x).max(s.rect.w).min(1.0 - med_x),
+                    h: (bottom - med_y).max(s.rect.h).min(1.0 - med_y),
+                };
+                s.baseline_line_h_norm = med_lh;
+                s.observations = s.observations.saturating_add(1);
+                s.consecutive_misses = 0;
+                if s.observations >= SLOT_PROMOTION_OBSERVATIONS {
+                    s.status = SlotStatus::Proved;
+                    *dirty = true;
+                }
+            } else {
+                samples.reset(obs_rect.x, obs_rect.y, obs_line_h_norm, obs_text);
+                *s = LayoutSlot {
+                    rect: obs_rect,
+                    baseline_line_h_norm: obs_line_h_norm,
+                    dark_background: None,
+                    observations: 1,
+                    consecutive_misses: 0,
+                    status: SlotStatus::Candidate,
+                };
+            }
+        }
+        Some(s) => {
+            let (ocx, ocy) = obs_rect.center();
+            if s.rect
+                .expanded(SLOT_MARGIN_NORM + SLOT_DRIFT_TOLERANCE)
+                .contains_point(ocx, ocy)
+            {
+                samples.last_text = obs_text.to_string();
+                s.consecutive_misses = 0;
+                s.observations = s.observations.saturating_add(1);
+                let max_reasonable_w = (s.rect.w * 1.4).max(0.18);
+                let max_reasonable_h = (s.rect.h * 1.6).max(0.08);
+                let new_right = if obs_rect.w <= max_reasonable_w {
+                    s.rect.right().max(obs_rect.right()).min(1.0)
+                } else {
+                    s.rect.right()
+                };
+                let new_bottom = if obs_rect.h <= max_reasonable_h {
+                    s.rect.bottom().max(obs_rect.bottom()).min(1.0)
+                } else {
+                    s.rect.bottom()
+                };
+                let grew = (new_right - s.rect.right()) > 0.005
+                    || (new_bottom - s.rect.bottom()) > 0.005;
+                if grew {
+                    s.rect.w = (new_right - s.rect.x).max(s.rect.w);
+                    s.rect.h = (new_bottom - s.rect.y).max(s.rect.h);
+                    *dirty = true;
+                }
+            } else {
+                samples.last_text = obs_text.to_string();
+                s.consecutive_misses = s.consecutive_misses.saturating_add(1);
+                if s.consecutive_misses >= SLOT_DECAY_MISSES {
+                    samples.reset(obs_rect.x, obs_rect.y, obs_line_h_norm, obs_text);
+                    *s = LayoutSlot {
+                        rect: obs_rect,
+                        baseline_line_h_norm: obs_line_h_norm,
+                        dark_background: None,
+                        observations: 1,
+                        consecutive_misses: 0,
+                        status: SlotStatus::Candidate,
+                    };
+                    *dirty = true;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VnLayoutTracker {
     adv_anchor: Option<Rect>,
     deadband_px: i32,
     nvl_seen: Vec<(i32, String)>,
+    dialogue_slot: Option<LayoutSlot>,
+    speaker_slot: Option<LayoutSlot>,
+    choice_region: Option<LayoutSlot>,
+    dialogue_samples: SlotSamples,
+    speaker_samples: SlotSamples,
+    choice_samples: SlotSamples,
+    profile_dirty: bool,
 }
 
 impl Default for VnLayoutTracker {
@@ -275,14 +654,104 @@ impl VnLayoutTracker {
             adv_anchor: None,
             deadband_px: deadband_px.max(0),
             nvl_seen: Vec::new(),
+            dialogue_slot: None,
+            speaker_slot: None,
+            choice_region: None,
+            dialogue_samples: SlotSamples::default(),
+            speaker_samples: SlotSamples::default(),
+            choice_samples: SlotSamples::default(),
+            profile_dirty: false,
+        }
+    }
+
+    pub fn from_profile(profile: VnLayoutProfile, deadband_px: i32) -> Self {
+        let mut tracker = Self::new(deadband_px);
+        tracker.dialogue_slot = profile.dialogue_slot;
+        tracker.speaker_slot = profile.speaker_slot;
+        tracker.choice_region = profile.choice_region;
+        tracker
+    }
+
+    pub fn to_profile(&self, profile_key: impl Into<String>) -> VnLayoutProfile {
+        VnLayoutProfile {
+            schema_version: LAYOUT_SCHEMA_VERSION,
+            profile_key: profile_key.into(),
+            dialogue_slot: self.dialogue_slot.clone(),
+            speaker_slot: self.speaker_slot.clone(),
+            choice_region: self.choice_region.clone(),
+        }
+    }
+
+    pub fn dialogue_slot(&self) -> Option<&LayoutSlot> {
+        self.dialogue_slot.as_ref()
+    }
+
+    pub fn speaker_slot(&self) -> Option<&LayoutSlot> {
+        self.speaker_slot.as_ref()
+    }
+
+    pub fn choice_region(&self) -> Option<&LayoutSlot> {
+        self.choice_region.as_ref()
+    }
+
+    pub fn has_proved_speaker_slot(&self) -> bool {
+        self.speaker_slot
+            .as_ref()
+            .map(|s| s.status == SlotStatus::Proved)
+            .unwrap_or(false)
+    }
+
+    pub fn proved_dialogue_slot(&self) -> Option<&LayoutSlot> {
+        self.dialogue_slot
+            .as_ref()
+            .filter(|s| s.status == SlotStatus::Proved)
+    }
+
+    pub fn proved_speaker_slot(&self) -> Option<&LayoutSlot> {
+        self.speaker_slot
+            .as_ref()
+            .filter(|s| s.status == SlotStatus::Proved)
+    }
+
+    pub fn profile_dirty(&self) -> bool {
+        self.profile_dirty
+    }
+
+    pub fn clear_profile_dirty(&mut self) {
+        self.profile_dirty = false;
+    }
+
+    pub fn observe_slot_polarity(&mut self, is_speaker: bool, dark_background: bool) {
+        let target = if is_speaker {
+            &mut self.speaker_slot
+        } else {
+            &mut self.dialogue_slot
+        };
+        if let Some(slot) = target {
+            if slot.dark_background != Some(dark_background) {
+                slot.dark_background = Some(dark_background);
+                if slot.status == SlotStatus::Proved {
+                    self.profile_dirty = true;
+                }
+            }
         }
     }
 
     pub fn classify(
         &mut self,
+        blocks: Vec<DialogueBlock>,
+        viewport_w: i32,
+        viewport_h: i32,
+    ) -> VnSceneArchetype {
+        self.classify_with_occlusion(blocks, viewport_w, viewport_h, false)
+    }
+
+    pub fn classify_with_occlusion(
+        &mut self,
         mut blocks: Vec<DialogueBlock>,
         viewport_w: i32,
         viewport_h: i32,
+        occluded: bool,
     ) -> VnSceneArchetype {
         if blocks.is_empty() {
             self.adv_anchor = None;
@@ -292,11 +761,53 @@ impl VnLayoutTracker {
 
         blocks.sort_by_key(|b| (b.top, b.left));
 
-        let choice_blocks = split_horizontal_choice_blocks(&blocks);
-        if let Some(menu) = detect_choice_menu(&choice_blocks, viewport_w, viewport_h) {
-            self.adv_anchor = None;
-            self.nvl_seen.clear();
-            return menu;
+        let all_in_proved_adv_slots = self.proved_dialogue_slot().is_some_and(|dlg_slot| {
+            let dlg_band = dlg_slot.rect.expanded(SLOT_MARGIN_NORM);
+            let sp_band = self
+                .proved_speaker_slot()
+                .map(|s| s.rect.expanded(SLOT_MARGIN_NORM));
+            blocks.iter().all(|b| {
+                let (cx, cy) = NormRect::from_rect(b.rect(), viewport_w, viewport_h).center();
+                dlg_band.contains_point(cx, cy)
+                    || sp_band
+                        .map(|sb| sb.contains_point(cx, cy) && is_speaker_nameplate_text(&b.combined_text))
+                        .unwrap_or(false)
+            })
+        });
+
+        if !all_in_proved_adv_slots {
+            let choice_blocks = split_horizontal_choice_blocks(&blocks);
+            if let Some(menu) = detect_choice_menu(&choice_blocks, viewport_w, viewport_h) {
+                if !occluded {
+                    if let VnSceneArchetype::ChoiceMenu { ref choices, .. } = menu {
+                        if let Some(union) = union_blocks_rect(choices) {
+                            let norm = NormRect::from_rect(union, viewport_w, viewport_h);
+                            let avg_lh = choices
+                                .iter()
+                                .map(|c| c.avg_line_height.max(1) as f32)
+                                .sum::<f32>()
+                                / choices.len().max(1) as f32;
+                            let lh_norm = avg_lh / viewport_h.max(1) as f32;
+                            let sig: String = choices
+                                .iter()
+                                .map(|c| c.combined_text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("|");
+                            update_slot(
+                                &mut self.choice_region,
+                                &mut self.choice_samples,
+                                norm,
+                                lh_norm,
+                                &sig,
+                                &mut self.profile_dirty,
+                            );
+                        }
+                    }
+                }
+                self.adv_anchor = None;
+                self.nvl_seen.clear();
+                return menu;
+            }
         }
 
         if is_nvl_page(&blocks, viewport_w, viewport_h) {
@@ -333,9 +844,114 @@ impl VnLayoutTracker {
 
         self.nvl_seen.clear();
 
-        let (speaker, body, extra_blocks) = split_adv_speaker_and_body(blocks);
+        let proved_speaker = self.proved_speaker_slot().cloned();
+        let proved_dialogue = self.proved_dialogue_slot().cloned();
+
+        let mut speaker: Option<DialogueBlock> = None;
+        if let Some(ref sp_slot) = proved_speaker {
+            let sp_band = sp_slot.rect.expanded(SLOT_MARGIN_NORM);
+            if let Some(idx) = blocks.iter().position(|b| {
+                let norm = NormRect::from_rect(b.rect(), viewport_w, viewport_h);
+                let (cx, cy) = norm.center();
+                sp_band.contains_point(cx, cy) && is_speaker_nameplate_text(&b.combined_text)
+            }) {
+                if blocks.len() >= 2 {
+                    speaker = Some(blocks.remove(idx));
+                }
+            }
+        }
+
+        let (body, extra_blocks, snapped_to_proved) = if let Some(ref dlg_slot) = proved_dialogue {
+            let dlg_band = dlg_slot.rect.expanded(SLOT_MARGIN_NORM);
+            let mut inside = Vec::new();
+            let mut outside = Vec::new();
+            for b in blocks {
+                let norm = NormRect::from_rect(b.rect(), viewport_w, viewport_h);
+                let (cx, cy) = norm.center();
+                if dlg_band.contains_point(cx, cy) {
+                    inside.push(b);
+                } else {
+                    outside.push(b);
+                }
+            }
+            if !inside.is_empty() {
+                let mut merged = inside.remove(0);
+                for b in inside {
+                    merge_into(&mut merged, b);
+                }
+                (merged, outside, true)
+            } else {
+                let (fb_sp, fb_body, fb_extra) = if speaker.is_none() {
+                    split_adv_speaker_and_body(outside)
+                } else {
+                    let (b, e) = merge_dialogue_body(outside);
+                    (None, b, e)
+                };
+                if speaker.is_none() {
+                    speaker = fb_sp;
+                }
+                (fb_body, fb_extra, false)
+            }
+        } else {
+            let (fb_sp, fb_body, fb_extra) = if speaker.is_none() {
+                split_adv_speaker_and_body(blocks)
+            } else {
+                let (b, e) = merge_dialogue_body(blocks);
+                (None, b, e)
+            };
+            if speaker.is_none() {
+                speaker = fb_sp;
+            }
+            (fb_body, fb_extra, false)
+        };
+
+        let mut body = body;
         let raw_rect = body.rect();
-        let anchor_rect = stabilize_anchor(self.adv_anchor, raw_rect, self.deadband_px);
+        let raw_norm = NormRect::from_rect(raw_rect, viewport_w, viewport_h);
+        let raw_lh_norm = body.avg_line_height.max(1) as f32 / viewport_h.max(1) as f32;
+
+        if !occluded {
+            update_slot(
+                &mut self.dialogue_slot,
+                &mut self.dialogue_samples,
+                raw_norm,
+                raw_lh_norm,
+                &body.combined_text,
+                &mut self.profile_dirty,
+            );
+            if let Some(ref sp) = speaker {
+                let sp_norm = NormRect::from_rect(sp.rect(), viewport_w, viewport_h);
+                let sp_lh_norm = sp.avg_line_height.max(1) as f32 / viewport_h.max(1) as f32;
+                update_slot(
+                    &mut self.speaker_slot,
+                    &mut self.speaker_samples,
+                    sp_norm,
+                    sp_lh_norm,
+                    &sp.combined_text,
+                    &mut self.profile_dirty,
+                );
+            }
+        }
+
+        let anchor_rect = if snapped_to_proved {
+            if let Some(dlg_slot) = self.proved_dialogue_slot() {
+                let slot_px = dlg_slot.rect.to_pixels(viewport_w, viewport_h);
+                let baseline_lh = (dlg_slot.baseline_line_h_norm * viewport_h.max(1) as f32)
+                    .round()
+                    .max(12.0) as i32;
+                body.avg_line_height = baseline_lh;
+                Rect {
+                    left: slot_px.left,
+                    top: slot_px.top,
+                    right: slot_px.right.max(raw_rect.right),
+                    bottom: slot_px.bottom.max(raw_rect.bottom),
+                }
+            } else {
+                stabilize_anchor(self.adv_anchor, raw_rect, self.deadband_px)
+            }
+        } else {
+            stabilize_anchor(self.adv_anchor, raw_rect, self.deadband_px)
+        };
         self.adv_anchor = Some(anchor_rect);
 
         VnSceneArchetype::AdvDialogue {
@@ -350,6 +966,19 @@ impl VnLayoutTracker {
         self.adv_anchor = None;
         self.nvl_seen.clear();
     }
+}
+
+fn union_blocks_rect(blocks: &[DialogueBlock]) -> Option<Rect> {
+    let mut iter = blocks.iter();
+    let first = iter.next()?;
+    let mut r = first.rect();
+    for b in iter {
+        r.left = r.left.min(b.left);
+        r.top = r.top.min(b.top);
+        r.right = r.right.max(b.right);
+        r.bottom = r.bottom.max(b.bottom);
+    }
+    Some(r)
 }
 
 fn detect_choice_menu(
@@ -626,4 +1255,201 @@ fn split_horizontal_choice_blocks(blocks: &[DialogueBlock]) -> Vec<DialogueBlock
         out.push(block.clone());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_block(text: &str, left: i32, top: i32, w: i32, h: i32, line_h: i32) -> DialogueBlock {
+        let line = OcrLine {
+            text: text.to_string(),
+            left,
+            top,
+            width: w,
+            height: line_h,
+            conf: 95.0,
+        };
+        DialogueBlock {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+            combined_text: text.to_string(),
+            avg_line_height: line_h,
+            lines: vec![line],
+        }
+    }
+
+    #[test]
+    fn slot_learning_promotes_snaps_clipped_turn_and_ignores_occluded() {
+        let mut tracker = VnLayoutTracker::new(12);
+        let turns = [
+            ("陽介", "今日は放課後にジュネスへ行こうぜ！", 0, 0),
+            ("千枝", "うん、肉丼でも食べてから作戦会議ね。", 4, 2),
+            ("雪子", "私も準備できたらすぐ向かうね。", -3, -2),
+        ];
+
+        for (sp, dlg, dx, dy) in turns {
+            let speaker = mk_block(sp, 220 + dx, 740 + dy, 160, 36, 32);
+            let body = mk_block(dlg, 220 + dx, 800 + dy, 1080, 96, 36);
+            tracker.classify(vec![speaker, body], 1920, 1080);
+        }
+
+        let dlg_slot = tracker.proved_dialogue_slot().expect("dialogue slot proved");
+        let sp_slot = tracker.proved_speaker_slot().expect("speaker slot proved");
+        assert_eq!(dlg_slot.status, SlotStatus::Proved);
+        assert_eq!(sp_slot.status, SlotStatus::Proved);
+        let obs_before_occluded = dlg_slot.observations;
+        let rect_before_occluded = dlg_slot.rect;
+
+        let clipped = mk_block("そうだな…", 250, 815, 500, 44, 20);
+        let snapped = tracker.classify(vec![clipped], 1920, 1080);
+        match snapped {
+            VnSceneArchetype::AdvDialogue {
+                body, anchor_rect, ..
+            } => {
+                assert!(anchor_rect.width() >= 1070);
+                assert!(anchor_rect.height() >= 92);
+                assert!((body.avg_line_height - 36).abs() <= 2);
+            }
+            other => panic!("expected AdvDialogue, got {:?}", other),
+        }
+
+        let obs_after_snap = tracker.proved_dialogue_slot().unwrap().observations;
+        let occluded_block = mk_block("遮蔽された短い文", 900, 820, 200, 30, 18);
+        tracker.classify_with_occlusion(vec![occluded_block], 1920, 1080, true);
+        let after_occ = tracker.proved_dialogue_slot().unwrap();
+        assert_eq!(after_occ.observations, obs_after_snap);
+        assert_eq!(after_occ.rect.x, rect_before_occluded.x);
+        assert!(obs_after_snap > obs_before_occluded);
+    }
+
+    #[test]
+    fn proved_dialogue_slot_merges_ellipsis_split_lines_and_isolates_speaker_polarity() {
+        let mut tracker = VnLayoutTracker::new(12);
+        for (idx, (sp, dlg)) in [
+            ("陽介", "おい、テレビの中って本当にあるのかよ？"),
+            ("千枝", "さっき見たのは気のせいじゃないと思う。"),
+            ("雪子", "もう一度みんなで確認してみましょう。"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let speaker = mk_block(sp, 200, 740, 150, 34, 30);
+            let body = mk_block(dlg, 200, 800, 1100, 104, 36);
+            tracker.classify(vec![speaker, body], 1920, 1080);
+            if idx == 2 {
+                tracker.observe_slot_polarity(true, false);
+                tracker.observe_slot_polarity(false, true);
+            }
+        }
+
+        assert_eq!(tracker.proved_speaker_slot().unwrap().dark_background, Some(false));
+        assert_eq!(tracker.proved_dialogue_slot().unwrap().dark_background, Some(true));
+
+        let line1 = mk_block("つまり、そういうことか…", 200, 804, 820, 38, 36);
+        let line2 = mk_block("だったら今すぐ確かめに行こう。", 200, 858, 780, 38, 36);
+        let arch = tracker.classify(vec![line1, line2], 1920, 1080);
+        match arch {
+            VnSceneArchetype::AdvDialogue {
+                body, extra_blocks, ..
+            } => {
+                assert!(extra_blocks.is_empty());
+                assert!(body.combined_text.contains("つまり、そういうことか…"));
+                assert!(body.combined_text.contains("だったら今すぐ確かめに行こう。"));
+            }
+            other => panic!("expected merged AdvDialogue, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn layout_profile_persists_atomically_scales_on_resize_and_rejects_bad_schema() {
+        let mut tracker = VnLayoutTracker::new(12);
+        for dlg in ["一番目の台詞です。", "二番目の台詞です。", "三番目の台詞です。"] {
+            let body = mk_block(dlg, 128, 540, 1024, 144, 24);
+            tracker.classify(vec![body], 1280, 720);
+        }
+        assert!(tracker.proved_dialogue_slot().is_some());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "waytrans_layout_test_{}",
+            std::process::id()
+        ));
+        let path = tmp_dir.join("p4g.json");
+        let profile = tracker.to_profile("p4g");
+        profile.save_to_path(&path).expect("save layout profile");
+
+        let loaded = VnLayoutProfile::load_from_path(&path).expect("reload layout profile");
+        let slot = loaded.dialogue_slot.as_ref().expect("proved dialogue slot");
+        let r_720 = slot.rect.to_pixels(1280, 720);
+        let r_1080 = slot.rect.to_pixels(1920, 1080);
+        assert!((r_1080.left - (r_720.left * 3 / 2)).abs() <= 2);
+        assert!((r_1080.top - (r_720.top * 3 / 2)).abs() <= 2);
+        assert!((r_1080.width() - (r_720.width() * 3 / 2)).abs() <= 3);
+        assert!((r_1080.height() - (r_720.height() * 3 / 2)).abs() <= 3);
+
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["schema_version"] = serde_json::json!(LAYOUT_SCHEMA_VERSION + 99);
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+        let err = VnLayoutProfile::load_from_path(&path).unwrap_err();
+        assert!(err.contains("schema_version"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn proved_adv_slot_does_not_force_snap_nvl_and_decays_after_five_shifted_turns() {
+        let mut tracker = VnLayoutTracker::new(12);
+        for dlg in ["通常の台詞一。", "通常の台詞二。", "通常の台詞三。"] {
+            let body = mk_block(dlg, 200, 820, 1080, 96, 36);
+            tracker.classify(vec![body], 1920, 1080);
+        }
+        assert_eq!(
+            tracker.proved_dialogue_slot().unwrap().status,
+            SlotStatus::Proved
+        );
+
+        let nvl1 = mk_block("雨が降り続く夜、窓の外では街灯が揺れていた。", 180, 140, 1100, 44, 34);
+        let nvl2 = mk_block("彼女は静かに本を閉じ、机の上の封筒に手を伸ばす。", 180, 620, 1120, 44, 34);
+        match tracker.classify(vec![nvl1, nvl2], 1920, 1080) {
+            VnSceneArchetype::NvlPage { new_blocks, .. } => {
+                assert_eq!(new_blocks.len(), 2);
+                assert_eq!(new_blocks[0].top, 140);
+                assert_eq!(new_blocks[1].top, 620);
+            }
+            other => panic!("expected NvlPage, got {:?}", other),
+        }
+
+        for idx in 0..5 {
+            let shifted = mk_block(
+                &format!("新しいUI位置の台詞{}", idx),
+                200,
+                500,
+                1080,
+                96,
+                36,
+            );
+            tracker.classify(vec![shifted], 1920, 1080);
+        }
+        let demoted = tracker.dialogue_slot().expect("re-seeded candidate slot");
+        assert_eq!(demoted.status, SlotStatus::Candidate);
+        assert!((demoted.rect.y - (500.0 / 1080.0)).abs() < 0.02);
+
+        for idx in 5..7 {
+            let shifted = mk_block(
+                &format!("新しいUI位置の台詞{}", idx),
+                200,
+                500,
+                1080,
+                96,
+                36,
+            );
+            tracker.classify(vec![shifted], 1920, 1080);
+        }
+        let reproved = tracker.proved_dialogue_slot().expect("re-proved at new position");
+        assert_eq!(reproved.status, SlotStatus::Proved);
+        assert!((reproved.rect.y - (500.0 / 1080.0)).abs() < 0.02);
+    }
 }

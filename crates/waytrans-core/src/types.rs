@@ -330,6 +330,14 @@ pub struct DialogueTurn {
     pub translation: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OcclusionMode {
+    #[default]
+    Clip,
+    Hide,
+    Off,
+}
+
 /// Cross-platform screen capture backend.
 pub trait ScreenCapture: Send {
     fn capture(&mut self) -> Result<Frame>;
@@ -339,6 +347,12 @@ pub trait ScreenCapture: Send {
     fn scan_geometry(&self) -> (i32, i32, u32, u32);
     fn monitor_geometry(&self) -> (i32, i32, u32, u32);
     fn captures_own_overlay(&self) -> bool {
+        true
+    }
+    fn occluding_rects(&self) -> Vec<Rect> {
+        Vec::new()
+    }
+    fn target_window_focused(&self) -> bool {
         true
     }
 }
@@ -355,6 +369,9 @@ pub trait OverlayRenderer: Send {
     ) -> Result<Vec<Rect>>;
 
     fn set_visible(&mut self, visible: bool) -> Result<()>;
+    fn set_occluding_rects(&mut self, _rects: &[Rect]) -> Result<()> {
+        Ok(())
+    }
     fn shutdown(&mut self) {}
 }
 
