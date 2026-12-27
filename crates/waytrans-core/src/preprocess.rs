@@ -105,24 +105,45 @@ fn dilate_mask_radius3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-fn min_filter_3x3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut out = vec![255u8; w * h];
-    for y in 0..h {
-        let y0 = y.saturating_sub(1);
-        let y1 = (y + 1).min(h - 1);
-        for x in 0..w {
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(w - 1);
-            let mut m = 255u8;
-            for ny in y0..=y1 {
-                for nx in x0..=x1 {
-                    let v = src[ny * w + nx];
-                    if v < m {
-                        m = v;
+/// Build a `gw x gh` grid where each cell stores the fraction of bright pixels in its
+/// 16x4 source block scaled to `0..=255`. Unlike a min-filtered grayscale grid, dense dark
+/// glyph strokes inside a bright pill only lower the fraction instead of zeroing the cell,
+/// so the pill band remains detectable even when most of its width is covered by text.
+fn bright_fraction_grid(
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    gw: usize,
+    gh: usize,
+    bright_luma: u8,
+) -> Vec<u8> {
+    let mut out = vec![0u8; gw * gh];
+    for gy in 0..gh {
+        let y1 = gy * 4;
+        let y2 = (y1 + 4).min(h);
+        if y1 >= y2 {
+            continue;
+        }
+        for gx in 0..gw {
+            let x1 = gx * 16;
+            let x2 = (x1 + 16).min(w);
+            if x1 >= x2 {
+                continue;
+            }
+            let mut bright = 0usize;
+            let mut total = 0usize;
+            for y in y1..y2 {
+                let row = &gray[y * w..y * w + w];
+                for x in x1..x2 {
+                    total += 1;
+                    if row[x] >= bright_luma {
+                        bright += 1;
                     }
                 }
             }
-            out[y * w + x] = m;
+            if total > 0 {
+                out[gy * gw + gx] = ((bright * 255 + total / 2) / total) as u8;
+            }
         }
     }
     out
@@ -339,16 +360,28 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
     let gw = (w_s / 16).max(1);
     let gh = (h_s / 4).max(1);
 
-    let min_gray = min_filter_3x3(&gray, w_s, h_s);
-    let pill_grid = resize_gray_bilinear(&min_gray, w_s, h_s, gw, gh);
-    let pill_rows = find_horizontal_runs(
+    // A dense highlighted choice pill is mostly bright background with dark glyph strokes.
+    // Per-cell bright fraction keeps the band detectable even when strokes lower a min-filtered
+    // grid below threshold, while thin light text on dark panels stays below ~0.35.
+    let pill_grid = bright_fraction_grid(&gray, w_s, h_s, gw, gh, 200);
+    let pill_rows: Vec<(usize, usize, usize)> = find_horizontal_runs(
         &pill_grid,
         gw,
         gh,
-        225,
+        89,
         ((gw as f64 * 0.14) as usize).max(10),
         4,
-    );
+    )
+    .into_iter()
+    .filter(|&(gy, start, end)| {
+        let row = &pill_grid[gy * gw..(gy + 1) * gw];
+        let span = end - start + 1;
+        let sum: usize = row[start..=end].iter().map(|&v| v as usize).sum();
+        // A highlighted pill is mostly bright background. Dense bright glyphs on a dark
+        // panel can also cross the per-cell threshold, but their row average stays low.
+        sum >= span * 110
+    })
+    .collect();
 
     let orange_rows = if has_orange {
         let mid_w = (w_s / 4).max(gw);
@@ -443,12 +476,12 @@ pub fn preprocess_frame(frame: &Frame, mask_rects: &[Rect]) -> PreprocessedImage
             let mut px2 = ((max_gx + 1) * 16).saturating_sub(4).min(w_s);
             let mut py2 = ((max_gy + 1) * 4).saturating_sub(inset_y).min(h_s);
             let band_h = py2.saturating_sub(py1);
-            if band_h < 20 || band_h > 96 || px2 <= px1 {
+            if band_h < 24 || band_h > 96 || px2 <= px1 {
                 continue;
             }
 
-            // Expand horizontally across dark glyph columns that lowered the 3x3 min-filtered
-            // pill grid below 225, stopping at the true outer edges of the bright white pill.
+            // Expand horizontally across dark glyph columns, stopping at the true outer edges
+            // of the bright white pill.
             let min_white_rows = (band_h / 5).max(3);
             let col_has_pill_white = |x: usize, y1: usize, y2: usize| -> bool {
                 let mut white = 0usize;
@@ -786,6 +819,72 @@ mod tests {
             let gx = 324 + i * 36;
             assert_eq!(px(gx + 14, 346), 0, "1080p white pill glyph {i} must survive");
         }
+    }
+
+    #[test]
+    fn detects_dense_blue_on_white_choice_pill_without_filling_white_interiors() {
+        // Mirrors P3R highlighted choice pills: dense saturated blue strokes on a bright
+        // white pill. Every 2px glyph stroke is followed by only a 2px white gap, so a
+        // 3x3 min-filter sees no bright cell anywhere while each grid cell is still 50% white.
+        let mut f = Frame::new(480, 120, vec![0u8; 480 * 120 * 3]);
+        fill_rect(&mut f, 0, 0, 480, 120, [25, 25, 25]);
+        let (x0, x1, y0, y1) = (200usize, 460usize, 30usize, 90usize);
+        fill_rect(&mut f, x0, y0, x1, y1, [235, 235, 235]);
+        for x in x0..x1 {
+            if (x - x0) % 4 < 2 {
+                fill_rect(&mut f, x, y0, x + 1, y1, [42, 41, 126]);
+            }
+        }
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        assert_eq!(px(400, 60), 0, "blue stroke inside dense highlighted pill must stay black");
+        assert_eq!(
+            px(402, 60),
+            255,
+            "white gap between blue strokes must stay white instead of flooding solid black"
+        );
+        assert_eq!(
+            px(402, y0 + 4),
+            255,
+            "white gap at highlighted pill top must stay white instead of being framed black"
+        );
+    }
+
+    #[test]
+    fn dense_bright_text_on_dark_panel_is_not_treated_as_a_white_pill() {
+        let mut f = Frame::new(480, 120, vec![0u8; 480 * 120 * 3]);
+        fill_rect(&mut f, 0, 0, 480, 120, [25, 25, 25]);
+        // Dense bright text line on a dark panel: 6px strokes every 16px (~37% bright
+        // per grid cell). Per-cell threshold sees a run, but row average is too low to
+        // be a white pill background and must not invert bright-on-dark text.
+        let (x0, x1, y0, y1) = (96usize, 448usize, 32usize, 88usize);
+        for x in x0..x1 {
+            if (x - x0) % 16 < 6 {
+                fill_rect(&mut f, x, y0, x + 1, y1, [235, 235, 235]);
+            }
+        }
+
+        let out = preprocess_frame(&f, &[]);
+        let px = |x: usize, y: usize| -> u8 {
+            let sx = (x as f64 * out.coord_scale) as usize;
+            let sy = (y as f64 * out.coord_scale) as usize;
+            out.pixels[sy * out.width as usize + sx]
+        };
+        assert_eq!(
+            px(98, 60),
+            0,
+            "bright text stroke on dark panel must stay dark foreground"
+        );
+        assert_eq!(
+            px(110, 60),
+            255,
+            "dark panel background between glyph strokes must stay white background"
+        );
     }
 
     #[test]

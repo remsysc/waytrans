@@ -12,6 +12,8 @@ use crate::types::{
 
 static SOFT_PUNCT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[…・.。、\s]+|[…・.。、\s]+$").expect("valid regex"));
+static ALL_SOFT_PUNCT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"[…・.。、\s]+").expect("valid regex"));
 
 /// Character-level LCS ratio in `[0.0, 1.0]`.
 pub fn text_similarity(a: &str, b: &str) -> f64 {
@@ -85,6 +87,47 @@ pub fn is_grown_sentence(old_text: &str, new_text: &str) -> bool {
     new_clean.starts_with(&old_clean) || new_clean.contains(&old_clean)
 }
 
+fn normalize_fragment_text(s: &str) -> String {
+    let trimmed = s.trim();
+    let compact = ALL_SOFT_PUNCT_RE.replace_all(trimmed, "");
+    if compact.is_empty() {
+        trimmed.to_string()
+    } else {
+        compact.into_owned()
+    }
+}
+
+/// True when `fragment` looks like a truncated OCR fragment of the longer `source` line
+/// occupying the same row inside the source box (for example low-contrast OCR recovering
+/// only the leftmost prefix of a dimmed dialogue line). Internal whitespace and soft
+/// punctuation are ignored because low-contrast OCR often drops or adds them inside a line.
+pub fn is_ocr_fragment_of_source(
+    source: &str,
+    fragment: &str,
+    fragment_rect: Rect,
+    source_rect: Rect,
+) -> bool {
+    let source_clean = normalize_fragment_text(source);
+    let fragment_clean = normalize_fragment_text(fragment);
+    let fragment_len = fragment_clean.chars().count();
+    let source_len = source_clean.chars().count();
+    if fragment_len < 2 || fragment_len >= source_len {
+        return false;
+    }
+    if !source_clean.contains(&fragment_clean) {
+        return false;
+    }
+    let vert_overlap =
+        source_rect.bottom.min(fragment_rect.bottom) - source_rect.top.max(fragment_rect.top);
+    let min_h = source_rect.height().min(fragment_rect.height()).max(1);
+    if vert_overlap * 100 < min_h * 35 {
+        return false;
+    }
+    fragment_rect.left >= source_rect.left - 24
+        && fragment_rect.right <= source_rect.right + 32
+        && fragment_rect.width() <= source_rect.width() + 16
+}
+
 pub fn same_row_superset(
     sub_rect: Rect,
     candidate_rect: Rect,
@@ -107,6 +150,15 @@ pub fn same_row_superset(
     } else {
         enclosed_wider
     }
+}
+
+/// True when an OCR bbox moved or resized beyond small per-frame jitter.
+pub fn rect_geometry_changed(old: Rect, new: Rect) -> bool {
+    const TOLERANCE_PX: i32 = 8;
+    (new.left - old.left).abs() > TOLERANCE_PX
+        || (new.top - old.top).abs() > TOLERANCE_PX
+        || (new.right - old.right).abs() > TOLERANCE_PX
+        || (new.bottom - old.bottom).abs() > TOLERANCE_PX
 }
 
 #[inline]
@@ -226,6 +278,12 @@ impl StickySubtitle {
 pub struct StickyEvidence {
     pub inplace_unchanged: bool,
     pub source_unchanged: Option<bool>,
+    pub source_luma_only: bool,
+    /// The subtitle surface changed polarity (for example a highlighted choice pill
+    /// becoming unhighlighted) while its source text stayed the same. OCR on the
+    /// refreshed surface may miss or misread the inverted pill, so the reconciler must
+    /// preserve the cached translation and let the surface refresh handle the new style.
+    pub surface_only_change: bool,
     pub refreshed_patch_sig: Option<Vec<u8>>,
 }
 
@@ -241,6 +299,8 @@ impl FrameEvidence {
                 .map(|_| StickyEvidence {
                     inplace_unchanged: false,
                     source_unchanged: Some(unchanged),
+                    source_luma_only: false,
+                    surface_only_change: false,
                     refreshed_patch_sig: None,
                 })
                 .collect(),
@@ -345,9 +405,11 @@ impl SubtitleReconciler {
         evidence: &FrameEvidence,
     ) -> ReconcileResult {
         let any_sticky_inplace = evidence.sticky.iter().any(|e| e.inplace_unchanged);
+        let any_sticky_luma_only = evidence.sticky.iter().any(|e| e.source_luma_only);
         let all_raw_disjoint = !sticky_subtitles.is_empty()
             && !raw_blocks.is_empty()
             && !any_sticky_inplace
+            && !any_sticky_luma_only
             && raw_blocks.iter().all(|rb| {
                 sticky_subtitles
                     .iter()
@@ -378,8 +440,30 @@ impl SubtitleReconciler {
             let ev = evidence.sticky.get(i);
             let inplace_unchanged = ev.is_some_and(|e| e.inplace_unchanged);
             let source_unchanged = ev.and_then(|e| e.source_unchanged);
+            let source_luma_only = ev.is_some_and(|e| e.source_luma_only);
+            let surface_only_change = ev.is_some_and(|e| e.surface_only_change);
             let refreshed_patch_sig = ev.and_then(|e| e.refreshed_patch_sig.as_ref());
             let mut sub = sub_orig.clone();
+            let is_partial_fragment = |rb: &DialogueBlock| {
+                is_ocr_fragment_of_source(
+                    &sub.source_text,
+                    &rb.combined_text,
+                    rb.rect(),
+                    sub.src_rect,
+                )
+            };
+
+            if surface_only_change {
+                sub.miss_count = 0;
+                if let Some(sig) = refreshed_patch_sig {
+                    sub.src_patch_sig = Some(sig.clone());
+                }
+                let idx = surviving.len();
+                surviving.push(sub);
+                patch_locked_indices.push(idx);
+                refreshed_indices.push(idx);
+                continue;
+            }
 
             let extended_in_raw = raw_blocks.iter().any(|rb| {
                 same_row_superset(sub.src_rect, rb.rect(), &sub.source_text, &rb.combined_text)
@@ -393,6 +477,7 @@ impl SubtitleReconciler {
                 let conflicting_raw = raw_blocks.iter().any(|rb| {
                     significant_overlap(sub.src_rect, rb.rect(), 0.35)
                         && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+                        && !is_partial_fragment(rb)
                 });
                 if !conflicting_raw {
                     sub.miss_count = 0;
@@ -410,23 +495,18 @@ impl SubtitleReconciler {
                 sub.miss_count = 0;
                 let mut refreshed = false;
                 let new_rect = rb.rect();
-                let rect_shifted = (new_rect.left - sub.src_rect.left).abs() > 3
-                    || (new_rect.top - sub.src_rect.top).abs() > 3
-                    || (new_rect.right - sub.src_rect.right).abs() > 3
-                    || (new_rect.bottom - sub.src_rect.bottom).abs() > 3;
-                let rect_grew = new_rect.left < sub.src_rect.left - 1
-                    || new_rect.right > sub.src_rect.right + 1
-                    || new_rect.top < sub.src_rect.top - 1
-                    || new_rect.bottom > sub.src_rect.bottom + 1;
-                if rect_shifted || rect_grew {
+                if rect_geometry_changed(sub.src_rect, new_rect) {
                     sub.src_rect = new_rect;
                     refreshed = true;
                 }
                 if let (Some(src_ok), Some(sig)) = (source_unchanged, refreshed_patch_sig) {
-                    if refreshed || !src_ok {
+                    if refreshed || !src_ok || source_luma_only {
                         sub.src_patch_sig = Some(sig.clone());
                         refreshed = true;
                     }
+                }
+                if source_luma_only {
+                    refreshed = true;
                 }
                 let idx = surviving.len();
                 surviving.push(sub);
@@ -448,10 +528,20 @@ impl SubtitleReconciler {
             let replaced_in_raw = raw_blocks.iter().any(|rb| {
                 significant_overlap(sub.src_rect, rb.rect(), 0.30)
                     && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+                    && !is_partial_fragment(rb)
             });
-            if !replaced_in_raw && source_unchanged == Some(true) {
+            let partial_fragment_in_raw = raw_blocks.iter().any(|rb| is_partial_fragment(rb));
+            if !replaced_in_raw && (source_unchanged == Some(true) || partial_fragment_in_raw) {
                 sub.miss_count = 0;
+                if source_luma_only || partial_fragment_in_raw {
+                    if let Some(sig) = refreshed_patch_sig {
+                        sub.src_patch_sig = Some(sig.clone());
+                    }
+                }
                 let idx = surviving.len();
+                if source_luma_only {
+                    refreshed_indices.push(idx);
+                }
                 surviving.push(sub);
                 patch_locked_indices.push(idx);
                 continue;
@@ -461,6 +551,7 @@ impl SubtitleReconciler {
                 significant_overlap(sub.src_rect, sb.rect(), 0.30)
                     && (!is_same_source_text(&sub.source_text, &sb.combined_text, 0.80)
                         || is_grown_sentence(&sub.source_text, &sb.combined_text))
+                    && !is_partial_fragment(sb)
             });
             if replaced_by_new {
                 removed_any = true;
@@ -472,6 +563,7 @@ impl SubtitleReconciler {
             let replaced_in_raw = raw_blocks.iter().any(|rb| {
                 significant_overlap(sub.src_rect, rb.rect(), 0.30)
                     && !is_same_source_text(&sub.source_text, &rb.combined_text, 0.80)
+                    && !is_partial_fragment(rb)
             });
             let evict_immediately =
                 source_changed && (raw_blocks.is_empty() || replaced_in_raw || sub.miss_count >= 2);
@@ -488,7 +580,13 @@ impl SubtitleReconciler {
                 significant_overlap(s.src_rect, sb.rect(), 0.35)
                     && (patch_locked_indices.contains(&idx)
                         || (is_same_source_text(&s.source_text, &sb.combined_text, 0.80)
-                            && !is_grown_sentence(&s.source_text, &sb.combined_text)))
+                            && !is_grown_sentence(&s.source_text, &sb.combined_text))
+                        || is_ocr_fragment_of_source(
+                            &s.source_text,
+                            &sb.combined_text,
+                            sb.rect(),
+                            s.src_rect,
+                        ))
             });
             if !already_displayed {
                 new_blocks.push(sb.clone());
@@ -824,5 +922,81 @@ mod tests {
             "empty OCR drop must reset disjoint scan streak below SCENE_CUT_DISJOINT_SCAN_THRESHOLD ({})",
             SCENE_CUT_DISJOINT_SCAN_THRESHOLD
         );
+    }
+
+    #[test]
+    fn reconcile_ignores_small_same_text_bbox_jitter_but_accepts_material_shift() {
+        let sticky = StickySubtitle {
+            bg_patch: None,
+            source_text: "対シャドウ兵器と聞いた時は、もっとゴツいものを想像していたが…".into(),
+            trans: "I thought it would be tougher.".into(),
+            src_rect: Rect {
+                left: 300,
+                top: 230,
+                right: 900,
+                bottom: 280,
+            },
+            pos_x: 300,
+            pos_y: 230,
+            font_size: 22,
+            max_width: 600,
+            est_height: 50,
+            src_patch_sig: Some(vec![1; 256]),
+            border_sig: None,
+            bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            surface_palette: SurfacePalette::default(),
+            underlay_sig: None,
+            right_tail_sig: None,
+            mask_mode: crate::types::MaskMode::InkPatch,
+            miss_count: 0,
+        };
+        let jittered = blk(
+            "対シャドウ兵器と聞いた時は、もっとゴツいものを想像していたが…",
+            304,
+            226,
+            896,
+            276,
+        );
+
+        let mut rec = SubtitleReconciler::new(2);
+        let res = rec.reconcile(
+            &[sticky.clone()],
+            std::slice::from_ref(&jittered),
+            std::slice::from_ref(&jittered),
+            &FrameEvidence::with_source_unchanged(1, true),
+        );
+        assert_eq!(res.surviving.len(), 1);
+        assert_eq!(
+            res.surviving[0].src_rect, sticky.src_rect,
+            "4px same-text OCR jitter must not move the sticky source rect"
+        );
+        assert!(
+            res.refreshed_indices.is_empty(),
+            "4px same-text OCR jitter must not request a refresh/re-placement: {:?}",
+            res.refreshed_indices
+        );
+
+        let moved = blk(
+            "対シャドウ兵器と聞いた時は、もっとゴツいものを想像していたが…",
+            330,
+            250,
+            930,
+            300,
+        );
+        let res2 = rec.reconcile(
+            &res.surviving,
+            std::slice::from_ref(&moved),
+            std::slice::from_ref(&moved),
+            &FrameEvidence::with_source_unchanged(1, true),
+        );
+        assert_eq!(res2.surviving.len(), 1);
+        assert_eq!(
+            res2.surviving[0].src_rect,
+            moved.rect(),
+            "material 30px box relocation must still update src_rect"
+        );
+        assert_eq!(res2.refreshed_indices, vec![0]);
     }
 }

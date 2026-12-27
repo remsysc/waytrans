@@ -844,6 +844,113 @@ pub fn has_significant_change(
     diff_sum > threshold
 }
 
+/// True when `curr` is the same source patch as `prev` under a positive affine luminance
+/// transform (`curr = gain * prev + offset`), such as a game uniformly dimming a dialogue box
+/// behind a modal scrim while the text layout stays identical.
+///
+/// Cells that stayed identical are allowed alongside transformed cells so partial dimming still
+/// matches when an undimmed menu/choice pill overlaps part of the dialogue text box.
+pub fn patch_changed_only_by_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
+    if prev.len() != curr.len() || prev.len() < 32 {
+        return false;
+    }
+    const UNCHANGED_DELTA: u8 = 1;
+    let changed: Vec<(f64, f64)> = prev
+        .iter()
+        .zip(curr.iter())
+        .filter(|(&p, &c)| p.abs_diff(c) > UNCHANGED_DELTA)
+        .map(|(&p, &c)| (p as f64, c as f64))
+        .collect();
+    if changed.len() < 8 {
+        return false;
+    }
+    let n = changed.len() as f64;
+    let mut sum_p = 0.0f64;
+    let mut sum_c = 0.0f64;
+    let mut sum_pp = 0.0f64;
+    let mut sum_pc = 0.0f64;
+    for &(pf, cf) in &changed {
+        sum_p += pf;
+        sum_c += cf;
+        sum_pp += pf * pf;
+        sum_pc += pf * cf;
+    }
+    let mean_p = sum_p / n;
+    let mean_c = sum_c / n;
+    let var_p = sum_pp - n * mean_p * mean_p;
+    if var_p < n * 12.0 {
+        return false;
+    }
+    let cov = sum_pc - n * mean_p * mean_c;
+    let gain = cov / var_p;
+    if !(0.08..=8.0).contains(&gain) {
+        return false;
+    }
+    let offset = mean_c - gain * mean_p;
+    if offset.abs() > 180.0 {
+        return false;
+    }
+    let mut sq_err = 0.0f64;
+    for &(p, c) in &changed {
+        let pred = (gain * p + offset).clamp(0.0, 255.0);
+        let err = pred - c;
+        sq_err += err * err;
+    }
+    let rms = (sq_err / n).sqrt();
+    let pred_std = (var_p / n).sqrt() * gain;
+    let max_rms = (pred_std * 0.30).clamp(9.0, 20.0);
+    rms <= max_rms
+}
+
+/// True when `curr` is the same source patch as `prev` under an inverted affine luminance
+/// transform (`curr = offset - gain * prev`), such as a highlighted choice pill flipping
+/// between dark-on-light and light-on-dark while the text layout stays identical.
+/// A vanished source or unrelated scene does not preserve the contrast structure, so it
+/// fails the fit even when the surrounding border changes polarity.
+pub fn patch_changed_only_by_inverted_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
+    if prev.len() != curr.len() || prev.len() < 32 {
+        return false;
+    }
+    let n = prev.len() as f64;
+    let mut sum_p = 0.0f64;
+    let mut sum_c = 0.0f64;
+    let mut sum_pp = 0.0f64;
+    let mut sum_pc = 0.0f64;
+    for (&p, &c) in prev.iter().zip(curr.iter()) {
+        let pf = p as f64;
+        let cf = c as f64;
+        sum_p += pf;
+        sum_c += cf;
+        sum_pp += pf * pf;
+        sum_pc += pf * cf;
+    }
+    let mean_p = sum_p / n;
+    let mean_c = sum_c / n;
+    let var_p = sum_pp - n * mean_p * mean_p;
+    if var_p < n * 12.0 {
+        return false;
+    }
+    let cov = sum_pc - n * mean_p * mean_c;
+    let gain = cov / var_p;
+    if !(-2.5..=-0.15).contains(&gain) {
+        return false;
+    }
+    let offset = mean_c - gain * mean_p;
+    if !(0.0..=420.0).contains(&offset) {
+        return false;
+    }
+    let mut sq_err = 0.0f64;
+    for (&p, &c) in prev.iter().zip(curr.iter()) {
+        let pred = (gain * p as f64 + offset).clamp(0.0, 255.0);
+        let err = pred - c as f64;
+        sq_err += err * err;
+    }
+    let rms = (sq_err / n).sqrt();
+    let pred_std = (var_p / n).sqrt() * gain.abs();
+    let max_rms = (pred_std * 0.30).clamp(9.0, 20.0);
+    rms <= max_rms
+}
+
 pub fn border_ring_matches(prev_sig: &[u8], curr_sig: &[u8]) -> bool {
     if prev_sig.len() != curr_sig.len() || curr_sig.is_empty() {
         return false;
@@ -1642,6 +1749,9 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
         return true;
     }
     let (mut opaque_strong, mut transparent_strong) = (0, 0);
+    let mut covered_total = 0usize;
+    let mut covered_changed = 0usize;
+    let mut covered_max_delta = 0u16;
     for (i, (a, b)) in prev.chunks_exact(6).zip(curr.chunks_exact(6)).enumerate() {
         let mut max_d = 0u16;
         let mut lo_changed = 0u8;
@@ -1658,14 +1768,32 @@ pub fn underlay_signature_changed_masked(prev: &[u8], curr: &[u8], covered: &[u8
             }
         }
         if covered[i] == 0 {
-            if max_d >= 12 {
-                transparent_strong += 1
+            let luma_lo_d = rgb_to_luma(a[0], a[1], a[2])
+                .abs_diff(rgb_to_luma(b[0], b[1], b[2]));
+            let luma_hi_d = rgb_to_luma(a[3], a[4], a[5])
+                .abs_diff(rgb_to_luma(b[3], b[4], b[5]));
+            if luma_lo_d.max(luma_hi_d) >= 18 || max_d >= 48 {
+                transparent_strong += 1;
             }
-        } else if max_d >= 2 || lo_changed >= 2 || hi_changed >= 2 {
-            opaque_strong += 1
+        } else {
+            covered_total += 1;
+            if max_d > 0 {
+                covered_changed += 1;
+            }
+            covered_max_delta = covered_max_delta.max(max_d);
+            if max_d >= 2 || lo_changed >= 2 || hi_changed >= 2 {
+                opaque_strong += 1;
+            }
         }
     }
-    opaque_strong >= 8 || transparent_strong >= 8
+    // A broad, uniform 1-3 LSB drift across most covered cells is compositor /
+    // video-decode noise, not replaced dialogue text. Real same-box text
+    // progression only flips a localized subset of cells (the glyphs), while a
+    // genuine dim/fade changes covered cells by much more than a few LSB.
+    let broad_uniform_covered_drift = covered_total >= 8
+        && covered_changed * 100 >= covered_total * 60
+        && covered_max_delta <= 4;
+    (!broad_uniform_covered_drift && opaque_strong >= 8) || transparent_strong >= 8
 }
 
 #[cfg(test)]
@@ -2094,12 +2222,14 @@ mod tests {
             &all_covered
         ));
 
+        // Broad uniform covered drift of 1-3 LSB across most cells is compositor noise,
+        // not replaced dialogue text.
         let mut two_channels = prev.clone();
         for i in 0..48 * 16 {
             two_channels[i * 6] += 1;
             two_channels[i * 6 + 1] += 1;
         }
-        assert!(underlay_signature_changed_masked(
+        assert!(!underlay_signature_changed_masked(
             &prev,
             &two_channels,
             &all_covered
@@ -2109,27 +2239,63 @@ mod tests {
         for i in 0..48 * 16 {
             single_channel_two[i * 6 + 2] += 2;
         }
-        assert!(underlay_signature_changed_masked(
+        assert!(!underlay_signature_changed_masked(
             &prev,
             &single_channel_two,
+            &all_covered
+        ));
+
+        // Localized multi-channel 1-LSB edits (glyph progression under alpha 254) still trip.
+        let mut localized_two_channels = prev.clone();
+        for i in 0..12 {
+            localized_two_channels[i * 6] += 1;
+            localized_two_channels[i * 6 + 1] += 1;
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &localized_two_channels,
+            &all_covered
+        ));
+
+        // A broad strong dim/fade must still be detected.
+        let mut broad_dim = prev.clone();
+        for i in 0..48 * 16 {
+            for c in 0..6 {
+                broad_dim[i * 6 + c] += 18;
+            }
+        }
+        assert!(underlay_signature_changed_masked(
+            &prev,
+            &broad_dim,
             &all_covered
         ));
     }
 
     #[test]
-    fn underlay_masked_detects_one_lsb_covered_shift_and_text_but_ignores_uncovered_shimmer() {
+    fn underlay_masked_detects_localized_covered_shift_and_text_but_ignores_uncovered_shimmer_and_broad_drift() {
         let prev = vec![100u8; 24 * 6];
-        let mut covered_shift = prev.clone();
-        for cell in 0..24 {
+        let mut localized_shift = prev.clone();
+        for cell in 0..8 {
             for c in 0..6 {
-                covered_shift[cell * 6 + c] += 1;
+                localized_shift[cell * 6 + c] += 1;
             }
         }
         assert!(underlay_signature_changed_masked(
             &prev,
-            &covered_shift,
+            &localized_shift,
             &[1; 24]
         ));
+
+        let mut broad_drift = prev.clone();
+        for cell in 0..24 {
+            for c in 0..6 {
+                broad_drift[cell * 6 + c] += 2;
+            }
+        }
+        assert!(
+            !underlay_signature_changed_masked(&prev, &broad_drift, &[1; 24]),
+            "uniform 2-LSB drift across every covered cell is compositor noise, not new dialogue"
+        );
 
         let mut shimmer = prev.clone();
         for cell in 0..8 {
@@ -2149,6 +2315,35 @@ mod tests {
         assert!(underlay_signature_changed_masked(
             &prev, &new_text, &[0; 24]
         ));
+    }
+
+    #[test]
+    fn underlay_masked_ignores_translucent_blue_wave_chroma_drift_but_detects_real_text() {
+        let mut prev = vec![0u8; 48 * 16 * 6];
+        for cell in 0..(48 * 16) {
+            prev[cell * 6..cell * 6 + 3].copy_from_slice(&[41, 48, 82]);
+            prev[cell * 6 + 3..cell * 6 + 6].copy_from_slice(&[51, 49, 142]);
+        }
+        let uncovered = vec![0u8; 48 * 16];
+
+        let mut blue_wave = prev.clone();
+        for cell in 0..96 {
+            blue_wave[cell * 6..cell * 6 + 3].copy_from_slice(&[45, 46, 110]);
+            blue_wave[cell * 6 + 3..cell * 6 + 6].copy_from_slice(&[47, 47, 121]);
+        }
+        assert!(
+            !underlay_signature_changed_masked(&prev, &blue_wave, &uncovered),
+            "translucent blue wave chroma drift (delta B <= 28, delta luma <= 5) must not trip uncovered underlay"
+        );
+
+        let mut iso_luma_chroma_text = prev.clone();
+        for cell in 0..8 {
+            iso_luma_chroma_text[cell * 6 + 3..cell * 6 + 6].copy_from_slice(&[51, 49, 196]);
+        }
+        assert!(
+            underlay_signature_changed_masked(&prev, &iso_luma_chroma_text, &uncovered),
+            "strong high-chroma glyph appearance must still trip uncovered underlay"
+        );
     }
 
     #[test]
@@ -2421,6 +2616,107 @@ mod tests {
             *px = if i % 2 == 0 { 184 } else { 176 };
         }
         assert_eq!(border_ring_luma_drift(&base, &noisy), 0);
+    }
+
+    #[test]
+    fn luma_transform_detection_accepts_uniform_dimming_and_rejects_layout_changes() {
+        let base: Vec<u8> = (0..256)
+            .map(|i| (((i * 37 + 17) % 160) + 40) as u8)
+            .collect();
+        let dimmed: Vec<u8> = base
+            .iter()
+            .map(|&p| (p as f64 * 0.55).round() as u8)
+            .collect();
+        assert!(patch_changed_only_by_luma_transform(&base, &dimmed));
+        assert!(patch_changed_only_by_luma_transform(&dimmed, &base));
+
+        let changed_layout: Vec<u8> = (0..256)
+            .map(|i| if (i / 2) % 2 == 0 { 240 } else { 20 })
+            .collect();
+        assert!(!patch_changed_only_by_luma_transform(
+            &base,
+            &changed_layout
+        ));
+        assert!(!patch_changed_only_by_luma_transform(
+            &[100; 256],
+            &[55; 256]
+        ));
+
+        let deep_dim: Vec<u8> = base
+            .iter()
+            .map(|&p| ((p as f64 * 0.2).round() as u8).max(1))
+            .collect();
+        assert!(patch_changed_only_by_luma_transform(&base, &deep_dim));
+        assert!(
+            patch_changed_only_by_luma_transform(&deep_dim, &base),
+            "restoring from a deep dim (5x gain) must be recognized as the same layout"
+        );
+
+        let mut partially_dimmed = dimmed.clone();
+        for i in 0..96 {
+            partially_dimmed[i] = base[i];
+        }
+        assert!(
+            patch_changed_only_by_luma_transform(&base, &partially_dimmed),
+            "partial dimming with an undimmed overlapping menu region must still match"
+        );
+
+        let mut mixed_layout = base.clone();
+        for i in (0..64).step_by(2) {
+            mixed_layout[i] = 200;
+            mixed_layout[i + 1] = 30;
+        }
+        assert!(
+            !patch_changed_only_by_luma_transform(&base, &mixed_layout),
+            "layout changes mixed with untouched cells must be rejected"
+        );
+    }
+
+    #[test]
+    fn inverted_luma_transform_detection_accepts_highlight_flip_and_rejects_fades() {
+        let base: Vec<u8> = (0..256)
+            .map(|i| match (i / 3) % 4 {
+                0 | 2 => 45,
+                1 => 235,
+                _ => 120,
+            })
+            .collect();
+        let inverted: Vec<u8> = base
+            .iter()
+            .map(|&p| (289.0 - 1.084 * p as f64).round().clamp(0.0, 255.0) as u8)
+            .collect();
+        assert!(patch_changed_only_by_inverted_luma_transform(
+            &base, &inverted
+        ));
+        assert!(patch_changed_only_by_inverted_luma_transform(
+            &inverted, &base
+        ));
+
+        let dimmed: Vec<u8> = base
+            .iter()
+            .map(|&p| (p as f64 * 0.55).round() as u8)
+            .collect();
+        assert!(!patch_changed_only_by_inverted_luma_transform(
+            &base, &dimmed
+        ));
+
+        let layout_changed: Vec<u8> = (0..256)
+            .map(|i| if (i / 2) % 2 == 0 { 240 } else { 20 })
+            .collect();
+        assert!(!patch_changed_only_by_inverted_luma_transform(
+            &base,
+            &layout_changed
+        ));
+
+        // Vanished text fading to a uniform bright scene must not look like an inverted pill.
+        assert!(!patch_changed_only_by_inverted_luma_transform(
+            &base,
+            &[250; 256]
+        ));
+        assert!(!patch_changed_only_by_inverted_luma_transform(
+            &[250; 256],
+            &base
+        ));
     }
 }
 

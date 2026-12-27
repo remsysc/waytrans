@@ -34,6 +34,7 @@ struct CompositorState {
     ocr_calls: usize,
     block_reveal: bool,
     skip_ocr_region_idx: Option<usize>,
+    ocr_text_override: Option<(usize, String)>,
     stale_fresh_on_show: u32,
     pending_stale_fresh: bool,
     composite_bg_patches: bool,
@@ -83,6 +84,7 @@ impl CompositorState {
             ocr_calls: 0,
             block_reveal: false,
             skip_ocr_region_idx: None,
+            ocr_text_override: None,
             stale_fresh_on_show: 0,
             pending_stale_fresh: false,
             composite_bg_patches: false,
@@ -351,8 +353,12 @@ impl OcrEngine for PixelAwareJapaneseOcr {
                 + px[1].abs_diff(reg.fg[1]) as u32
                 + px[2].abs_diff(reg.fg[2]) as u32;
             if fg_diff < 30 {
+                let text = match &st.ocr_text_override {
+                    Some((idx, alt)) if *idx == reg_idx => alt.clone(),
+                    _ => reg.text.clone(),
+                };
                 out.push(OcrLine {
-                    text: reg.text.clone(),
+                    text,
                     left: reg.rect.left,
                     top: reg.rect.top,
                     width: reg.rect.width(),
@@ -1964,6 +1970,116 @@ fn self_capture_choice_highlight_toggle_resamples_even_on_transient_ocr_miss() {
 }
 
 #[test]
+fn self_capture_cold_choice_toggle_preserves_translation_when_new_white_pill_misreads() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 3);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.ocr_calls = 0;
+        // Toggle highlight DOWN: bottom choice becomes the bright white pill.
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+        // Simulate OCR misreading the newly highlighted white pill as a different line.
+        st.ocr_text_override = Some((1, "別の会話に変わったよ！".into()));
+    }
+
+    now += Duration::from_millis(150);
+    session.tick(now);
+
+    {
+        let st = state.lock().unwrap();
+        let rendered = st
+            .renders
+            .last()
+            .cloned()
+            .expect("cold highlight toggle must redraw in place");
+        assert_eq!(rendered.len(), 3, "both choices and dialogue must stay overlaid");
+        assert!(
+            rendered.contains(&translate_persona4("まだ戻らない")),
+            "cached translation of newly highlighted choice must be preserved even when its inverted pill misreads; rendered={rendered:?}"
+        );
+        assert!(
+            !rendered.contains(&translate_persona4("別の会話に変わったよ！")),
+            "OCR misread on a polarity-flipped pill must not replace its translation; rendered={rendered:?}"
+        );
+        let bgs = st.render_bgs.last().cloned().unwrap();
+        let fgs = st.render_fgs.last().cloned().unwrap();
+        assert_eq!(bgs.len(), 3);
+        assert!(
+            bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+            "newly highlighted choice must resample white bg; got {:?}",
+            bgs[1]
+        );
+        assert!(
+            fgs[1].map(|c| c[0] < 100).unwrap_or(false),
+            "newly highlighted choice must resample dark fg; got {:?}",
+            fgs[1]
+        );
+        assert!(
+            bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+            "deselected choice must resample dark bg; got {:?}",
+            bgs[0]
+        );
+    }
+
+    // Keep the misread active for a few frames; the preserved translation must not
+    // evict on subsequent OCR misses either.
+    for _ in 0..4 {
+        now += Duration::from_millis(60);
+        session.tick(now);
+    }
+    {
+        let st = state.lock().unwrap();
+        let rendered = st.renders.last().cloned().unwrap();
+        assert_eq!(
+            rendered.len(),
+            3,
+            "inflated OCR miss must not evict flipped choice translations; rendered={rendered:?}"
+        );
+        assert!(rendered.contains(&translate_persona4("まだ戻らない")));
+    }
+
+    // Toggle back UP: palette samples recorded from the clean revealed frame must make
+    // this warm toggle render immediately with zero OCR.
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+        st.ocr_calls = 0;
+        st.regions[0].bg = [235, 235, 235];
+        st.regions[0].fg = [45, 28, 18];
+        st.regions[1].bg = [34, 30, 26];
+        st.regions[1].fg = [240, 240, 240];
+    }
+    now += Duration::from_millis(16);
+    session.tick(now);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.ocr_calls, 0,
+            "second highlight toggle must hit cached surface palette with zero OCR"
+        );
+        let rendered = st.renders.last().cloned().unwrap();
+        assert_eq!(rendered.len(), 3);
+        assert!(rendered.contains(&translate_persona4("部屋で見てみる")));
+        assert!(rendered.contains(&translate_persona4("まだ戻らない")));
+        let bgs = st.render_bgs.last().cloned().unwrap();
+        assert!(bgs[0].map(|c| c[0] > 200).unwrap_or(false));
+        assert!(bgs[1].map(|c| c[0] < 80).unwrap_or(false));
+    }
+    session.shutdown();
+}
+
+#[test]
 fn non_self_capture_smart_vn_choice_toggle_updates_tick1_and_uses_warm_palette_zero_ocr() {
     let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
     {
@@ -2495,6 +2611,46 @@ fn translucent_background_drift_on_static_inkpatch_text_never_blinks_or_resets_b
 }
 
 #[test]
+fn translucent_blue_wave_shader_on_static_inkpatch_dialogue_never_blinks() {
+    let state = Arc::new(Mutex::new(translucent_dialogue_scene()));
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, spawn_immediate_worker(), t0);
+    let mut now = wait_for_initial_render(&mut session, &state, t0, 1);
+    {
+        let mut st = state.lock().unwrap();
+        st.renders.clear();
+        st.visibility_events.clear();
+    }
+
+    let wave_blues: [u8; 8] = [86, 98, 114, 128, 142, 130, 112, 94];
+    for step in 0..40usize {
+        let b = wave_blues[step % wave_blues.len()];
+        {
+            let mut st = state.lock().unwrap();
+            st.regions[0].bg = [42, 47, b];
+        }
+        now += Duration::from_millis(200);
+        session.tick(now);
+    }
+
+    let st = state.lock().unwrap();
+    let hide_blinks = st.visibility_events.iter().filter(|&&v| !v).count();
+    assert_eq!(
+        hide_blinks, 0,
+        "animated translucent blue wave on static InkPatch dialogue must never hide overlay; events={:?}",
+        st.visibility_events
+    );
+    assert_eq!(
+        st.renders.len(),
+        0,
+        "animated translucent blue wave on static InkPatch dialogue must not re-render; renders={:?}",
+        st.renders
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
 fn stale_pipewire_post_render_frame_never_poisons_underlay_into_instant_reblink() {
     let mut scene = translucent_dialogue_scene();
     scene.stale_fresh_on_show = 1;
@@ -2604,6 +2760,161 @@ fn noop_peek_arms_backoff_that_gates_subsequent_underlay_peeks() {
         Some(&true),
         "expired-backoff peek must restore overlay visibility; events={:?}",
         st.visibility_events
+    );
+    drop(st);
+    session.shutdown();
+}
+
+#[test]
+fn stale_async_choice_translation_is_rejected_when_menu_fades_out() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let worker = TranslationWorker::spawn_with_fn(move |req| {
+        let _ = started_tx.send(());
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2));
+        req.context_blocks
+            .iter()
+            .map(|b| translate_persona4(&b.combined_text))
+            .collect()
+    });
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, worker, t0);
+    let mut now = t0;
+    let mut started = false;
+    for _ in 0..20 {
+        session.tick(now);
+        now += Duration::from_millis(30);
+        if started_rx.try_recv().is_ok() {
+            started = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started, "initial OCR must issue a translation request");
+
+    // Menu fades out to a bright scene while translation is still in flight.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].visible_in_game = false;
+        st.regions[1].visible_in_game = false;
+        st.base_bg = [250, 250, 250];
+        st.renders.clear();
+    }
+    let _ = release_tx.send(());
+    std::thread::sleep(Duration::from_millis(30));
+    now += Duration::from_millis(40);
+    session.tick(now);
+
+    let renders = state.lock().unwrap().renders.clone();
+    let rendered = renders.last().cloned().unwrap_or_default();
+    assert!(
+        rendered.contains(&translate_persona4("マヨナカテレビを見てみようか…")),
+        "still-visible dialogue translation must render; renders={renders:?}"
+    );
+    let stale_choices = [
+        translate_persona4("部屋で見てみる"),
+        translate_persona4("まだ戻らない"),
+    ];
+    assert!(
+        !renders
+            .iter()
+            .any(|r| r.iter().any(|t| stale_choices.contains(t))),
+        "stale in-flight choice translation must not render after menu fades out; renders={renders:?}"
+    );
+    session.shutdown();
+}
+
+
+#[test]
+fn in_flight_choice_translation_survives_highlight_toggle_with_inverted_surface() {
+    let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let worker = TranslationWorker::spawn_with_fn(move |req| {
+        let _ = started_tx.send(());
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2));
+        req.context_blocks
+            .iter()
+            .map(|b| translate_persona4(&b.combined_text))
+            .collect()
+    });
+    let t0 = Instant::now();
+    let mut session = spawn_session(&state, true, worker, t0);
+    let mut now = t0;
+    let mut started = false;
+    for _ in 0..20 {
+        session.tick(now);
+        now += Duration::from_millis(30);
+        if started_rx.try_recv().is_ok() {
+            started = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started, "initial OCR must issue a translation request");
+
+    // Toggle highlight while the first translation is still in flight.
+    {
+        let mut st = state.lock().unwrap();
+        st.regions[0].bg = [34, 30, 26];
+        st.regions[0].fg = [240, 240, 240];
+        st.regions[1].bg = [235, 235, 235];
+        st.regions[1].fg = [45, 28, 18];
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.render_fgs.clear();
+    }
+    let _ = release_tx.send(());
+    std::thread::sleep(Duration::from_millis(30));
+    now += Duration::from_millis(40);
+    session.tick(now);
+
+    let st = state.lock().unwrap();
+    let rendered = st.renders.last().cloned().unwrap_or_default();
+    assert!(
+        rendered.contains(&translate_persona4("部屋で見てみる")),
+        "deselected choice translation must survive toggle; rendered={rendered:?}"
+    );
+    assert!(
+        rendered.contains(&translate_persona4("まだ戻らない")),
+        "newly highlighted choice translation must survive toggle; rendered={rendered:?}"
+    );
+    assert!(
+        rendered.contains(&translate_persona4("マヨナカテレビを見てみようか…")),
+        "dialogue translation must survive toggle; rendered={rendered:?}"
+    );
+    let bgs = st.render_bgs.last().cloned().unwrap();
+    let fgs = st.render_fgs.last().cloned().unwrap();
+    assert_eq!(bgs.len(), 3);
+    assert_eq!(fgs.len(), 3);
+    assert!(
+        bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+        "choice 0 must resample dark bg; got {:?}",
+        bgs[0]
+    );
+    assert!(
+        fgs[0].map(|c| c[0] > 180).unwrap_or(false),
+        "choice 0 must resample light fg; got {:?}",
+        fgs[0]
+    );
+    assert!(
+        bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+        "choice 1 must resample light bg; got {:?}",
+        bgs[1]
+    );
+    assert!(
+        fgs[1].map(|c| c[0] < 100).unwrap_or(false),
+        "choice 1 must resample dark fg; got {:?}",
+        fgs[1]
     );
     drop(st);
     session.shutdown();
