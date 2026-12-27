@@ -10,6 +10,7 @@ use crate::scene::{
     ContentRev, Displayed, Epoch, Fence, GroupId, ObservedBlock, PendingTranslation,
     PlacedSlotGeometry, PresentationStyle, SceneSlot, SlotContent, SlotId, SourceIdentity,
 };
+use crate::trace::{hash_text, item_summaries, TraceEventKind, TraceRelationSummary};
 use crate::types::{
     boxes_overlap, DialogueBlock, MaskMode, OcclusionMode, OverlayItem, Rect, RenderPlan,
 };
@@ -109,6 +110,8 @@ pub struct SceneEngine {
     last_observed_blocks: Vec<DialogueBlock>,
     last_classified_blocks: Vec<ClassifiedBlock>,
     last_viewport_h: i32,
+    trace_enabled: bool,
+    trace_buffer: Vec<TraceEventKind>,
 }
 
 impl SceneEngine {
@@ -136,6 +139,8 @@ impl SceneEngine {
             last_observed_blocks: Vec::new(),
             last_classified_blocks: Vec::new(),
             last_viewport_h,
+            trace_enabled: false,
+            trace_buffer: Vec::new(),
         }
     }
 
@@ -153,6 +158,21 @@ impl SceneEngine {
 
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    pub fn set_trace_enabled(&mut self, enabled: bool) {
+        self.trace_enabled = enabled;
+        if !enabled {
+            self.trace_buffer.clear();
+        }
+    }
+
+    pub fn drain_trace(&mut self) -> Vec<TraceEventKind> {
+        std::mem::take(&mut self.trace_buffer)
+    }
+
+    pub fn trace_enabled(&self) -> bool {
+        self.trace_enabled
     }
 
     pub fn step(&mut self, event: EngineEvent, now: Instant) -> Vec<EngineEffect> {
@@ -288,9 +308,38 @@ impl SceneEngine {
             None
         };
 
+        let trace_ocr_index = if self.trace_enabled {
+            let epoch = self.epoch.0;
+            let idx = self.trace_buffer.len();
+            self.trace_buffer.push(TraceEventKind::OcrObserved {
+                epoch,
+                block_count: blocks.len(),
+                relations: Vec::new(),
+            });
+            Some(idx)
+        } else {
+            None
+        };
+        let mut trace_relations = Vec::new();
+
         let mut seen: HashSet<SlotId> = HashSet::new();
         for obs in &blocks {
             let relation = classify_observation(obs, &self.slots);
+            if self.trace_enabled {
+                let slot_id = match relation {
+                    ObservationRelation::Same(id)
+                    | ObservationRelation::FragmentOf(id)
+                    | ObservationRelation::Extends(id)
+                    | ObservationRelation::Replaces(id) => Some(id.0),
+                    ObservationRelation::Unrelated => None,
+                };
+                trace_relations.push(TraceRelationSummary {
+                    relation: relation_name(relation).to_string(),
+                    slot_id,
+                    source_hash: hash_text(&obs.block.combined_text),
+                    rect: obs.block.rect(),
+                });
+            }
             match relation {
                 ObservationRelation::Same(id) => {
                     if let Some(idx) = self.slots.iter().position(|s| s.id == id) {
@@ -419,12 +468,42 @@ impl SceneEngine {
             }
         }
         if !evict.is_empty() {
+            let mut evicted_trace = Vec::new();
             for slot in self.slots.iter().filter(|s| evict.contains(&s.id)) {
                 if let Some(pending) = slot.content.pending() {
                     effects.push(EngineEffect::CancelTranslation(pending.fence));
                 }
+                if self.trace_enabled {
+                    evicted_trace.push((
+                        slot.id.0,
+                        slot.group_id.map(|group| group.0),
+                        if slot.group_id.is_some() {
+                            "group_absent"
+                        } else {
+                            "absence"
+                        },
+                    ));
+                }
             }
             self.slots.retain(|s| !evict.contains(&s.id));
+            if self.trace_enabled {
+                let epoch = self.epoch.0;
+                for (slot_id, group_id, reason) in evicted_trace {
+                    self.trace_buffer.push(TraceEventKind::SlotEvicted {
+                        epoch,
+                        slot_id,
+                        group_id,
+                        reason: reason.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(idx) = trace_ocr_index {
+            if let Some(TraceEventKind::OcrObserved { relations, .. }) =
+                self.trace_buffer.get_mut(idx)
+            {
+                *relations = trace_relations;
+            }
         }
     }
 
@@ -500,6 +579,15 @@ impl SceneEngine {
             classified_blocks,
             viewport_height: self.last_viewport_h,
         }));
+        if self.trace_enabled {
+            self.trace_buffer.push(TraceEventKind::TranslationRequested {
+                epoch: fence.epoch.0,
+                slot_id: slot_id.0,
+                content_rev: rev.0,
+                source_hash: hash_text(&obs.block.combined_text),
+                rect: obs.block.rect(),
+            });
+        }
     }
 
     fn find_pending_index(&self, fence: Fence) -> Option<usize> {
@@ -562,6 +650,14 @@ impl SceneEngine {
             .content
             .finish_replace(fence, trimmed.clone(), placed)
         {
+            if self.trace_enabled {
+                self.trace_buffer.push(TraceEventKind::TranslationCompleted {
+                    epoch: fence.epoch.0,
+                    slot_id: fence.slot_id.0,
+                    content_rev: fence.content_rev.0,
+                    translation_hash: hash_text(&trimmed),
+                });
+            }
             effects.push(EngineEffect::RecordTurn {
                 speaker,
                 source: source.raw_text.trim().to_string(),
@@ -604,6 +700,18 @@ impl SceneEngine {
     fn present_if_changed(&mut self, effects: &mut Vec<EngineEffect>) {
         let plan = self.build_plan();
         if self.last_plan.as_ref() != Some(&plan) {
+            if self.trace_enabled {
+                let hidden_for_occlusion = self.config.occlusion_mode == OcclusionMode::Hide
+                    && (!self.target_focused || !self.occluding_rects.is_empty());
+                self.trace_buffer.push(TraceEventKind::PlanEmitted {
+                    epoch: plan.epoch,
+                    visible: plan.visible,
+                    paused: self.paused,
+                    hidden_for_occlusion,
+                    occluding_count: plan.occluding_rects.len(),
+                    items: item_summaries(&plan.items),
+                });
+            }
             self.last_plan = Some(plan.clone());
             effects.push(EngineEffect::Present(plan));
         }
@@ -665,6 +773,16 @@ impl SceneEngine {
             scan_offset: self.config.scan_offset,
             occluding_rects,
         }
+    }
+}
+
+fn relation_name(relation: ObservationRelation) -> &'static str {
+    match relation {
+        ObservationRelation::Same(_) => "Same",
+        ObservationRelation::Extends(_) => "Extends",
+        ObservationRelation::FragmentOf(_) => "FragmentOf",
+        ObservationRelation::Replaces(_) => "Replaces",
+        ObservationRelation::Unrelated => "Unrelated",
     }
 }
 

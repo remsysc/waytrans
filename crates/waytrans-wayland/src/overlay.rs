@@ -31,6 +31,7 @@ use wayland_client::{Connection, Dispatch, QueueHandle};
 use waytrans_core::layout::{
     compute_inplace_wrap_width, inplace_bleed_x, inplace_bleed_y, resolve_subtitle_collisions,
 };
+use waytrans_core::trace::{item_summaries, TraceEventKind, TraceLogger};
 use waytrans_core::{
     BackgroundGradient, MaskMode, OverlayAppearance, OverlayItem, OverlayPresenter, Rect,
     RenderPlan, Result, TextBlockStyle, WaytransError,
@@ -307,6 +308,7 @@ struct WaylandApp {
     callback: Option<wl_callback::WlCallback>,
     callback_generation: u64,
     current_callback_generation: u64,
+    trace: Option<TraceLogger>,
 }
 
 fn force_opaque_item(item: &mut OverlayItem) {
@@ -345,6 +347,18 @@ fn clear_pixmap_rect(pixmap: &mut Pixmap, rect: Rect) {
         if end <= data.len() {
             data[start..end].fill(0);
         }
+    }
+}
+
+fn record_overlay_commit(trace: Option<&TraceLogger>, plan: &RenderPlan, buffer_slot: usize) {
+    if let Some(trace) = trace {
+        trace.record(TraceEventKind::OverlayCommit {
+            epoch: plan.epoch,
+            visible: plan.visible,
+            buffer_slot,
+            occluding_count: plan.occluding_rects.len(),
+            items: item_summaries(&plan.items),
+        });
     }
 }
 
@@ -498,6 +512,7 @@ impl WaylandApp {
             self.height as i32,
         );
         surf.commit();
+        record_overlay_commit(self.trace.as_ref(), &plan, idx);
         self.pacer.mark_committed(now);
         true
     }
@@ -1639,6 +1654,7 @@ impl WaylandLayerOverlay {
             callback: None,
             callback_generation: 0,
             current_callback_generation: 0,
+            trace: TraceLogger::from_env(),
         };
 
         let _ = event_queue.roundtrip(&mut app);
@@ -3747,4 +3763,63 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn record_overlay_commit_writes_hash_only_jsonl() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "waytrans-overlay-trace-{}-{}.jsonl",
+            std::process::id(),
+            nanos
+        ));
+        let logger = TraceLogger::open(&path).unwrap();
+        let raw_text = "秘密のセリフ Secret line";
+        let plan = RenderPlan::visible(
+            3,
+            vec![OverlayItem {
+                bg_patch: None,
+                pos_x: 10,
+                pos_y: 20,
+                font_size: 16,
+                max_width: 200,
+                est_height: 40,
+                actual_w: 200,
+                trans: raw_text.to_string(),
+                src_left_mon: 10,
+                src_w: 200,
+                src_top_mon: 20,
+                src_bottom_mon: 60,
+                bg_rgba: None,
+                bg_gradient: None,
+                text_style: None,
+                mask_mode: MaskMode::Ignore,
+            }],
+            Vec::new(),
+            (0, 0),
+            vec![Rect::from_xywh(10, 20, 200, 40)],
+        );
+        record_overlay_commit(Some(&logger), &plan, 1);
+        drop(logger);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!raw.contains(raw_text));
+        assert!(!raw.contains("Secret line"));
+        let value: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(value["kind"], "overlay_commit");
+        assert_eq!(value["epoch"], 3);
+        assert_eq!(value["visible"], true);
+        assert_eq!(value["buffer_slot"], 1);
+        assert_eq!(value["occluding_count"], 1);
+        assert_eq!(
+            value["items"][0]["translation_hash"],
+            waytrans_core::trace::hash_text(raw_text)
+        );
+        assert!(value["items"][0].get("text").is_none());
+        assert!(value["items"][0].get("translation").is_none());
+        assert!(value["items"][0].get("raw_text").is_none());
+        assert!(value["items"][0].get("source").is_none());
+    }
 }
