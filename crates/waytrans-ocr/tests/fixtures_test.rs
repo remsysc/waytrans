@@ -776,5 +776,45 @@ fn vn_bug_manifest_is_valid_and_raw_references_match_expectations() {
     }
 }
 
+#[test]
+fn raw_variety_show_fixture_preserves_dense_kanji_on_dialogue_background() {
+    let ocr = TesseractOcr::new(true, true);
+    if ocr.check_available().is_err() {
+        eprintln!("Skipping variety-show OCR regression: libtesseract not available");
+        return;
+    }
 
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let img_path = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("vn")
+        .join("pasted file (4).png");
+    let img = image::open(&img_path)
+        .expect("open pasted file (4).png")
+        .to_rgb8();
+    let frame = Frame::new(img.width(), img.height(), img.into_raw());
+    let blocks = read_blocks_from_frame(&ocr, &frame, "ja", 11, &[], 30.0, 62.0)
+        .expect("read_blocks_from_frame on variety-show fixture");
+    let texts: Vec<String> = blocks.into_iter().map(|b| b.combined_text).collect();
+    let joined = texts.join("");
 
+    assert!(
+        joined.contains("バラエティ番組みたいな"),
+        "dense kanji 番組 must be recognized without gap-fill corruption; got {texts:?}"
+    );
+    assert!(
+        !joined.contains("しレ") && !joined.contains("たいなたいな"),
+        "PSM-6 crop refinement must not duplicate leading chars or clip trailing glyphs; got {texts:?}"
+    );
+    let expected = "花村陽介しかもなんか、バラエティ番組みたいな何だコレ、今までのもこうだったのか";
+    let cer = char_error_rate(expected, &joined);
+    assert!(
+        cer < 0.05,
+        "variety-show fixture CER {cer:.3} >= 0.05; got {texts:?}"
+    );
+}

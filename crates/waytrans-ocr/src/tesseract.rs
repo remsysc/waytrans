@@ -739,19 +739,15 @@ impl OcrEngine for TesseractOcr {
                     .clamp(base_x0 as i32 + 1, pre.width as i32) as u32;
                 let y1 = ((block.bottom as f64 * scale).ceil() as i32 + 10)
                     .clamp(y0 as i32 + 1, pre.height as i32) as u32;
-                let (x0, x1) = if block.lines.len() == 1 {
-                    expand_crop_horizontally_along_ink(
-                        &pre.pixels,
-                        pre.width,
-                        pre.height,
-                        base_x0,
-                        y0,
-                        base_x1,
-                        y1,
-                    )
-                } else {
-                    (base_x0, base_x1)
-                };
+                let (x0, x1) = expand_crop_horizontally_along_ink(
+                    &pre.pixels,
+                    pre.width,
+                    pre.height,
+                    base_x0,
+                    y0,
+                    base_x1,
+                    y1,
+                );
                 let cw = x1 - x0;
                 let ch = y1 - y0;
                 if cw < 32 || ch < 12 {
@@ -801,8 +797,9 @@ impl OcrEngine for TesseractOcr {
     }
 }
 
-/// Expand a PSM-6 refinement crop horizontally across adjacent glyph ink on the same row
-/// so leading or trailing characters dropped by sparse PSM-11 are included in the crop.
+/// Expand a PSM-6 refinement crop horizontally across adjacent glyph ink on the same band
+/// so leading or trailing characters (including punctuation dropped by sparse PSM-11) are
+/// included instead of clipped at the crop edge.
 fn expand_crop_horizontally_along_ink(
     pixels: &[u8],
     w: u32,
