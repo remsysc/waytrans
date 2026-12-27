@@ -1742,6 +1742,11 @@ mod tests {
             pinned: false,
             focus_history_id: 3,
             fullscreen: 0,
+            stable_id: None,
+            title: String::new(),
+            class: String::new(),
+            initial_title: String::new(),
+            initial_class: String::new(),
         }];
 
         let resolved = resolve_window_geometry_for_stream(
@@ -1840,6 +1845,11 @@ mod tests {
             pinned: false,
             focus_history_id: 0,
             fullscreen: 0,
+            stable_id: None,
+            title: String::new(),
+            class: String::new(),
+            initial_title: String::new(),
+            initial_class: String::new(),
         }];
 
         let resolved = resolve_window_geometry_for_stream(

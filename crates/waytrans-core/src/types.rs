@@ -338,6 +338,141 @@ pub enum OcclusionMode {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTrust {
+    Isolated,
+    CompositedIncludesOverlay,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureEvent {
+    Resized { width: u32, height: u32 },
+    Lost(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegionSpec {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl RegionSpec {
+    pub fn full() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+        }
+    }
+
+    pub fn bottom_fraction(fraction: f32) -> Self {
+        let fraction = if fraction.is_finite() {
+            fraction.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            left: 0.0,
+            top: 1.0 - fraction,
+            right: 1.0,
+            bottom: 1.0,
+        }
+    }
+
+    pub fn from_window_subrect(
+        window_rect: (i32, i32, u32, u32),
+        region_rect: (i32, i32, u32, u32),
+    ) -> Option<Self> {
+        let (wx, wy, ww, wh) = window_rect;
+        let (rx, ry, rw, rh) = region_rect;
+        if ww == 0 || wh == 0 || rw == 0 || rh == 0 {
+            return None;
+        }
+        let ww_f = ww as f64;
+        let wh_f = wh as f64;
+        let left = ((rx - wx) as f64 / ww_f).clamp(0.0, 1.0) as f32;
+        let top = ((ry - wy) as f64 / wh_f).clamp(0.0, 1.0) as f32;
+        let right = ((rx as i64 + rw as i64 - wx as i64) as f64 / ww_f).clamp(0.0, 1.0) as f32;
+        let bottom = ((ry as i64 + rh as i64 - wy as i64) as f64 / wh_f).clamp(0.0, 1.0) as f32;
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    pub fn to_pixel_crop(&self, frame_w: u32, frame_h: u32) -> (u32, u32, u32, u32) {
+        let fw = frame_w.max(1);
+        let fh = frame_h.max(1);
+        let x0 = ((self.left.clamp(0.0, 1.0) * fw as f32).floor() as u32).min(fw - 1);
+        let y0 = ((self.top.clamp(0.0, 1.0) * fh as f32).floor() as u32).min(fh - 1);
+        let x1 = ((self.right.clamp(0.0, 1.0) * fw as f32).ceil() as u32).clamp(x0 + 1, fw);
+        let y1 = ((self.bottom.clamp(0.0, 1.0) * fh as f32).ceil() as u32).clamp(y0 + 1, fh);
+        (x0, y0, x1 - x0, y1 - y0)
+    }
+
+    pub fn to_logical_rect(&self, win_x: i32, win_y: i32, win_w: u32, win_h: u32) -> (i32, i32, u32, u32) {
+        let (px, py, pw, ph) = self.to_pixel_crop(win_w, win_h);
+        (
+            win_x.saturating_add(px as i32),
+            win_y.saturating_add(py as i32),
+            pw,
+            ph,
+        )
+    }
+
+    pub fn is_full(&self) -> bool {
+        const EPS: f32 = 1e-4;
+        self.left <= EPS && self.top <= EPS && self.right >= 1.0 - EPS && self.bottom >= 1.0 - EPS
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameMapping {
+    pub buffer_width: u32,
+    pub buffer_height: u32,
+    pub window_x: i32,
+    pub window_y: i32,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub region: RegionSpec,
+}
+
+impl FrameMapping {
+    pub fn buffer_crop_rect(&self) -> (u32, u32, u32, u32) {
+        self.region.to_pixel_crop(self.buffer_width, self.buffer_height)
+    }
+
+    pub fn logical_scan_rect(&self) -> (i32, i32, u32, u32) {
+        self.region
+            .to_logical_rect(self.window_x, self.window_y, self.window_width, self.window_height)
+    }
+
+    pub fn buffer_to_logical_point(&self, bx: f32, by: f32) -> (f32, f32) {
+        let sx = if self.buffer_width == 0 {
+            0.0
+        } else {
+            self.window_width as f32 / self.buffer_width as f32
+        };
+        let sy = if self.buffer_height == 0 {
+            0.0
+        } else {
+            self.window_height as f32 / self.buffer_height as f32
+        };
+        (
+            self.window_x as f32 + bx * sx,
+            self.window_y as f32 + by * sy,
+        )
+    }
+}
+
 /// Cross-platform screen capture backend.
 pub trait ScreenCapture: Send {
     fn capture(&mut self) -> Result<Frame>;
@@ -348,6 +483,13 @@ pub trait ScreenCapture: Send {
     fn monitor_geometry(&self) -> (i32, i32, u32, u32);
     fn captures_own_overlay(&self) -> bool {
         true
+    }
+    fn capture_trust(&self) -> CaptureTrust {
+        if self.captures_own_overlay() {
+            CaptureTrust::CompositedIncludesOverlay
+        } else {
+            CaptureTrust::Isolated
+        }
     }
     fn occluding_rects(&self) -> Vec<Rect> {
         Vec::new()
@@ -442,5 +584,77 @@ mod tests {
         let translated_patch = item.bg_patch.unwrap();
         assert_eq!(translated_patch.left, 110);
         assert_eq!(translated_patch.top, 220);
+    }
+
+    #[test]
+    fn region_spec_clamps_and_builds_bottom_zone() {
+        let full = RegionSpec::full();
+        assert!(full.is_full());
+        assert_eq!(full.to_pixel_crop(1920, 1080), (0, 0, 1920, 1080));
+        assert_eq!(full.to_logical_rect(100, 50, 800, 600), (100, 50, 800, 600));
+
+        let bottom = RegionSpec::bottom_fraction(0.35);
+        assert!((bottom.top - 0.65).abs() < 1e-5);
+        assert_eq!(bottom.bottom, 1.0);
+        assert!(!bottom.is_full());
+        assert_eq!(bottom.to_pixel_crop(1000, 1000), (0, 650, 1000, 350));
+        assert_eq!(bottom.to_logical_rect(10, 20, 1000, 1000), (10, 670, 1000, 350));
+
+        let clamped_low = RegionSpec::bottom_fraction(0.001);
+        assert!((clamped_low.top - 0.95).abs() < 1e-5);
+        let clamped_high = RegionSpec::bottom_fraction(4.0);
+        assert!(clamped_high.is_full());
+        let clamped_tiny = RegionSpec {
+            left: -1.0,
+            top: 2.0,
+            right: -2.0,
+            bottom: -3.0,
+        };
+        assert_eq!(clamped_tiny.to_pixel_crop(100, 50), (0, 49, 1, 1));
+    }
+
+    #[test]
+    fn region_spec_converts_window_subrect() {
+        let spec = RegionSpec::from_window_subrect((100, 200, 800, 600), (300, 500, 200, 150))
+            .expect("overlapping subrect should normalize");
+        assert!((spec.left - 0.25).abs() < 1e-5);
+        assert!((spec.top - 0.5).abs() < 1e-5);
+        assert!((spec.right - 0.5).abs() < 1e-5);
+        assert!((spec.bottom - 0.75).abs() < 1e-5);
+
+        let clipped = RegionSpec::from_window_subrect((0, 0, 100, 100), (-50, 50, 100, 100))
+            .expect("partially overlapping rect clamps to window");
+        assert_eq!(clipped.left, 0.0);
+        assert!((clipped.right - 0.5).abs() < 1e-5);
+        assert!((clipped.top - 0.5).abs() < 1e-5);
+        assert_eq!(clipped.bottom, 1.0);
+
+        assert!(RegionSpec::from_window_subrect((0, 0, 100, 100), (200, 200, 10, 10)).is_none());
+        assert!(RegionSpec::from_window_subrect((0, 0, 0, 100), (0, 0, 10, 10)).is_none());
+        assert!(RegionSpec::from_window_subrect((0, 0, 100, 100), (0, 0, 0, 10)).is_none());
+    }
+
+    #[test]
+    fn frame_mapping_handles_hidpi_coordinates_and_crop() {
+        let mapping = FrameMapping {
+            buffer_width: 2700,
+            buffer_height: 1600,
+            window_x: 100,
+            window_y: 50,
+            window_width: 1350,
+            window_height: 800,
+            region: RegionSpec::bottom_fraction(0.35),
+        };
+        assert_eq!(mapping.buffer_crop_rect(), (0, 1040, 2700, 560));
+        assert_eq!(mapping.logical_scan_rect(), (100, 570, 1350, 280));
+        let (lx, ly) = mapping.buffer_to_logical_point(200.0, 400.0);
+        assert!((lx - 200.0).abs() < 0.01);
+        assert!((ly - 250.0).abs() < 0.01);
+        let degenerate = FrameMapping {
+            buffer_width: 0,
+            buffer_height: 0,
+            ..mapping
+        };
+        assert_eq!(degenerate.buffer_to_logical_point(10.0, 20.0), (100.0, 50.0));
     }
 }

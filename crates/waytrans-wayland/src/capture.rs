@@ -9,8 +9,11 @@ use tracing::warn;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_output;
 use wayland_client::{Connection, QueueHandle};
-use waytrans_core::{Frame, Rect, Result, ScreenCapture, WaytransError};
+use waytrans_core::{
+    CaptureEvent, CaptureTrust, Frame, Rect, RegionSpec, Result, ScreenCapture, WaytransError,
+};
 
+use crate::ext_copy::ExtToplevelCapture;
 use crate::portal::PipeWirePortalCapture;
 
 #[derive(Deserialize)]
@@ -50,6 +53,16 @@ struct HyprClientRaw {
     #[serde(rename = "focusHistoryID")]
     focus_history_id: Option<i32>,
     fullscreen: Option<i32>,
+    #[serde(rename = "stableId", default)]
+    stable_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    class: Option<String>,
+    #[serde(rename = "initialTitle", default)]
+    initial_title: Option<String>,
+    #[serde(rename = "initialClass", default)]
+    initial_class: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +93,11 @@ pub struct HyprWindowInfo {
     pub pinned: bool,
     pub focus_history_id: i32,
     pub fullscreen: i32,
+    pub stable_id: Option<String>,
+    pub title: String,
+    pub class: String,
+    pub initial_title: String,
+    pub initial_class: String,
 }
 
 #[derive(Deserialize)]
@@ -111,17 +129,8 @@ fn hypr_window_identity(win: HyprActiveWindow) -> Option<(String, String)> {
 }
 
 pub fn get_active_window_identity() -> Option<(String, String)> {
-    if !which_exists("hyprctl") {
-        return None;
-    }
-    let out = Command::new("hyprctl")
-        .args(["activewindow", "-j"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let win: HyprActiveWindow = serde_json::from_slice(&out.stdout).ok()?;
+    let bytes = crate::placement::hypr_query_activewindow_bytes()?;
+    let win: HyprActiveWindow = serde_json::from_slice(&bytes).ok()?;
     hypr_window_identity(win)
 }
 
@@ -133,16 +142,10 @@ pub fn get_open_window_identities() -> Vec<(String, String)> {
     if let Some(active) = get_active_window_identity() {
         out.push(active);
     }
-    if !which_exists("hyprctl") {
-        return out;
-    }
-    let Ok(cmd) = Command::new("hyprctl").args(["clients", "-j"]).output() else {
+    let Some(bytes) = crate::placement::hypr_query_clients_bytes() else {
         return out;
     };
-    if !cmd.status.success() {
-        return out;
-    }
-    let Ok(clients) = serde_json::from_slice::<Vec<HyprActiveWindow>>(&cmd.stdout) else {
+    let Ok(clients) = serde_json::from_slice::<Vec<HyprActiveWindow>>(&bytes) else {
         return out;
     };
     for win in clients {
@@ -295,16 +298,10 @@ fn query_wayland_outputs() -> Vec<OutputGeometry> {
 }
 
 fn hyprland_monitors() -> Vec<HyprMonitor> {
-    if !which_exists("hyprctl") {
-        return Vec::new();
-    }
-    let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() else {
+    let Some(bytes) = crate::placement::hypr_query_monitors_bytes() else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    serde_json::from_slice::<Vec<HyprMonitor>>(&out.stdout).unwrap_or_default()
+    serde_json::from_slice::<Vec<HyprMonitor>>(&bytes).unwrap_or_default()
 }
 
 fn hypr_monitor_logical_size(m: &HyprMonitor) -> (u32, u32, f64) {
@@ -340,7 +337,7 @@ pub fn query_hypr_monitors_info() -> Vec<HyprMonitorInfo> {
         .collect()
 }
 
-fn parse_hypr_windows_json(bytes: &[u8]) -> Vec<HyprWindowInfo> {
+pub(crate) fn parse_hypr_windows_json(bytes: &[u8]) -> Vec<HyprWindowInfo> {
     let clients = match serde_json::from_slice::<Vec<HyprClientRaw>>(bytes) {
         Ok(clients) => clients,
         Err(err) => {
@@ -364,6 +361,11 @@ fn parse_hypr_windows_json(bytes: &[u8]) -> Vec<HyprWindowInfo> {
             pinned: c.pinned,
             focus_history_id: c.focus_history_id.unwrap_or(i32::MAX),
             fullscreen: c.fullscreen.unwrap_or(0),
+            stable_id: c.stable_id.filter(|s| !s.is_empty()),
+            title: c.title.unwrap_or_default(),
+            class: c.class.unwrap_or_default(),
+            initial_title: c.initial_title.unwrap_or_default(),
+            initial_class: c.initial_class.unwrap_or_default(),
         })
         .collect()
 }
@@ -426,16 +428,10 @@ pub fn compute_hypr_occluding_rects(
 }
 
 pub fn query_hypr_windows_info() -> Vec<HyprWindowInfo> {
-    if !which_exists("hyprctl") {
-        return Vec::new();
-    }
-    let Ok(out) = Command::new("hyprctl").args(["clients", "-j"]).output() else {
+    let Some(bytes) = crate::placement::hypr_query_clients_bytes() else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    parse_hypr_windows_json(&out.stdout)
+    parse_hypr_windows_json(&bytes)
 }
 
 pub fn select_output_for_point(
@@ -1171,12 +1167,46 @@ impl ScreenCapture for GrimCapture {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CaptureBackendPreference {
     Auto,
+    ExtCopy,
     Portal,
     Grim,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CaptureOpenOptions {
+    pub window_selector: Option<String>,
+    pub preferred_window_identifiers: Vec<String>,
+    pub region: Option<RegionSpec>,
+}
+
+impl CaptureOpenOptions {
+    pub fn with_window(mut self, selector: impl Into<String>) -> Self {
+        self.window_selector = Some(selector.into());
+        self
+    }
+
+    pub fn with_preferred_identifier(mut self, identifier: impl Into<String>) -> Self {
+        self.preferred_window_identifiers.push(identifier.into());
+        self
+    }
+
+    pub fn with_preferred_identifiers(
+        mut self,
+        identifiers: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.preferred_window_identifiers.extend(identifiers);
+        self
+    }
+
+    pub fn with_region(mut self, region: RegionSpec) -> Self {
+        self.region = Some(region);
+        self
+    }
+}
+
 /// Active Wayland capture backend: overlay-excluding PipeWire portal or `grim` fallback.
 pub enum WaylandCapture {
+    ExtCopy(ExtToplevelCapture),
     Portal(PipeWirePortalCapture),
     Grim(GrimCapture),
 }
@@ -1193,8 +1223,9 @@ impl WaylandCapture {
         mon_w: u32,
         mon_h: u32,
     ) -> Result<Self> {
-        Self::open_with(
+        Self::open_with_options(
             preference,
+            CaptureOpenOptions::default(),
             scan_x,
             scan_y,
             scan_w,
@@ -1203,11 +1234,40 @@ impl WaylandCapture {
             mon_y,
             mon_w,
             mon_h,
+        )
+    }
+
+    pub fn open_with_options(
+        preference: CaptureBackendPreference,
+        options: CaptureOpenOptions,
+        scan_x: i32,
+        scan_y: i32,
+        scan_w: u32,
+        scan_h: u32,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+    ) -> Result<Self> {
+        let fallback_monitor = (mon_x, mon_y, mon_w, mon_h);
+        Self::open_with_backends(
+            preference,
+            &options,
+            scan_x,
+            scan_y,
+            scan_w,
+            scan_h,
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h,
+            |opts| ExtToplevelCapture::open(opts, fallback_monitor),
             PipeWirePortalCapture::connect,
             || check_capture_dependencies(false),
         )
     }
 
+    #[cfg(test)]
     fn open_with<F, G>(
         preference: CaptureBackendPreference,
         scan_x: i32,
@@ -1225,7 +1285,51 @@ impl WaylandCapture {
         F: FnOnce(i32, i32, u32, u32, i32, i32, u32, u32) -> Result<PipeWirePortalCapture>,
         G: FnOnce() -> Result<()>,
     {
+        Self::open_with_backends(
+            preference,
+            &CaptureOpenOptions::default(),
+            scan_x,
+            scan_y,
+            scan_w,
+            scan_h,
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h,
+            |_| {
+                Err(WaytransError::Capture(
+                    "ext-copy capture is unavailable in this opener".into(),
+                ))
+            },
+            connect_portal,
+            check_grim,
+        )
+    }
+
+    fn open_with_backends<F, G, H>(
+        preference: CaptureBackendPreference,
+        options: &CaptureOpenOptions,
+        scan_x: i32,
+        scan_y: i32,
+        scan_w: u32,
+        scan_h: u32,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+        connect_ext: F,
+        connect_portal: G,
+        check_grim: H,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&CaptureOpenOptions) -> Result<ExtToplevelCapture>,
+        G: FnOnce(i32, i32, u32, u32, i32, i32, u32, u32) -> Result<PipeWirePortalCapture>,
+        H: FnOnce() -> Result<()>,
+    {
         match preference {
+            CaptureBackendPreference::ExtCopy => {
+                connect_ext(options).map(Self::ExtCopy)
+            }
             CaptureBackendPreference::Grim => {
                 check_grim()?;
                 Ok(Self::Grim(GrimCapture::new(
@@ -1239,6 +1343,11 @@ impl WaylandCapture {
                 Ok(Self::Portal(portal))
             }
             CaptureBackendPreference::Auto => {
+                let ext_err = match connect_ext(options) {
+                    Ok(ext) => return Ok(Self::ExtCopy(ext)),
+                    Err(err) => err,
+                };
+                warn!("ext-copy capture unavailable ({ext_err}); falling back to portal");
                 match connect_portal(
                     scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h,
                 ) {
@@ -1249,7 +1358,7 @@ impl WaylandCapture {
                         );
                         check_grim().map_err(|grim_err| {
                             WaytransError::Capture(format!(
-                                "Portal capture failed ({portal_err}) and grim fallback unavailable ({grim_err})"
+                                "ext-copy capture failed ({ext_err}), portal capture failed ({portal_err}) and grim fallback unavailable ({grim_err})"
                             ))
                         })?;
                         Ok(Self::Grim(GrimCapture::new(
@@ -1263,6 +1372,7 @@ impl WaylandCapture {
 
     pub fn backend_name(&self) -> &'static str {
         match self {
+            Self::ExtCopy(_) => "ext-copy",
             Self::Portal(_) => "portal",
             Self::Grim(_) => "grim",
         }
@@ -1270,6 +1380,7 @@ impl WaylandCapture {
 
     pub fn monitor_name(&self) -> Option<String> {
         match self {
+            Self::ExtCopy(c) => c.monitor_name(),
             Self::Portal(c) => c.monitor_name(),
             Self::Grim(c) => {
                 let (x, y, w, h) = c.monitor_geometry();
@@ -1278,11 +1389,26 @@ impl WaylandCapture {
             }
         }
     }
+
+    pub fn target_window_identity(&self) -> Option<(String, String)> {
+        match self {
+            Self::ExtCopy(c) => c.target_window_identity(),
+            Self::Portal(_) | Self::Grim(_) => None,
+        }
+    }
+
+    pub fn drain_capture_events(&self) -> Vec<CaptureEvent> {
+        match self {
+            Self::ExtCopy(c) => c.drain_events(),
+            Self::Portal(_) | Self::Grim(_) => Vec::new(),
+        }
+    }
 }
 
 impl ScreenCapture for WaylandCapture {
     fn capture(&mut self) -> Result<Frame> {
         match self {
+            Self::ExtCopy(c) => c.capture(),
             Self::Portal(c) => c.capture(),
             Self::Grim(c) => c.capture(),
         }
@@ -1290,6 +1416,7 @@ impl ScreenCapture for WaylandCapture {
 
     fn capture_fresh(&mut self, timeout: Duration) -> Result<Frame> {
         match self {
+            Self::ExtCopy(c) => c.capture_fresh(timeout),
             Self::Portal(c) => c.capture_fresh(timeout),
             Self::Grim(c) => c.capture_fresh(timeout),
         }
@@ -1297,6 +1424,7 @@ impl ScreenCapture for WaylandCapture {
 
     fn scan_geometry(&self) -> (i32, i32, u32, u32) {
         match self {
+            Self::ExtCopy(c) => c.scan_geometry(),
             Self::Portal(c) => c.scan_geometry(),
             Self::Grim(c) => c.scan_geometry(),
         }
@@ -1304,6 +1432,7 @@ impl ScreenCapture for WaylandCapture {
 
     fn monitor_geometry(&self) -> (i32, i32, u32, u32) {
         match self {
+            Self::ExtCopy(c) => c.monitor_geometry(),
             Self::Portal(c) => c.monitor_geometry(),
             Self::Grim(c) => c.monitor_geometry(),
         }
@@ -1311,13 +1440,23 @@ impl ScreenCapture for WaylandCapture {
 
     fn captures_own_overlay(&self) -> bool {
         match self {
+            Self::ExtCopy(c) => c.captures_own_overlay(),
             Self::Portal(c) => c.captures_own_overlay(),
             Self::Grim(c) => c.captures_own_overlay(),
         }
     }
 
+    fn capture_trust(&self) -> CaptureTrust {
+        match self {
+            Self::ExtCopy(c) => c.capture_trust(),
+            Self::Portal(c) => c.capture_trust(),
+            Self::Grim(c) => c.capture_trust(),
+        }
+    }
+
     fn occluding_rects(&self) -> Vec<Rect> {
         match self {
+            Self::ExtCopy(c) => c.occluding_rects(),
             Self::Portal(c) => c.occluding_rects(),
             Self::Grim(_) => Vec::new(),
         }
@@ -1325,6 +1464,7 @@ impl ScreenCapture for WaylandCapture {
 
     fn target_window_focused(&self) -> bool {
         match self {
+            Self::ExtCopy(c) => c.target_window_focused(),
             Self::Portal(c) => c.target_window_focused(),
             Self::Grim(_) => true,
         }
@@ -1460,6 +1600,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 3,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
             HyprWindowInfo {
                 address: "0xhidpi".into(),
@@ -1475,6 +1620,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 1,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
             HyprWindowInfo {
                 address: "0xdup_bg".into(),
@@ -1490,6 +1640,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 0,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
             HyprWindowInfo {
                 address: "0xdup_fg".into(),
@@ -1505,6 +1660,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 2,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
             HyprWindowInfo {
                 address: "0xdup_fg_recent".into(),
@@ -1520,6 +1680,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 1,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
         ];
 
@@ -1608,6 +1773,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 2,
                 fullscreen: 2,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
             HyprWindowInfo {
                 address: "0xpersona4".into(),
@@ -1623,6 +1793,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 0,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
         ];
 
@@ -1765,6 +1940,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 1,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
             HyprWindowInfo {
                 address: "0xchat".into(),
@@ -1780,6 +1960,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 0,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
             HyprWindowInfo {
                 address: "0xother_ws".into(),
@@ -1795,6 +1980,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 0,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
             HyprWindowInfo {
                 address: "0xbehind".into(),
@@ -1810,6 +2000,11 @@ mod tests {
                 pinned: false,
                 focus_history_id: 3,
                 fullscreen: 0,
+                stable_id: None,
+                title: String::new(),
+                class: String::new(),
+                initial_title: String::new(),
+                initial_class: String::new(),
             },
         ];
 
