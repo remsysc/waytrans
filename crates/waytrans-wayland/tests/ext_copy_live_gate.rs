@@ -58,7 +58,6 @@ fn ext_copy_excludes_magenta_layer_overlay_across_100_frames() {
     let mut capture =
         ExtToplevelCapture::open(&options, fallback_mon).expect("ExtToplevelCapture should open");
     assert_eq!(capture.capture_trust(), CaptureTrust::Isolated);
-    assert!(!capture.captures_own_overlay());
 
     let baseline = capture.capture().expect("baseline ext-copy frame");
     assert!(baseline.width > 0 && baseline.height > 0);

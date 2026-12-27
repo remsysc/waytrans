@@ -8,7 +8,8 @@ use tiny_skia::{Color, Pixmap};
 use waytrans_core::appearance::{relative_luminance, OverlayAppearance};
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::types::{
-    Frame, MaskMode, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result, ScreenCapture,
+    CaptureTrust, Frame, MaskMode, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+    ScreenCapture,
 };
 use waytrans_wayland::overlay::{prepare_draw_items, render_item_to_pixmap, PreparedDraw};
 
@@ -173,13 +174,12 @@ impl E2eSceneState {
 
 struct E2eCapture {
     state: Arc<Mutex<E2eSceneState>>,
-    captures_own_overlay: bool,
 }
 
 impl ScreenCapture for E2eCapture {
     fn capture(&mut self) -> Result<Frame> {
         let st = self.state.lock().unwrap();
-        Ok(st.render_game_frame(self.captures_own_overlay))
+        Ok(st.render_game_frame(false))
     }
 
     fn scan_geometry(&self) -> (i32, i32, u32, u32) {
@@ -192,8 +192,8 @@ impl ScreenCapture for E2eCapture {
         (0, 0, st.width, st.height)
     }
 
-    fn captures_own_overlay(&self) -> bool {
-        self.captures_own_overlay
+    fn capture_trust(&self) -> CaptureTrust {
+        CaptureTrust::Isolated
     }
 }
 
@@ -314,7 +314,6 @@ impl OverlayRenderer for RealWaylandRasterOverlay {
 
 fn spawn_e2e_session(
     state: &Arc<Mutex<E2eSceneState>>,
-    captures_own_overlay: bool,
     t0: Instant,
 ) -> LiveSession<E2eCapture, E2eOcr, RealWaylandRasterOverlay> {
     let worker = TranslationWorker::spawn_with_fn(|req| {
@@ -360,7 +359,6 @@ fn spawn_e2e_session(
     LiveSession::with_worker(
         E2eCapture {
             state: Arc::clone(state),
-            captures_own_overlay,
         },
         E2eOcr {
             state: Arc::clone(state),
@@ -427,7 +425,7 @@ fn e2e_persona4_question_choice_highlight_and_dialogue_render_legibly() {
     )));
 
     let t0 = Instant::now();
-    let mut session = spawn_e2e_session(&state, true, t0);
+    let mut session = spawn_e2e_session(&state, t0);
     let now = step_until(&mut session, &state, t0, 40, |st| st.prepared.len() == 3);
 
     {
@@ -522,7 +520,7 @@ fn e2e_steins_gate_bracketed_speaker_and_multiline_adv_box() {
     )));
 
     let t0 = Instant::now();
-    let mut session = spawn_e2e_session(&state, false, t0);
+    let mut session = spawn_e2e_session(&state, t0);
     step_until(&mut session, &state, t0, 40, |st| !st.prepared.is_empty());
 
     let st = state.lock().unwrap();
@@ -579,7 +577,7 @@ fn e2e_danganronpa_overlapping_speaker_tab_and_bright_dialogue_box() {
     )));
 
     let t0 = Instant::now();
-    let mut session = spawn_e2e_session(&state, false, t0);
+    let mut session = spawn_e2e_session(&state, t0);
     step_until(&mut session, &state, t0, 40, |st| !st.prepared.is_empty());
 
     let st = state.lock().unwrap();
@@ -636,7 +634,7 @@ fn e2e_ace_attorney_mystery_speaker_and_in_place_testimony_progression() {
     )));
 
     let t0 = Instant::now();
-    let mut session = spawn_e2e_session(&state, true, t0);
+    let mut session = spawn_e2e_session(&state, t0);
     let now = step_until(&mut session, &state, t0, 40, |st| {
         st.prepared.iter().any(|p| p.text.contains("Objection"))
     });
@@ -703,7 +701,7 @@ fn e2e_fate_nvl_full_page_incremental_paragraphs_and_page_turn() {
     )));
 
     let t0 = Instant::now();
-    let mut session = spawn_e2e_session(&state, false, t0);
+    let mut session = spawn_e2e_session(&state, t0);
     let now = step_until(&mut session, &state, t0, 40, |st| st.prepared.len() == 2);
 
     {

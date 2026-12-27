@@ -9,7 +9,7 @@ use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::settle::StaticHudFilter;
 use waytrans_core::vn_layout::{VnLayoutTracker, VnSceneArchetype};
 use waytrans_core::{
-    Frame, OverlayItem, OverlayRenderer, Rect, Result as CoreResult, ScreenCapture,
+    CaptureTrust, Frame, OverlayItem, OverlayRenderer, Rect, Result as CoreResult, ScreenCapture,
 };
 use waytrans_ocr::{read_blocks_from_frame, TesseractOcr};
 
@@ -80,49 +80,8 @@ fn real_game_frames_match_expected_json() {
 
 struct FixtureCompositor {
     base_frame: Frame,
-    overlay_rects: Vec<(Rect, [u8; 3])>,
-    visible: bool,
     renders: Vec<Vec<String>>,
     visibility_events: Vec<bool>,
-}
-
-impl FixtureCompositor {
-    fn composed(&self) -> Frame {
-        let mut frame = self.base_frame.clone();
-        if !self.visible {
-            return frame;
-        }
-        let w = frame.width as usize;
-        let h = frame.height as usize;
-        for &(r, bg) in &self.overlay_rects {
-            let x0 = r.left.clamp(0, w as i32) as usize;
-            let x1 = r.right.clamp(0, w as i32) as usize;
-            let y0 = r.top.clamp(0, h as i32) as usize;
-            let y1 = r.bottom.clamp(0, h as i32) as usize;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let idx = (y * w + x) * 3;
-                    frame.rgb[idx..idx + 3].copy_from_slice(&bg);
-                }
-            }
-            let bar_y0 = (y0 + 10).min(y1);
-            let bar_y1 = (y0 + 18).min(y1);
-            let bar_x0 = (x0 + 10).min(x1);
-            let bar_x1 = x1.saturating_sub(10).max(bar_x0);
-            let fg = if (bg[0] as u32 + bg[1] as u32 + bg[2] as u32) > 380 {
-                [20, 22, 28]
-            } else {
-                [244, 246, 250]
-            };
-            for y in bar_y0..bar_y1 {
-                for x in bar_x0..bar_x1 {
-                    let idx = (y * w + x) * 3;
-                    frame.rgb[idx..idx + 3].copy_from_slice(&fg);
-                }
-            }
-        }
-        frame
-    }
 }
 
 struct FixtureCapture {
@@ -131,7 +90,7 @@ struct FixtureCapture {
 
 impl ScreenCapture for FixtureCapture {
     fn capture(&mut self) -> CoreResult<Frame> {
-        Ok(self.shared.lock().unwrap().composed())
+        Ok(self.shared.lock().unwrap().base_frame.clone())
     }
 
     fn scan_geometry(&self) -> (i32, i32, u32, u32) {
@@ -143,8 +102,8 @@ impl ScreenCapture for FixtureCapture {
         self.scan_geometry()
     }
 
-    fn captures_own_overlay(&self) -> bool {
-        true
+    fn capture_trust(&self) -> CaptureTrust {
+        CaptureTrust::Isolated
     }
 }
 
@@ -157,41 +116,23 @@ impl OverlayRenderer for FixtureOverlay {
         &mut self,
         items: &mut [OverlayItem],
         _source_obstacles: &[Rect],
-        scan_offset: (i32, i32),
+        _scan_offset: (i32, i32),
     ) -> CoreResult<Vec<Rect>> {
         let mut st = self.shared.lock().unwrap();
         st.renders
             .push(items.iter().map(|i| i.trans.clone()).collect());
-        let mut masks = Vec::with_capacity(items.len());
-        let mut rects = Vec::with_capacity(items.len());
-        for item in items.iter() {
-            let r = Rect::from_xywh(
-                item.pos_x - scan_offset.0,
-                item.pos_y - scan_offset.1,
-                item.actual_w.max(item.src_w + 16),
-                item.est_height.max((item.src_bottom_mon - item.src_top_mon) + 12),
-            );
-            let bg = item
-                .bg_rgba
-                .map(|c| [c[0], c[1], c[2]])
-                .unwrap_or([24, 26, 34]);
-            masks.push(r);
-            rects.push((r, bg));
-        }
-        st.overlay_rects = rects;
-        Ok(masks)
+        Ok(Vec::new())
     }
 
     fn set_visible(&mut self, visible: bool) -> CoreResult<()> {
         let mut st = self.shared.lock().unwrap();
-        st.visible = visible;
         st.visibility_events.push(visible);
         Ok(())
     }
 }
 
 #[test]
-fn real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay() {
+fn real_persona4_fixture_stays_zero_extra_renders_and_clears_on_room() {
     let ocr = TesseractOcr::new(true, true);
     if ocr.check_available().is_err() {
         eprintln!("Skipping real fixture live blink test: libtesseract not available");
@@ -231,8 +172,6 @@ fn real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay() 
 
     let shared = Arc::new(Mutex::new(FixtureCompositor {
         base_frame: choices_frame,
-        overlay_rects: Vec::new(),
-        visible: true,
         renders: Vec::new(),
         visibility_events: Vec::new(),
     }));
@@ -322,7 +261,11 @@ fn real_persona4_fixture_stays_zero_blink_with_self_capturing_inplace_overlay() 
         Some(&Vec::<String>::new()),
         "switching to no_text_room.png must clear all subtitles on the next tick"
     );
-    assert_eq!(st.visibility_events, vec![false, true]);
+    assert!(
+        st.visibility_events.is_empty(),
+        "isolated backend clears via overlay update without hiding; vis={:?}",
+        st.visibility_events
+    );
     drop(st);
     session.shutdown();
 }

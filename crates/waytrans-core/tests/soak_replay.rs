@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use waytrans_core::live::{LivePhase, LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::{
-    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result, ScreenCapture,
+    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+    ScreenCapture,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -146,8 +147,8 @@ impl ScreenCapture for SoakCapture {
         let st = self.state.lock().unwrap();
         (0, 0, st.width, st.height)
     }
-    fn captures_own_overlay(&self) -> bool {
-        false
+    fn capture_trust(&self) -> CaptureTrust {
+        CaptureTrust::Isolated
     }
 }
 

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::translator::TranslatorService;
 use waytrans_core::types::{
-    Engine, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+    CaptureTrust, Engine, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
     ScreenCapture,
 };
 
@@ -27,8 +27,8 @@ impl ScreenCapture for StaticCapture {
         (0, 0, self.frame.width, self.frame.height)
     }
 
-    fn captures_own_overlay(&self) -> bool {
-        false
+    fn capture_trust(&self) -> CaptureTrust {
+        CaptureTrust::Isolated
     }
 }
 

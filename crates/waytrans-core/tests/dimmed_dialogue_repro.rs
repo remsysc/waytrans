@@ -6,8 +6,8 @@ use waytrans_core::tracking::{
     FrameEvidence, StickyEvidence, StickySubtitle, SubtitleReconciler, SurfacePalette,
 };
 use waytrans_core::types::{
-    DialogueBlock, Frame, MaskMode, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect,
-    Result, ScreenCapture,
+    CaptureTrust, DialogueBlock, Frame, MaskMode, OcrEngine, OcrLine, OverlayItem, OverlayRenderer,
+    Rect, Result, ScreenCapture,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,7 +135,7 @@ struct SceneCapture {
 impl ScreenCapture for SceneCapture {
     fn capture(&mut self) -> Result<Frame> {
         let st = self.state.lock().unwrap();
-        Ok(st.render_frame(true))
+        Ok(st.render_frame(false))
     }
 
     fn capture_fresh(&mut self, _timeout: Duration) -> Result<Frame> {
@@ -152,8 +152,8 @@ impl ScreenCapture for SceneCapture {
         (0, 0, st.width, st.height)
     }
 
-    fn captures_own_overlay(&self) -> bool {
-        true
+    fn capture_trust(&self) -> CaptureTrust {
+        CaptureTrust::Isolated
     }
 }
 

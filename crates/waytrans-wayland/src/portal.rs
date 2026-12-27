@@ -21,13 +21,12 @@ use spa::pod::serialize::PodSerializer;
 use spa::pod::{Pod, Value};
 use spa::utils::{Direction, Fraction, Rectangle, SpaTypes};
 use tracing::{debug, info, warn};
-use waytrans_core::{Frame, Rect, Result, ScreenCapture, WaytransError};
+use waytrans_core::{CaptureTrust, Frame, Rect, Result, ScreenCapture, WaytransError};
 
 use crate::capture::{
-    compute_hypr_occluding_rects, disambiguate_hypr_window_visually, get_monitor_for_point,
-    locate_region_with_grim, match_hypr_window_for_stream, query_hypr_monitors_info,
-    query_hypr_windows_info, query_monitor_snapshot_targets, HyprMonitorInfo, HyprWindowInfo,
-    MonitorSnapshotTarget, OutputGeometry,
+    compute_hypr_occluding_rects, get_monitor_for_point, match_hypr_window_for_stream,
+    query_hypr_monitors_info, query_hypr_windows_info, HyprMonitorInfo, HyprWindowInfo,
+    OutputGeometry,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,60 +125,6 @@ where
         clients.is_empty(),
         monitor_for_point,
     )
-}
-
-pub fn resolve_virtual_geometry_for_stream<F, G>(
-    stream_w: u32,
-    stream_h: u32,
-    portal_position: Option<(i32, i32)>,
-    portal_size: Option<(i32, i32)>,
-    monitors: &[MonitorSnapshotTarget],
-    locate_visually: F,
-    monitor_for_point: G,
-) -> Option<ResolvedWindowGeometry>
-where
-    F: FnOnce(
-        &[MonitorSnapshotTarget],
-    ) -> Option<((i32, i32, u32, u32), (i32, i32, u32, u32), Option<String>)>,
-    G: FnOnce(i32, i32) -> Option<OutputGeometry>,
-{
-    if let Some(resolved) = resolve_portal_fallback_geometry(
-        stream_w,
-        stream_h,
-        portal_position,
-        portal_size,
-        false,
-        monitor_for_point,
-    ) {
-        return Some(resolved);
-    }
-    if let Some((region_rect, mon_rect, mon_name)) = locate_visually(monitors) {
-        return Some(ResolvedWindowGeometry {
-            window_rect: region_rect,
-            monitor_rect: Some(mon_rect),
-            monitor_name: mon_name,
-            tracked_hypr_address: None,
-        });
-    }
-    let mut matching_monitors = monitors.iter().filter(|m| {
-        let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
-        let logical_match =
-            m.logical_width.abs_diff(stream_w) <= 2 && m.logical_height.abs_diff(stream_h) <= 2;
-        let scaled_w = (m.logical_width as f64 * scale).round().max(1.0) as u32;
-        let scaled_h = (m.logical_height as f64 * scale).round().max(1.0) as u32;
-        let scaled_match = scaled_w.abs_diff(stream_w) <= 2 && scaled_h.abs_diff(stream_h) <= 2;
-        logical_match || scaled_match
-    });
-    if let (Some(mon), None) = (matching_monitors.next(), matching_monitors.next()) {
-        let mon_rect = (mon.x, mon.y, mon.logical_width, mon.logical_height);
-        return Some(ResolvedWindowGeometry {
-            window_rect: mon_rect,
-            monitor_rect: Some(mon_rect),
-            monitor_name: mon.name.clone(),
-            tracked_hypr_address: None,
-        });
-    }
-    None
 }
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -324,7 +269,7 @@ pub fn resolve_portal_crop_and_geometry(
     window_rect: Option<(i32, i32, u32, u32)>,
     window_mon_rect: Option<(i32, i32, u32, u32)>,
 ) -> PortalCropPlan {
-    if matches!(source_type, Some(SourceType::WINDOW | SourceType::VIRTUAL)) {
+    if matches!(source_type, Some(SourceType::WINDOW)) {
         if let Some(win_rect) = window_rect.filter(|r| r.2 > 0 && r.3 > 0) {
             let effective_mon = window_mon_rect.unwrap_or(initial_mon);
             let effective_scan = if requested_scan == initial_mon {
@@ -361,7 +306,7 @@ pub fn compute_source_crop(
     mon_rect: (i32, i32, u32, u32),
 ) -> (CropRect, Option<(u32, u32)>) {
     let covers_full_monitor = stream_w >= mon_rect.2 && stream_h >= mon_rect.3;
-    if matches!(source_type, Some(SourceType::WINDOW | SourceType::VIRTUAL)) && !covers_full_monitor {
+    if matches!(source_type, Some(SourceType::WINDOW)) && !covers_full_monitor {
         let crop = CropRect {
             x: 0,
             y: 0,
@@ -568,8 +513,13 @@ struct PortalNegotiation {
     portal_size: Option<(i32, i32)>,
 }
 
-pub fn portal_stream_captures_own_overlay(source_type: Option<SourceType>) -> bool {
-    source_type != Some(SourceType::WINDOW)
+pub fn validate_portal_source_type(source_type: Option<SourceType>) -> Result<()> {
+    match source_type {
+        Some(SourceType::WINDOW) => Ok(()),
+        other => Err(WaytransError::Capture(format!(
+            "Portal capture requires a single window source (got {other:?}); select the specific game window in the portal picker"
+        ))),
+    }
 }
 
 fn negotiate_portal_session(restore_token_path: &Path) -> Result<PortalNegotiation> {
@@ -594,7 +544,7 @@ fn negotiate_portal_session_with_token(
             .map_err(|e| WaytransError::Capture(format!("Failed to create portal session: {e}")))?;
 
         let mut select_opts = SelectSourcesOptions::default()
-            .set_sources(SourceType::WINDOW | SourceType::MONITOR)
+            .set_sources(SourceType::WINDOW)
             .set_multiple(false)
             .set_cursor_mode(CursorMode::HIDDEN)
             .set_persist_mode(PersistMode::ExplicitlyRevoked);
@@ -821,31 +771,7 @@ fn run_pipewire_loop(
                             &clients,
                             &monitors,
                             user_data.tracked_hypr_address.as_deref(),
-                            |candidates| {
-                                let uncropped = CropRect {
-                                    x: 0,
-                                    y: 0,
-                                    width: size.width,
-                                    height: size.height,
-                                };
-                                convert_and_crop_to_rgb24(
-                                    raw_frame_bytes,
-                                    size.width,
-                                    size.height,
-                                    stride,
-                                    pixel_format,
-                                    uncropped,
-                                    None,
-                                )
-                                .ok()
-                                .and_then(|stream_frame| {
-                                    disambiguate_hypr_window_visually(
-                                        candidates,
-                                        &monitors,
-                                        &stream_frame,
-                                    )
-                                })
-                            },
+                            |_| None,
                             get_monitor_for_point,
                         );
                         if let Some(resolved) = resolved {
@@ -878,65 +804,6 @@ fn run_pipewire_loop(
                             if !user_data.warned_missing_window_geom {
                                 warn!(
                                     "Could not resolve window geometry for PipeWire stream {}x{}; using initial scan rect {:?}",
-                                    size.width, size.height, user_data.scan_rect
-                                );
-                                user_data.warned_missing_window_geom = true;
-                            }
-                        }
-                        user_data.last_geom_refresh = Some(Instant::now());
-                        user_data.last_stream_size = (size.width, size.height);
-                    }
-                } else if user_data.source_type == Some(SourceType::VIRTUAL) {
-                    let size_changed = (size.width, size.height) != user_data.last_stream_size;
-                    let refresh_due = user_data
-                        .last_geom_refresh
-                        .map(|t| t.elapsed() >= Duration::from_millis(250))
-                        .unwrap_or(true);
-                    if size_changed || (user_data.resolved_window.is_none() && refresh_due) {
-                        let monitors = query_monitor_snapshot_targets();
-                        let resolved = resolve_virtual_geometry_for_stream(
-                            size.width,
-                            size.height,
-                            user_data.portal_position,
-                            user_data.portal_size,
-                            &monitors,
-                            |targets| {
-                                let uncropped = CropRect {
-                                    x: 0,
-                                    y: 0,
-                                    width: size.width,
-                                    height: size.height,
-                                };
-                                convert_and_crop_to_rgb24(
-                                    raw_frame_bytes,
-                                    size.width,
-                                    size.height,
-                                    stride,
-                                    pixel_format,
-                                    uncropped,
-                                    None,
-                                )
-                                .ok()
-                                .and_then(|stream_frame| {
-                                    locate_region_with_grim(targets, &stream_frame)
-                                })
-                            },
-                            get_monitor_for_point,
-                        );
-                        if let Some(resolved) = resolved {
-                            user_data.tracked_hypr_address = None;
-                            user_data.resolved_window = Some(resolved.window_rect);
-                            if resolved.monitor_rect.is_some() {
-                                user_data.resolved_mon = resolved.monitor_rect;
-                                user_data.resolved_mon_name = resolved.monitor_name;
-                            }
-                            user_data.warned_missing_window_geom = false;
-                        } else {
-                            user_data.tracked_hypr_address = None;
-                            user_data.resolved_window = None;
-                            if !user_data.warned_missing_window_geom {
-                                warn!(
-                                    "Could not resolve virtual region geometry for PipeWire stream {}x{}; using initial scan rect {:?}",
                                     size.width, size.height, user_data.scan_rect
                                 );
                                 user_data.warned_missing_window_geom = true;
@@ -1068,7 +935,6 @@ fn run_pipewire_loop(
 
 /// Overlay-excluding Wayland screen capture backed by `xdg-desktop-portal` ScreenCast and PipeWire.
 pub struct PipeWirePortalCapture {
-    captures_own_overlay: bool,
     shared: Arc<(Mutex<StreamSlot>, Condvar)>,
     quit_tx: Option<pw::channel::Sender<()>>,
     worker: Option<JoinHandle<()>>,
@@ -1137,6 +1003,7 @@ impl PipeWirePortalCapture {
     ) -> Result<Self> {
         let token_path = default_restore_token_path();
         let negotiation = negotiate_portal_session(&token_path)?;
+        validate_portal_source_type(negotiation.source_type)?;
         let scan_rect = (scan_x, scan_y, scan_w, scan_h);
         let mon_rect = (mon_x, mon_y, mon_w, mon_h);
         let shared = Arc::new((Mutex::new(StreamSlot::new(scan_rect, mon_rect)), Condvar::new()));
@@ -1148,13 +1015,6 @@ impl PipeWirePortalCapture {
         let source_type = negotiation.source_type;
         let portal_position = negotiation.portal_position;
         let portal_size = negotiation.portal_size;
-        let captures_own_overlay = portal_stream_captures_own_overlay(source_type);
-        if captures_own_overlay {
-            warn!(
-                "Portal source {:?} includes the waytrans overlay and requires the hide-to-peek fallback. Select the specific game window in the portal picker, or exclude waytrans-hud-overlay from screencopy in compositor rules, for overlay-excluding capture.",
-                source_type
-            );
-        }
 
         let worker = thread::Builder::new()
             .name("waytrans-pipewire".into())
@@ -1176,7 +1036,6 @@ impl PipeWirePortalCapture {
             })?;
 
         let capture = Self {
-            captures_own_overlay,
             shared,
             quit_tx: Some(quit_tx),
             worker: Some(worker),
@@ -1194,8 +1053,8 @@ impl PipeWirePortalCapture {
             )
         };
         info!(
-            "PipeWire portal capture connected (node={}, source_type={:?}, portal_pos={:?}, portal_size={:?}, scan={:?}, mon={:?}, output={:?}, captures_own_overlay={})",
-            node_id, source_type, portal_position, portal_size, eff_scan, eff_mon, eff_mon_name, captures_own_overlay
+            "PipeWire portal capture connected (node={}, source_type={:?}, portal_pos={:?}, portal_size={:?}, scan={:?}, mon={:?}, output={:?})",
+            node_id, source_type, portal_position, portal_size, eff_scan, eff_mon, eff_mon_name
         );
         Ok(capture)
     }
@@ -1269,8 +1128,8 @@ impl ScreenCapture for PipeWirePortalCapture {
         self.shared.0.lock().unwrap().effective_mon
     }
 
-    fn captures_own_overlay(&self) -> bool {
-        self.captures_own_overlay
+    fn capture_trust(&self) -> CaptureTrust {
+        CaptureTrust::Isolated
     }
 
     fn occluding_rects(&self) -> Vec<Rect> {
@@ -1418,11 +1277,21 @@ mod tests {
     }
 
     #[test]
-    fn detects_whether_portal_stream_captures_own_overlay() {
-        assert!(!portal_stream_captures_own_overlay(Some(SourceType::WINDOW)));
-        assert!(portal_stream_captures_own_overlay(Some(SourceType::MONITOR)));
-        assert!(portal_stream_captures_own_overlay(Some(SourceType::VIRTUAL)));
-        assert!(portal_stream_captures_own_overlay(None));
+    fn validates_window_only_portal_source_type() {
+        assert!(validate_portal_source_type(Some(SourceType::WINDOW)).is_ok());
+        for rejected in [
+            Some(SourceType::MONITOR),
+            Some(SourceType::VIRTUAL),
+            None,
+        ] {
+            assert!(
+                matches!(
+                    validate_portal_source_type(rejected),
+                    Err(WaytransError::Capture(_))
+                ),
+                "source type {rejected:?} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -1864,137 +1733,5 @@ mod tests {
             |_, _| None,
         );
         assert_eq!(resolved, None);
-    }
-
-    #[test]
-    fn resolve_virtual_geometry_uses_visual_localization_for_zero_portal_position() {
-        let monitors = vec![MonitorSnapshotTarget {
-            name: Some("DP-2".into()),
-            x: 0,
-            y: 0,
-            logical_width: 1920,
-            logical_height: 1080,
-            scale: 1.0,
-            focused: true,
-        }];
-        let mut called = false;
-        let resolved = resolve_virtual_geometry_for_stream(
-            1317,
-            489,
-            Some((0, 0)),
-            Some((1317, 489)),
-            &monitors,
-            |_| {
-                called = true;
-                Some((
-                    (288, 457, 1317, 489),
-                    (0, 0, 1920, 1080),
-                    Some("DP-2".into()),
-                ))
-            },
-            |_, _| None,
-        )
-        .expect("should resolve virtual geometry via visual localization");
-        assert!(called);
-        assert_eq!(resolved.window_rect, (288, 457, 1317, 489));
-        assert_eq!(resolved.monitor_rect, Some((0, 0, 1920, 1080)));
-        assert_eq!(resolved.monitor_name.as_deref(), Some("DP-2"));
-        assert_eq!(resolved.tracked_hypr_address, None);
-    }
-
-    #[test]
-    fn resolve_virtual_geometry_uses_nonzero_portal_position_without_visual_lookup() {
-        let monitors = vec![MonitorSnapshotTarget {
-            name: Some("DP-2".into()),
-            x: 0,
-            y: 0,
-            logical_width: 1920,
-            logical_height: 1080,
-            scale: 1.0,
-            focused: true,
-        }];
-        let mut visual_called = false;
-        let resolved = resolve_virtual_geometry_for_stream(
-            800,
-            400,
-            Some((200, 300)),
-            Some((800, 400)),
-            &monitors,
-            |_| {
-                visual_called = true;
-                None
-            },
-            |x, y| {
-                assert_eq!((x, y), (600, 500));
-                Some(OutputGeometry {
-                    name: Some("DP-2".into()),
-                    x: 0,
-                    y: 0,
-                    width: 1920,
-                    height: 1080,
-                })
-            },
-        )
-        .expect("should use non-zero portal position");
-        assert!(!visual_called);
-        assert_eq!(resolved.window_rect, (200, 300, 800, 400));
-        assert_eq!(resolved.monitor_rect, Some((0, 0, 1920, 1080)));
-        assert_eq!(resolved.monitor_name.as_deref(), Some("DP-2"));
-        assert_eq!(resolved.tracked_hypr_address, None);
-    }
-
-    #[test]
-    fn resolves_virtual_region_geometry_on_primary_monitor() {
-        let mon = (0, 0, 1920u32, 1080u32);
-        let region = (288, 457, 1317u32, 489u32);
-        let plan = resolve_portal_crop_and_geometry(
-            Some(SourceType::VIRTUAL),
-            1317,
-            489,
-            mon,
-            mon,
-            Some(region),
-            Some(mon),
-        );
-        assert_eq!(plan.effective_scan, (288, 457, 1317, 489));
-        assert_eq!(plan.target_size, Some((1317, 489)));
-        assert_eq!(
-            plan.crop,
-            CropRect {
-                x: 0,
-                y: 0,
-                width: 1317,
-                height: 489
-            }
-        );
-        assert_eq!(plan.effective_mon, mon);
-    }
-
-    #[test]
-    fn resolves_virtual_region_geometry_on_secondary_monitor() {
-        let primary_mon = (0, 0, 1920u32, 1080u32);
-        let secondary_mon = (1920, 0, 1920u32, 1080u32);
-        let region = (2120, 300, 800u32, 400u32);
-        let plan = resolve_portal_crop_and_geometry(
-            Some(SourceType::VIRTUAL),
-            800,
-            400,
-            primary_mon,
-            primary_mon,
-            Some(region),
-            Some(secondary_mon),
-        );
-        assert_eq!(plan.effective_scan, (2120, 300, 800, 400));
-        assert_eq!(plan.target_size, Some((800, 400)));
-        assert_eq!(
-            plan.crop,
-            CropRect {
-                x: 0,
-                y: 0,
-                width: 800,
-                height: 400
-            }
-        );
-        assert_eq!(plan.effective_mon, secondary_mon);
     }
 }

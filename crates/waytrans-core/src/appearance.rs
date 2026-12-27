@@ -11,7 +11,6 @@ pub const MAX_FONT_SCALE: f32 = 2.5;
 pub const DEFAULT_FONT_SCALE: f32 = 1.0;
 pub const DEFAULT_OUTLINE_COLOR: [u8; 4] = [0, 0, 0, 255];
 pub const DEFAULT_INPLACE_BG: [u8; 4] = [14, 15, 22, 255];
-pub const SELF_CAPTURE_UNDERLAY_ALPHA: u8 = 254;
 pub const LIGHT_FG: [u8; 3] = [245, 247, 255];
 pub const DARK_FG: [u8; 3] = [18, 20, 28];
 
@@ -277,40 +276,14 @@ impl OverlayAppearance {
         }
     }
 
-    pub fn resolve_inplace_palette_with_underlay(
-        &self,
-        bg_rgba: Option<[u8; 4]>,
-    ) -> ([u8; 4], [u8; 3]) {
-        let underlay_alpha = bg_rgba.and_then(|c| {
-            if (242..=254).contains(&c[3]) {
-                Some(c[3])
-            } else {
-                None
-            }
-        });
-        let (mut bg, fg) = self.resolve_inplace_palette(bg_rgba);
-        if let Some(alpha) = underlay_alpha {
-            bg[3] = alpha;
-        }
-        (bg, fg)
-    }
-
     pub fn resolve_inplace_style(
         &self,
         bg_rgba: Option<[u8; 4]>,
         bg_gradient: Option<BackgroundGradient>,
         text_style: Option<TextBlockStyle>,
     ) -> ResolvedInplaceStyle {
-        let underlay_alpha = bg_rgba.and_then(|c| {
-            if (242..=254).contains(&c[3]) {
-                Some(c[3])
-            } else {
-                None
-            }
-        });
-
         if self.contrast != ContrastMode::Auto {
-            let (bg, fg) = self.resolve_inplace_palette_with_underlay(bg_rgba);
+            let (bg, fg) = self.resolve_inplace_palette(bg_rgba);
             let required = match self.contrast {
                 ContrastMode::High => 7.0,
                 _ => 4.5,
@@ -340,7 +313,7 @@ impl OverlayAppearance {
         let mut bg = bg_rgba
             .or_else(|| text_style.map(|s| s.bg_rgba))
             .unwrap_or(DEFAULT_INPLACE_BG);
-        bg[3] = underlay_alpha.unwrap_or(255);
+        bg[3] = 255;
         let mut gradient = bg_gradient;
 
         if busy {
@@ -584,20 +557,15 @@ mod tests {
     }
 
     #[test]
-    fn underlay_palette_helper_preserves_translucent_alpha_without_weakening_legacy_palette() {
+    fn opaque_inplace_palette_ignores_translucent_input_alpha() {
         let app = OverlayAppearance::default();
-        let (legacy_bg, _) =
-            app.resolve_inplace_palette(Some([16, 18, 28, SELF_CAPTURE_UNDERLAY_ALPHA]));
-        assert_eq!(legacy_bg[3], 255);
-        for alpha in 242..=250 {
-            let (bg, fg) = app.resolve_inplace_palette_with_underlay(Some([16, 18, 28, alpha]));
-            assert_eq!(bg[3], alpha);
+        for alpha in 0..=255 {
+            let (bg, fg) = app.resolve_inplace_palette(Some([16, 18, 28, alpha]));
+            assert_eq!(bg[3], 255);
             assert_eq!(fg, LIGHT_FG);
         }
-        let (opaque_bg, _) = app.resolve_inplace_palette_with_underlay(Some([16, 18, 28, 240]));
-        assert_eq!(opaque_bg[3], 255);
-        let (fallback_bg, _) = app.resolve_inplace_palette_with_underlay(None);
-        assert_eq!(fallback_bg[3], 255);
+        let style = app.resolve_inplace_style(Some([16, 18, 28, 254]), None, None);
+        assert_eq!(style.bg_rgba[3], 255);
     }
 
     #[test]

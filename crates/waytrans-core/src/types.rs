@@ -481,15 +481,8 @@ pub trait ScreenCapture: Send {
     }
     fn scan_geometry(&self) -> (i32, i32, u32, u32);
     fn monitor_geometry(&self) -> (i32, i32, u32, u32);
-    fn captures_own_overlay(&self) -> bool {
-        true
-    }
     fn capture_trust(&self) -> CaptureTrust {
-        if self.captures_own_overlay() {
-            CaptureTrust::CompositedIncludesOverlay
-        } else {
-            CaptureTrust::Isolated
-        }
+        CaptureTrust::Isolated
     }
     fn occluding_rects(&self) -> Vec<Rect> {
         Vec::new()
