@@ -19,16 +19,20 @@ use waytrans_core::translator::{
 };
 use waytrans_core::{
     load_appearance_config, AppearanceOverrides, ContrastMode, DialogueBlock, Engine, Frame,
-    MaskMode, OverlayAppearance, OverlayItem, OverlayRenderer, ScreenCapture,
+    MaskMode, OcclusionMode, OverlayAppearance, OverlayItem, OverlayRenderer, RegionSpec,
+    ScreenCapture,
 };
 use waytrans_ocr::{
     read_blocks_from_frame, setup_japanese_models, setup_onnx_models, DynamicOcr, OcrBackendKind,
 };
 
 use waytrans_wayland::{
-    check_slurp_dependency, copy_to_clipboard, get_active_monitor_geometry,
-    get_monitor_for_point, get_open_window_identities, notify_fallback, select_region_slurp,
-    which_exists, CaptureBackendPreference, GrimCapture, WaylandCapture, WaylandLayerOverlay,
+    check_capture_dependencies, check_slurp_dependency, copy_to_clipboard,
+    find_single_window_containing_rect, get_active_monitor_geometry, get_monitor_for_point,
+    get_open_window_identities, hypr_ipc_paths, hypr_ipc_status, list_ext_toplevels,
+    notify_fallback, probe_wayland_protocols, query_hypr_monitors_info, query_hypr_windows_info,
+    select_region_slurp, which_exists, CaptureBackendPreference, CaptureOpenOptions,
+    GrimCapture, HyprWindowInfo, WaylandCapture, WaylandLayerOverlay,
 };
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -54,6 +58,8 @@ enum CliEngine {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum CliCaptureBackend {
     Auto,
+    #[value(name = "ext-copy")]
+    ExtCopy,
     Portal,
     Grim,
 }
@@ -63,6 +69,23 @@ enum CliInputMode {
     Vision,
     Clipboard,
     Stdin,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliOverlayOcclusion {
+    Clip,
+    Hide,
+    Off,
+}
+
+impl From<CliOverlayOcclusion> for OcclusionMode {
+    fn from(m: CliOverlayOcclusion) -> Self {
+        match m {
+            CliOverlayOcclusion::Clip => OcclusionMode::Clip,
+            CliOverlayOcclusion::Hide => OcclusionMode::Hide,
+            CliOverlayOcclusion::Off => OcclusionMode::Off,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -107,6 +130,7 @@ impl From<CliCaptureBackend> for CaptureBackendPreference {
     fn from(b: CliCaptureBackend) -> Self {
         match b {
             CliCaptureBackend::Auto => CaptureBackendPreference::Auto,
+            CliCaptureBackend::ExtCopy => CaptureBackendPreference::ExtCopy,
             CliCaptureBackend::Portal => CaptureBackendPreference::Portal,
             CliCaptureBackend::Grim => CaptureBackendPreference::Grim,
         }
@@ -265,10 +289,29 @@ struct Args {
 
     #[arg(
         long,
+        env = "WAYTRANS_WINDOW",
+        help = "Target Wayland window identifier, app_id, or title substring for ext-copy capture"
+    )]
+    window: Option<String>,
+
+    #[arg(
+        long,
+        help = "List capturable Wayland toplevel windows and exit"
+    )]
+    list_windows: bool,
+
+    #[arg(
+        long,
+        help = "Report Wayland capture protocol support and Hyprland IPC status"
+    )]
+    doctor: bool,
+
+    #[arg(
+        long,
         env = "WAYTRANS_CAPTURE_BACKEND",
         value_enum,
         default_value_t = CliCaptureBackend::Auto,
-        help = "Wayland live capture backend ('auto', 'portal', or 'grim')"
+        help = "Wayland live capture backend ('auto', 'ext-copy', 'portal', or 'grim')"
     )]
     capture_backend: CliCaptureBackend,
 
@@ -303,6 +346,15 @@ struct Args {
         help = "Directory containing ONNX OCR models (det.onnx, rec.onnx, dict.txt)"
     )]
     onnx_model_dir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        env = "WAYTRANS_OVERLAY_OCCLUSION",
+        value_enum,
+        default_value_t = CliOverlayOcclusion::Clip,
+        help = "Behavior when higher-z windows overlap the game ('clip', 'hide', or 'off')"
+    )]
+    overlay_occlusion: CliOverlayOcclusion,
 
     /// Disable system tray icon in live mode
     #[arg(long)]
@@ -623,6 +675,236 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
     0
 }
 
+fn window_matches_selector(window: &HyprWindowInfo, selector: &str) -> bool {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return false;
+    }
+    if window.stable_id.as_deref() == Some(selector) {
+        return true;
+    }
+    let lower = selector.to_ascii_lowercase();
+    window.class.eq_ignore_ascii_case(selector)
+        || window.initial_class.eq_ignore_ascii_case(selector)
+        || window.title.to_ascii_lowercase().contains(&lower)
+        || window.initial_title.to_ascii_lowercase().contains(&lower)
+        || window.class.to_ascii_lowercase().contains(&lower)
+        || window.initial_class.to_ascii_lowercase().contains(&lower)
+}
+
+fn profile_matched_window_identifiers() -> Vec<String> {
+    let clients = query_hypr_windows_info();
+    let mut matched = Vec::new();
+    for client in clients {
+        let Some(stable_id) = client.stable_id.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let title = if !client.title.is_empty() {
+            client.title
+        } else {
+            client.initial_title
+        };
+        let class = if !client.class.is_empty() {
+            client.class
+        } else {
+            client.initial_class
+        };
+        if find_profile_for_windows(&[(title, class)], None).is_some()
+            && !matched.contains(&stable_id)
+        {
+            matched.push(stable_id);
+        }
+    }
+    matched
+}
+
+fn normalize_region_to_window(
+    region: (i32, i32, u32, u32),
+    requested_window: Option<&str>,
+) -> Result<Option<(RegionSpec, String)>, String> {
+    let clients = query_hypr_windows_info();
+    let monitors = query_hypr_monitors_info();
+    let Some((window, spec)) = find_single_window_containing_rect(&clients, &monitors, region)
+    else {
+        return Ok(None);
+    };
+    if let Some(selector) = requested_window.map(str::trim).filter(|s| !s.is_empty()) {
+        if !window_matches_selector(window, selector) {
+            return Err(format!(
+                "Selected region is inside window '{}' which does not match --window '{selector}'",
+                window.stable_id.as_deref().unwrap_or(&window.address)
+            ));
+        }
+    }
+    Ok(Some((
+        spec,
+        window.stable_id.clone().unwrap_or_default(),
+    )))
+}
+
+fn open_portal_or_grim(
+    scan_x: i32,
+    scan_y: i32,
+    scan_w: u32,
+    scan_h: u32,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+) -> waytrans_core::Result<WaylandCapture> {
+    match WaylandCapture::open(
+        CaptureBackendPreference::Portal,
+        scan_x,
+        scan_y,
+        scan_w,
+        scan_h,
+        mon_x,
+        mon_y,
+        mon_w,
+        mon_h,
+    ) {
+        Ok(capture) => Ok(capture),
+        Err(portal_err) => {
+            check_capture_dependencies(false).map_err(|grim_err| {
+                waytrans_core::WaytransError::Capture(format!(
+                    "portal capture failed ({portal_err}) and grim fallback unavailable ({grim_err})"
+                ))
+            })?;
+            WaylandCapture::open(
+                CaptureBackendPreference::Grim,
+                scan_x,
+                scan_y,
+                scan_w,
+                scan_h,
+                mon_x,
+                mon_y,
+                mon_w,
+                mon_h,
+            )
+        }
+    }
+}
+
+fn run_list_windows() -> i32 {
+    match list_ext_toplevels() {
+        Ok(entries) => {
+            if entries.is_empty() {
+                println!("No live toplevel windows found.");
+            }
+            for entry in entries {
+                let geometry = match entry.geometry {
+                    Some((x, y, w, h)) => format!("{x},{y} {w}x{h}"),
+                    None => "unknown".to_string(),
+                };
+                let monitor = entry.monitor_name.as_deref().unwrap_or("unknown");
+                println!(
+                    "{}  app_id={}  title={}  geometry={}  monitor={}  focused={}  fullscreen={}",
+                    entry.identifier,
+                    entry.app_id,
+                    entry.title,
+                    geometry,
+                    monitor,
+                    entry.focused,
+                    entry.fullscreen
+                );
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("Failed to list windows: {err}");
+            1
+        }
+    }
+}
+
+fn run_doctor() -> i32 {
+    let support = probe_wayland_protocols();
+    if support.connected {
+        let detail = std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "connected".to_string());
+        println!("wayland: OK ({detail})");
+    } else {
+        let detail = support
+            .error
+            .as_deref()
+            .unwrap_or("connection failed")
+            .replace(['\n', '\r'], " ");
+        println!("wayland: FAIL ({detail})");
+    }
+    let globals = [
+        (
+            "ext_foreign_toplevel_list_v1",
+            support.foreign_toplevel_list,
+            true,
+        ),
+        (
+            "ext_foreign_toplevel_image_capture_source_manager_v1",
+            support.foreign_toplevel_image_capture_source_manager,
+            true,
+        ),
+        (
+            "ext_image_copy_capture_manager_v1",
+            support.image_copy_capture_manager,
+            true,
+        ),
+        ("wl_shm", support.wl_shm, true),
+        (
+            "zwlr_foreign_toplevel_manager_v1",
+            support.wlr_foreign_toplevel_manager,
+            false,
+        ),
+    ];
+    for (name, present, required) in globals {
+        if present {
+            println!("{name}: OK (advertised)");
+        } else if required {
+            println!("{name}: MISSING (required for ext-copy)");
+        } else {
+            println!("{name}: UNAVAILABLE (optional)");
+        }
+    }
+    if support.ext_copy_available() {
+        println!("ext-copy: OK (all required protocols advertised)");
+    } else if !support.connected {
+        println!("ext-copy: FAIL (Wayland connection unavailable)");
+    } else {
+        println!(
+            "ext-copy: FAIL (missing {})",
+            support.missing_ext_copy_protocols().join(", ")
+        );
+    }
+    let (ipc, events) = hypr_ipc_status();
+    let paths = hypr_ipc_paths();
+    let ipc_detail = paths
+        .as_ref()
+        .map(|(path, _)| path.display().to_string())
+        .unwrap_or_else(|| "HYPRLAND_INSTANCE_SIGNATURE unavailable".to_string());
+    if ipc {
+        println!("hyprland-ipc: OK ({ipc_detail})");
+    } else {
+        println!("hyprland-ipc: UNAVAILABLE ({ipc_detail})");
+    }
+    let events_detail = paths
+        .as_ref()
+        .map(|(_, path)| path.display().to_string())
+        .unwrap_or_else(|| "HYPRLAND_INSTANCE_SIGNATURE unavailable".to_string());
+    if events {
+        println!("hyprland-events: OK ({events_detail})");
+    } else {
+        println!("hyprland-events: UNAVAILABLE ({events_detail})");
+    }
+    for (key, tool) in [("grim", "grim"), ("slurp", "slurp"), ("hyprctl", "hyprctl")] {
+        if which_exists(tool) {
+            println!("{key}: OK (found on PATH)");
+        } else {
+            println!("{key}: MISSING (not found on PATH)");
+        }
+    }
+    0
+}
+
 fn run_live_loop(args: &Args) -> i32 {
     let Some(_lock) = acquire_live_lock() else {
         stop_live();
@@ -675,7 +957,14 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     };
 
+    let backend_preference: CaptureBackendPreference = args.capture_backend.into();
     let (mut mon_x, mut mon_y, mut mon_w, mut mon_h) = get_active_monitor_geometry();
+    let mut ext_region = match args.zone {
+        CliZone::Bottom => Some(RegionSpec::bottom_fraction(0.35)),
+        CliZone::All => Some(RegionSpec::full()),
+    };
+    let mut auto_region_selector: Option<String> = None;
+    let mut skip_ext_copy = false;
     let (scan_x, scan_y, scan_w, scan_h) = if use_fullscreen {
         match args.zone {
             CliZone::Bottom => {
@@ -687,7 +976,7 @@ fn run_live_loop(args: &Args) -> i32 {
     } else {
         notify_fallback("Live Mode", "Select region to watch...", "waytrans");
         match select_region_slurp("#a6e3a1", "#1e1e2e66") {
-            Ok(Some((rx, ry, rw, rh))) => {
+            Ok(Some(selected @ (rx, ry, rw, rh))) => {
                 if rw < 25 || rh < 15 {
                     notify_fallback("Live Mode", "Selected region was too small.", "waytrans");
                     let _ = fs::remove_file(&pid_path);
@@ -701,7 +990,38 @@ fn run_live_loop(args: &Args) -> i32 {
                     mon_w = mon.width;
                     mon_h = mon.height;
                 }
-                (rx, ry, rw, rh)
+                ext_region = None;
+                if matches!(
+                    backend_preference,
+                    CaptureBackendPreference::ExtCopy | CaptureBackendPreference::Auto
+                ) {
+                    match normalize_region_to_window(selected, args.window.as_deref()) {
+                        Ok(Some((spec, identifier))) => {
+                            ext_region = Some(spec);
+                            if args.window.is_none() && !identifier.is_empty() {
+                                auto_region_selector = Some(identifier);
+                            }
+                        }
+                        Ok(None) => {
+                            if backend_preference == CaptureBackendPreference::ExtCopy {
+                                let message =
+                                    "Selected region must lie within a single window for ext-copy capture";
+                                eprintln!("{message}");
+                                notify_fallback("Capture Error", message, "waytrans");
+                                let _ = fs::remove_file(&pid_path);
+                                return 1;
+                            }
+                            skip_ext_copy = true;
+                        }
+                        Err(message) => {
+                            eprintln!("{message}");
+                            notify_fallback("Capture Error", &message, "waytrans");
+                            let _ = fs::remove_file(&pid_path);
+                            return 1;
+                        }
+                    }
+                }
+                selected
             }
             Ok(None) => {
                 println!("Selection cancelled.");
@@ -716,23 +1036,40 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     };
 
-        let (engine, resolved_api_url, resolved_model) =
+    let (engine, resolved_api_url, resolved_model) =
         resolve_engine_and_model(args.engine, args.api_url.clone(), args.model.clone());
     let engine_desc = match (&engine, &resolved_model) {
         (Engine::OpenAi, Some(m)) => format!("ollama:{m}"),
         _ => engine.as_str().to_string(),
     };
-    let capture = match WaylandCapture::open(
-        args.capture_backend.into(),
-        scan_x,
-        scan_y,
-        scan_w,
-        scan_h,
-        mon_x,
-        mon_y,
-        mon_w,
-        mon_h,
-    ) {
+    let mut capture_options = CaptureOpenOptions::default();
+    if let Some(window) = args.window.clone().or(auto_region_selector) {
+        capture_options = capture_options.with_window(window);
+    } else if use_fullscreen {
+        let preferred = profile_matched_window_identifiers();
+        if !preferred.is_empty() {
+            capture_options = capture_options.with_preferred_identifiers(preferred);
+        }
+    }
+    if let Some(region) = ext_region {
+        capture_options = capture_options.with_region(region);
+    }
+    let capture = match if skip_ext_copy {
+        open_portal_or_grim(scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h)
+    } else {
+        WaylandCapture::open_with_options(
+            backend_preference,
+            capture_options,
+            scan_x,
+            scan_y,
+            scan_w,
+            scan_h,
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h,
+        )
+    } {
         Ok(c) => c,
         Err(e) => {
             notify_fallback("Capture Error", &e.to_string(), "waytrans");
@@ -772,10 +1109,18 @@ fn run_live_loop(args: &Args) -> i32 {
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
 
-    let resolved_profile = args
-        .profile
-        .clone()
-        .or_else(|| find_profile_for_windows(&get_open_window_identities(), None));
+    let resolved_profile = args.profile.clone().or_else(|| {
+        let mut windows = Vec::new();
+        if let Some(identity) = capture.target_window_identity() {
+            windows.push(identity);
+        }
+        for identity in get_open_window_identities() {
+            if !windows.contains(&identity) {
+                windows.push(identity);
+            }
+        }
+        find_profile_for_windows(&windows, None)
+    });
     if args.profile.is_none() {
         if let Some(ref p) = resolved_profile {
             info!("Matched window profile: {p}");
@@ -822,9 +1167,10 @@ fn run_live_loop(args: &Args) -> i32 {
         args.source.clone(),
         args.target.clone(),
         effective_psm,
-                base_interval,
+        base_interval,
     )
-    .with_smart_vn_pipeline(args.settle_frames);
+    .with_smart_vn_pipeline(args.settle_frames)
+    .with_occlusion_mode(args.overlay_occlusion.into());
     let mut session = LiveSession::new(
         capture,
         ocr,
@@ -1070,6 +1416,12 @@ fn resolve_overlay_appearance(args: &Args) -> waytrans_core::Result<OverlayAppea
 
 fn main() {
     let args = Args::parse();
+    if args.list_windows {
+        std::process::exit(run_list_windows());
+    }
+    if args.doctor {
+        std::process::exit(run_doctor());
+    }
     if args.interval < 0.05 {
         eprintln!("error: --interval must be at least 0.05 seconds.");
         std::process::exit(2);
@@ -1136,6 +1488,30 @@ mod tests {
         let grim_args =
             Args::try_parse_from(["waytrans", "--live", "--capture-backend", "grim"]).unwrap();
         assert_eq!(grim_args.capture_backend, CliCaptureBackend::Grim);
+
+        let ext_args = Args::try_parse_from([
+            "waytrans",
+            "--live",
+            "--capture-backend",
+            "ext-copy",
+            "--window",
+            "steam_app_1113000",
+        ])
+        .unwrap();
+        assert_eq!(ext_args.capture_backend, CliCaptureBackend::ExtCopy);
+        assert_eq!(ext_args.window.as_deref(), Some("steam_app_1113000"));
+        assert!(!ext_args.list_windows);
+        assert!(!ext_args.doctor);
+    }
+
+    #[test]
+    fn parses_diagnostic_flags() {
+        let list_args = Args::try_parse_from(["waytrans", "--list-windows"]).unwrap();
+        assert!(list_args.list_windows);
+        assert!(!list_args.doctor);
+        let doctor_args = Args::try_parse_from(["waytrans", "--doctor"]).unwrap();
+        assert!(doctor_args.doctor);
+        assert!(!doctor_args.list_windows);
     }
 
     #[test]
