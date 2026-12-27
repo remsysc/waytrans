@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
 use waytrans_core::types::{
-    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayPresenter, Rect, RenderPlan, Result,
     ScreenCapture,
 };
 
@@ -58,21 +58,12 @@ struct RecordingOverlay {
     shared: Arc<Mutex<SwitchableScene>>,
 }
 
-impl OverlayRenderer for RecordingOverlay {
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        _source_obstacles: &[Rect],
-        _scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>> {
+impl OverlayPresenter for RecordingOverlay {
+    fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>> {
         let mut st = self.shared.lock().unwrap();
         st.renders
-            .push(items.iter().map(|i| i.trans.clone()).collect());
+            .push(plan.items.iter().map(|i| i.trans.clone()).collect());
         Ok(Vec::new())
-    }
-
-    fn set_visible(&mut self, _visible: bool) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -113,10 +104,21 @@ fn advancing_to_new_scene_is_not_head_of_line_blocked_by_stale_slow_translation(
             .any(|b| b.combined_text.contains("最初の長いセリフ"));
         if is_slow {
             std::thread::sleep(Duration::from_millis(1500));
-            vec!["Stale slow line".to_string()]
+            Ok(TranslationOutput {
+                translation: "Stale slow line".to_string(),
+                speaker: None,
+            })
         } else {
             std::thread::sleep(Duration::from_millis(20));
-            vec!["Fast next line".to_string()]
+            let translation = if req.block.combined_text.contains("次のセリフ") {
+                "Fast next line".to_string()
+            } else {
+                format!("EN:{}", req.block.combined_text.trim())
+            };
+            Ok(TranslationOutput {
+                translation,
+                speaker: None,
+            })
         }
     });
 
@@ -139,7 +141,7 @@ fn advancing_to_new_scene_is_not_head_of_line_blocked_by_stale_slow_translation(
     );
 
     // Tick 1: Scene 1 enters OCR and submits slow (1500ms) translation request.
-    let _ = session.tick(Instant::now());
+    let _ = session.step_once(Instant::now());
     std::thread::sleep(Duration::from_millis(40));
 
     // User clicks to Scene 2 while Scene 1's slow translation is still in flight.
@@ -159,7 +161,7 @@ fn advancing_to_new_scene_is_not_head_of_line_blocked_by_stale_slow_translation(
     let switch_started = Instant::now();
     let mut scene2_rendered_at: Option<Duration> = None;
     while switch_started.elapsed() < Duration::from_millis(2000) {
-        let _ = session.tick(Instant::now());
+        let _ = session.step_once(Instant::now());
         if shared
             .lock()
             .unwrap()

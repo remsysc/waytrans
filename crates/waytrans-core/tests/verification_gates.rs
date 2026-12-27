@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
 use waytrans_core::translator::TranslatorService;
 use waytrans_core::types::{
-    CaptureTrust, Engine, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+    CaptureTrust, Engine, Frame, OcrEngine, OcrLine, OverlayPresenter, Rect, RenderPlan, Result,
     ScreenCapture,
 };
 
@@ -53,18 +53,9 @@ impl OcrEngine for CountingOcr {
 
 struct NoopOverlay;
 
-impl OverlayRenderer for NoopOverlay {
-    fn update_subtitles(
-        &mut self,
-        _items: &mut [OverlayItem],
-        _source_obstacles: &[Rect],
-        _scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>> {
+impl OverlayPresenter for NoopOverlay {
+    fn present(&mut self, _plan: RenderPlan) -> Result<Vec<Rect>> {
         Ok(Vec::new())
-    }
-
-    fn set_visible(&mut self, _visible: bool) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -143,7 +134,12 @@ fn static_frame_idle_loop_skips_redundant_ocr_and_stays_low_cpu() {
     let height = 1080u32;
     let frame = Frame::new(width, height, vec![32u8; (width * height * 3) as usize]);
     let ocr_calls = Arc::new(AtomicUsize::new(0));
-    let worker = TranslationWorker::spawn_with_fn(|_req| Vec::new());
+    let worker = TranslationWorker::spawn_with_fn(|_req| {
+        Ok(TranslationOutput {
+            translation: String::new(),
+            speaker: None,
+        })
+    });
     let config = LiveSessionConfig::new(
         "ja",
         "en",
@@ -163,14 +159,14 @@ fn static_frame_idle_loop_skips_redundant_ocr_and_stays_low_cpu() {
     );
 
     // Warm up initial frame scan
-    let _ = session.tick(Instant::now());
+    let _ = session.step_once(Instant::now());
     let calls_after_warmup = ocr_calls.load(Ordering::Relaxed);
 
     let ticks_before = read_self_cpu_ticks();
     let wall_start = Instant::now();
     let mut idle_ticks = 0usize;
     while wall_start.elapsed() < Duration::from_secs(3) {
-        let delay = session.tick(Instant::now());
+        let delay = session.step_once(Instant::now());
         idle_ticks += 1;
         std::thread::sleep(delay);
     }

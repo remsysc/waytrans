@@ -1,6 +1,19 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use serde::Deserialize;
 
-use crate::types::{DialogueBlock, OcrLine, Rect};
+use crate::context::{
+    ContextStore, Role, TurnRecord, DEFAULT_CONTEXT_BUDGET_CHARS,
+};
+use crate::layout::compute_smart_placement;
+use crate::runtime::{TranslationJob, TranslationWorker};
+use crate::scene::{ContentRev, Epoch, Fence, SlotId};
+use crate::translator::TranslatorService;
+use crate::types::{
+    DialogueBlock, MaskMode, OcrLine, OverlayItem, OverlayPresenter, Rect, RenderPlan,
+    TextBlockStyle,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingDialogue {
@@ -309,4 +322,323 @@ pub fn dialogue_to_anchored_blocks(
     });
 
     blocks
+}
+
+pub struct TextPipeSession<P> {
+    overlay: P,
+    worker: TranslationWorker,
+    translator: Option<Arc<TranslatorService>>,
+    normalizer: TextPipeNormalizer,
+    source_lang: String,
+    target_lang: String,
+    mon_w: u32,
+    mon_h: u32,
+    calibrated_box: Option<Rect>,
+    scene_gen: u64,
+    context_store: ContextStore,
+    paused: bool,
+    last_plan: Option<RenderPlan>,
+    current_blocks: Vec<(SlotId, DialogueBlock, String, Option<String>)>,
+    expected: HashSet<SlotId>,
+    collected: HashMap<SlotId, String>,
+    rendered_gen: u64,
+    any_failed: bool,
+}
+
+impl<P: OverlayPresenter> TextPipeSession<P> {
+    pub fn new(
+        overlay: P,
+        translator: Arc<TranslatorService>,
+        source_lang: impl Into<String>,
+        target_lang: impl Into<String>,
+        mon_w: u32,
+        mon_h: u32,
+        calibrated_box: Option<Rect>,
+    ) -> Self {
+        let worker = TranslationWorker::spawn(Arc::clone(&translator));
+        Self::with_worker(
+            overlay,
+            worker,
+            Some(translator),
+            source_lang,
+            target_lang,
+            mon_w,
+            mon_h,
+            calibrated_box,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_worker(
+        overlay: P,
+        worker: TranslationWorker,
+        translator: Option<Arc<TranslatorService>>,
+        source_lang: impl Into<String>,
+        target_lang: impl Into<String>,
+        mon_w: u32,
+        mon_h: u32,
+        calibrated_box: Option<Rect>,
+    ) -> Self {
+        let src = source_lang.into();
+        let require_cjk = matches!(src.to_ascii_lowercase().as_str(), "ja" | "jp" | "jpn");
+        let profile = translator
+            .as_ref()
+            .and_then(|t| t.profile.clone())
+            .unwrap_or_default();
+        Self {
+            overlay,
+            worker,
+            translator,
+            normalizer: TextPipeNormalizer::new(require_cjk),
+            source_lang: src,
+            target_lang: target_lang.into(),
+            mon_w,
+            mon_h,
+            calibrated_box,
+            scene_gen: 0,
+            context_store: ContextStore::for_profile(profile),
+            paused: false,
+            last_plan: None,
+            current_blocks: Vec::new(),
+            expected: HashSet::new(),
+            collected: HashMap::new(),
+            rendered_gen: 0,
+            any_failed: false,
+        }
+    }
+
+    pub fn context_store(&self) -> &ContextStore {
+        &self.context_store
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        if self.paused == paused {
+            return false;
+        }
+        self.paused = paused;
+        if paused {
+            self.scene_gen += 1;
+            self.worker.cancel_epoch(Epoch(self.scene_gen.saturating_sub(1)));
+            self.expected.clear();
+            self.collected.clear();
+            self.current_blocks.clear();
+            let plan = RenderPlan::hidden(self.scene_gen, (0, 0), Vec::new());
+            let _ = self.overlay.present(plan);
+        } else if let Some(plan) = self.last_plan.clone() {
+            let _ = self.overlay.present(plan);
+        } else {
+            let plan = RenderPlan::hidden(self.scene_gen, (0, 0), Vec::new());
+            let _ = self.overlay.present(plan);
+        }
+        true
+    }
+
+    pub fn ingest_raw(&mut self, raw_payload: &str) -> bool {
+        if self.paused {
+            return false;
+        }
+        let incoming = match self.normalizer.ingest(raw_payload) {
+            TextPipeEvent::Dialogue(d) => d,
+            TextPipeEvent::IgnoredDuplicate | TextPipeEvent::IgnoredNoise => return false,
+        };
+        let blocks = dialogue_to_anchored_blocks(
+            &incoming,
+            self.mon_w as i32,
+            self.mon_h as i32,
+            self.calibrated_box,
+        );
+        let has_speaker = incoming.speaker.is_some();
+        let classified: Vec<(String, Option<String>)> = blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| {
+                if has_speaker && idx == 0 {
+                    ("speaker".to_string(), None)
+                } else {
+                    ("dialogue".to_string(), incoming.speaker.clone())
+                }
+            })
+            .collect();
+        let old_gen = self.scene_gen;
+        self.scene_gen += 1;
+        self.worker.cancel_epoch(Epoch(old_gen));
+        self.expected.clear();
+        self.collected.clear();
+        self.any_failed = false;
+        self.current_blocks.clear();
+
+        let present_speakers: Vec<String> = classified
+            .iter()
+            .filter_map(|(_, speaker)| speaker.clone())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let context_pack = self.context_store.assemble(
+            &present_speakers,
+            self.scene_gen,
+            DEFAULT_CONTEXT_BUDGET_CHARS,
+        );
+        for (idx, block) in blocks.iter().enumerate() {
+            let slot_id = SlotId(idx as u64 + 1);
+            let (role_name, speaker) = classified[idx].clone();
+            let role = if role_name == "speaker" {
+                crate::vn_layout::BlockRole::Speaker
+            } else {
+                crate::vn_layout::BlockRole::Dialogue
+            };
+            let classified_blocks = blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| crate::vn_layout::ClassifiedBlock {
+                    block: b.clone(),
+                    role: if has_speaker && i == 0 {
+                        crate::vn_layout::BlockRole::Speaker
+                    } else {
+                        crate::vn_layout::BlockRole::Dialogue
+                    },
+                    speaker: if has_speaker && i == 0 {
+                        None
+                    } else {
+                        incoming.speaker.clone()
+                    },
+                })
+                .collect();
+            let fence = Fence {
+                epoch: Epoch(self.scene_gen),
+                slot_id,
+                content_rev: ContentRev(self.scene_gen),
+            };
+            self.current_blocks
+                .push((slot_id, block.clone(), role_name, speaker));
+            self.expected.insert(slot_id);
+            self.worker.submit(TranslationJob {
+                fence,
+                block: block.clone(),
+                role,
+                context_blocks: blocks.clone(),
+                classified_blocks,
+                context_pack: Some(Arc::clone(&context_pack)),
+                viewport_height: self.mon_h as i32,
+                source_lang: self.source_lang.clone(),
+                target_lang: self.target_lang.clone(),
+                proved_speaker_slot: false,
+            });
+        }
+        true
+    }
+
+    pub fn poll_render(&mut self) -> bool {
+        let epoch = Epoch(self.scene_gen);
+        for result in self.worker.drain() {
+            if result.fence.epoch != epoch || self.paused {
+                continue;
+            }
+            self.expected.remove(&result.fence.slot_id);
+            if let Some(translation) = result.translation {
+                let trimmed = translation.trim().to_string();
+                if !trimmed.is_empty() {
+                    self.collected.insert(result.fence.slot_id, trimmed);
+                } else {
+                    self.any_failed = true;
+                }
+            } else {
+                self.any_failed = true;
+            }
+        }
+        if self.paused || self.rendered_gen == self.scene_gen || self.scene_gen == 0 {
+            return false;
+        }
+        if !self.expected.is_empty() {
+            return false;
+        }
+        self.rendered_gen = self.scene_gen;
+        let mut items = Vec::with_capacity(self.current_blocks.len());
+        let mut obstacles = Vec::with_capacity(self.current_blocks.len());
+        let mut turns = Vec::new();
+        for (slot_id, block, role_name, speaker) in self.current_blocks.clone() {
+            let Some(translation) = self.collected.get(&slot_id).cloned() else {
+                continue;
+            };
+            let trimmed = translation.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
+                &block,
+                trimmed,
+                self.mon_w as i32,
+                self.mon_h as i32,
+                (0, 0),
+            );
+            obstacles.push(block.rect());
+            let style = TextBlockStyle {
+                bg_rgba: [14, 15, 22, 238],
+                bg_gradient: None,
+                fg_rgb: Some([245, 246, 250]),
+                outline_rgba: None,
+                surface_rect: Some(block.rect()),
+                ink_rect: None,
+                centered_in_surface: false,
+                busy_background: false,
+            };
+            items.push(OverlayItem {
+                bg_patch: None,
+                pos_x,
+                pos_y,
+                font_size,
+                max_width,
+                est_height,
+                actual_w: max_width,
+                trans: trimmed.to_string(),
+                src_left_mon: block.left,
+                src_w: block.width(),
+                src_top_mon: block.top,
+                src_bottom_mon: block.bottom,
+                bg_rgba: Some([14, 15, 22, 238]),
+                bg_gradient: None,
+                text_style: Some(style),
+                mask_mode: MaskMode::OpaqueFill,
+            });
+            turns.push(TurnRecord {
+                scene_gen: self.scene_gen,
+                speaker: speaker.filter(|s| !s.trim().is_empty()),
+                role: Role::from_role_str(&role_name),
+                source: block.combined_text.trim().to_string(),
+                translation: trimmed.to_string(),
+            });
+        }
+        self.context_store.observe(turns);
+        let plan = RenderPlan::visible(
+            self.scene_gen,
+            items.clone(),
+            obstacles,
+            (0, 0),
+            Vec::new(),
+        );
+        self.last_plan = Some(plan.clone());
+        let _ = self.overlay.present(plan);
+        let rendered = !items.is_empty();
+        if rendered && !self.any_failed {
+            if let Some(ref translator) = self.translator {
+                translator.save_persistent_cache();
+            }
+        }
+        rendered
+    }
+
+    pub fn dismiss(&mut self) {
+        let old_gen = self.scene_gen;
+        self.scene_gen += 1;
+        self.worker.cancel_epoch(Epoch(old_gen));
+        self.expected.clear();
+        self.collected.clear();
+        self.current_blocks.clear();
+        let plan = RenderPlan::visible(self.scene_gen, Vec::new(), Vec::new(), (0, 0), Vec::new());
+        self.last_plan = Some(plan.clone());
+        let _ = self.overlay.present(plan);
+    }
+
+    pub fn shutdown(&mut self) {
+        self.worker.signal_shutdown();
+        self.overlay.shutdown();
+    }
 }

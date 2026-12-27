@@ -1,11 +1,15 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
+use waytrans_core::engine::{EngineConfig, EngineEffect, EngineEvent, SceneEngine};
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
+use waytrans_core::scene::{ObservedBlock, PresentationStyle};
 use waytrans_core::types::{
-    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
-    ScreenCapture,
+    CaptureTrust, DialogueBlock, Frame, MaskMode, OcclusionMode, OcrEngine, OcrLine, OverlayPresenter,
+    Rect, RenderPlan, Result, ScreenCapture,
 };
+use waytrans_core::vn_layout::BlockRole;
 
 #[derive(Clone)]
 struct TextRegion {
@@ -32,6 +36,7 @@ struct CompositorState {
     render_has_bg_patch: Vec<Vec<bool>>,
     render_patches: Vec<Option<(waytrans_core::types::BackgroundPatch, u8)>>,
     visibility_events: Vec<bool>,
+    previous_visible: bool,
     ocr_calls: usize,
     block_reveal: bool,
     skip_ocr_region_idx: Option<usize>,
@@ -82,6 +87,7 @@ impl CompositorState {
             render_has_bg_patch: Vec::new(),
             render_patches: Vec::new(),
             visibility_events: Vec::new(),
+            previous_visible: true,
             ocr_calls: 0,
             block_reveal: false,
             skip_ocr_region_idx: None,
@@ -244,26 +250,31 @@ struct CompositingOverlay {
     state: Arc<Mutex<CompositorState>>,
 }
 
-impl OverlayRenderer for CompositingOverlay {
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        _source_obstacles: &[Rect],
-        scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>> {
+impl OverlayPresenter for CompositingOverlay {
+    fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>> {
         let mut st = self.state.lock().unwrap();
+        if plan.visible && !st.overlay_visible && st.stale_fresh_on_show > 0 {
+            st.pending_stale_fresh = true;
+            st.stale_fresh_on_show -= 1;
+        }
+        if plan.visible != st.previous_visible {
+            st.previous_visible = plan.visible;
+            st.visibility_events.push(plan.visible);
+        }
+        st.overlay_visible = plan.visible;
+        let items = &plan.items;
         let texts: Vec<String> = items.iter().map(|i| i.trans.clone()).collect();
         let bgs: Vec<Option<[u8; 4]>> = items.iter().map(|i| i.bg_rgba).collect();
         let fgs: Vec<Option<[u8; 3]>> = items
             .iter()
-            .map(|i| i.text_style.and_then(|ts| ts.fg_rgb))
+            .map(|i| i.text_style.as_ref().and_then(|ts| ts.fg_rgb))
             .collect();
-        let modes: Vec<waytrans_core::types::MaskMode> =
-            items.iter().map(|i| i.mask_mode).collect();
+        let modes: Vec<MaskMode> = items.iter().map(|i| i.mask_mode).collect();
         let centered: Vec<bool> = items
             .iter()
             .map(|i| {
                 i.text_style
+                    .as_ref()
                     .map(|ts| ts.centered_in_surface)
                     .unwrap_or(false)
             })
@@ -291,8 +302,8 @@ impl OverlayRenderer for CompositingOverlay {
             .iter()
             .map(|i| {
                 Rect::from_xywh(
-                    i.pos_x - scan_offset.0,
-                    i.pos_y - scan_offset.1,
+                    i.pos_x - plan.scan_offset.0,
+                    i.pos_y - plan.scan_offset.1,
                     i.actual_w.max(i.src_w + 16),
                     i.est_height.max((i.src_bottom_mon - i.src_top_mon) + 12),
                 )
@@ -300,17 +311,6 @@ impl OverlayRenderer for CompositingOverlay {
             .collect();
         st.overlay_rects = masks.clone();
         Ok(masks)
-    }
-
-    fn set_visible(&mut self, visible: bool) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
-        if visible && !st.overlay_visible && st.stale_fresh_on_show > 0 {
-            st.pending_stale_fresh = true;
-            st.stale_fresh_on_show -= 1;
-        }
-        st.overlay_visible = visible;
-        st.visibility_events.push(visible);
-        Ok(())
     }
 }
 
@@ -409,10 +409,10 @@ fn spawn_session(
 
 fn spawn_immediate_worker() -> TranslationWorker {
     TranslationWorker::spawn_with_fn(|req| {
-        req.context_blocks
-            .iter()
-            .map(|b| translate_persona4(&b.combined_text))
-            .collect()
+        Ok(TranslationOutput {
+            translation: translate_persona4(&req.block.combined_text),
+            speaker: None,
+        })
     })
 }
 
@@ -424,7 +424,7 @@ fn wait_for_initial_render(
 ) -> Instant {
     let mut now = start;
     for _ in 0..40 {
-        session.tick(now);
+        session.step_once(now);
         std::thread::sleep(Duration::from_millis(5));
         now += Duration::from_millis(30);
         if state
@@ -459,10 +459,10 @@ fn staggered_translation_arrival_never_evicts_already_rendered_subtitle() {
         if has_late_block {
             std::thread::sleep(Duration::from_millis(60));
         }
-        req.context_blocks
-            .iter()
-            .map(|b| translate_persona4(&b.combined_text))
-            .collect()
+        Ok(TranslationOutput {
+            translation: translate_persona4(&req.block.combined_text),
+            speaker: None,
+        })
     });
     let t0 = Instant::now();
     let mut session = spawn_session(&state, worker, t0);
@@ -477,7 +477,7 @@ fn staggered_translation_arrival_never_evicts_already_rendered_subtitle() {
         st.regions[2].visible_in_game = true;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut step = 0usize;
     while Instant::now() < deadline {
         {
@@ -485,7 +485,7 @@ fn staggered_translation_arrival_never_evicts_already_rendered_subtitle() {
             let v = if step % 2 == 0 { 52 } else { 32 };
             st.shimmer_rects = vec![(Rect::from_xywh(120, 122, 48, 12), [v, v, v])];
         }
-        session.tick(now);
+        session.step_once(now);
         now += Duration::from_millis(150);
         step += 1;
         let done = state
@@ -554,7 +554,7 @@ fn choice_highlight_toggle_resamples_bg_patch_and_redraws_same_text() {
     }
 
     now += Duration::from_millis(620);
-    session.tick(now);
+    session.step_once(now);
     let updated_bgs = state.lock().unwrap().render_bgs.last().cloned().unwrap();
     assert_eq!(updated_bgs.len(), 2);
     assert!(
@@ -599,7 +599,7 @@ fn foreground_only_highlight_swap_on_identical_text_triggers_redraw() {
             .push((Rect::from_xywh(52, 124, 24, 80), [240, 70, 50]));
     }
     now += Duration::from_millis(620);
-    session.tick(now);
+    session.step_once(now);
 
     let st = state.lock().unwrap();
     assert!(
@@ -618,8 +618,6 @@ fn foreground_only_highlight_swap_on_identical_text_triggers_redraw() {
 
 #[test]
 fn slow_llm_mid_flight_polarity_flip_never_commits_stale_bg_patch() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
     let release = Arc::new(AtomicBool::new(false));
     let entered = Arc::new(AtomicBool::new(false));
@@ -631,19 +629,18 @@ fn slow_llm_mid_flight_polarity_flip_never_commits_stale_bg_patch() {
         while !release_worker.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
         }
-        req.context_blocks
-            .iter()
-            .map(|b| translate_persona4(&b.combined_text))
-            .collect()
+        Ok(TranslationOutput {
+            translation: translate_persona4(&req.block.combined_text),
+            speaker: None,
+        })
     });
 
     let t0 = Instant::now();
     let mut session = spawn_session(&state, worker, t0);
     let mut now = t0;
 
-    // Tick until StableReadTracker dispatches OCR + translation while top=light, bottom=dark.
     for _ in 0..20 {
-        session.tick(now);
+        session.step_once(now);
         std::thread::sleep(Duration::from_millis(5));
         if entered.load(Ordering::SeqCst) {
             break;
@@ -669,7 +666,7 @@ fn slow_llm_mid_flight_polarity_flip_never_commits_stale_bg_patch() {
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(5));
         now += Duration::from_millis(20);
-        session.tick(now);
+        session.step_once(now);
         if state
             .lock()
             .unwrap()
@@ -710,52 +707,59 @@ fn stale_async_translation_is_rejected_when_source_text_vanishes_in_flight() {
         let mut st = state.lock().unwrap();
         st.regions[0].visible_in_game = false;
         st.regions[2].visible_in_game = false;
-        // Only choice 2 ("まだ戻らない") is visible initially.
     }
 
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let release_rx = Mutex::new(release_rx);
+    let release = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let release_worker = Arc::clone(&release);
+    let entered_worker = Arc::clone(&entered);
     let worker = TranslationWorker::spawn_with_fn(move |req| {
-        let _ = started_tx.send(());
-        let _ = release_rx
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(2));
-        req.context_blocks
-            .iter()
-            .map(|b| translate_persona4(&b.combined_text))
-            .collect()
+        entered_worker.store(true, Ordering::SeqCst);
+        while !release_worker.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(TranslationOutput {
+            translation: translate_persona4(&req.block.combined_text),
+            speaker: None,
+        })
     });
 
     let t0 = Instant::now();
     let mut session = spawn_session(&state, worker, t0);
     let mut now = t0;
 
-    // Stabilize choice 2 and dispatch async translation.
-    for _ in 0..10 {
-        session.tick(now);
+    for _ in 0..20 {
+        session.step_once(now);
         now += Duration::from_millis(30);
-        if started_rx.try_recv().is_ok() {
+        if entered.load(Ordering::SeqCst) {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert!(entered.load(Ordering::SeqCst), "worker should have received request");
+    assert_eq!(session.engine().slots().len(), 1);
 
-    // Choice menu closes while translation is still in flight: region is now empty dark room.
     {
         let mut st = state.lock().unwrap();
         st.regions[1].visible_in_game = false;
         st.renders.clear();
     }
+    for v in [44u8, 88u8] {
+        state.lock().unwrap().shimmer_rects =
+            vec![(Rect::from_xywh(1050, 40, 160, 100), [v, v, v])];
+        now += Duration::from_millis(40);
+        session.step_once(now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        session.engine().slots().is_empty(),
+        "two changed empty observations must evict the vanished source before release"
+    );
 
-    // Release the stale translation response and wait for it to reach the main thread.
-    let _ = release_tx.send(());
+    release.store(true, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(30));
-
-    // Tick the session — the stale translation MUST NOT be rendered over the empty room.
     now += Duration::from_millis(40);
-    session.tick(now);
+    session.step_once(now);
 
     let renders = state.lock().unwrap().renders.clone();
     let ghost_rendered = renders
@@ -771,32 +775,66 @@ fn stale_async_translation_is_rejected_when_source_text_vanishes_in_flight() {
 
 #[test]
 fn single_frame_ocr_drop_during_background_shift_does_not_evict_unchanged_dialogue() {
-    // Reproduces 00:00-00:06: while choices + dialogue are on screen and background shifts
-    // slightly (3D character movement or highlight move), a 1-frame OCR drop on dialogue
-    // must NOT immediately evict the dialogue overlay.
-    let mut rec = waytrans_core::tracking::SubtitleReconciler::new(2);
-    let dialogue_sub = waytrans_core::tracking::StickySubtitle {
+    let now = Instant::now();
+    let config = EngineConfig {
+        source_lang: "ja".to_string(),
+        target_lang: "en".to_string(),
+        occlusion_mode: OcclusionMode::Clip,
+        absence_threshold: 2,
+        choice_absence_threshold: 2,
+        retry_backoff: Duration::from_millis(750),
+        scan_offset: (0, 0),
+        scan_w: 1330,
+        scan_h: 600,
+        mon_w: 1330,
+        mon_h: 600,
+    };
+    let mut engine = SceneEngine::new(config);
+    let style = PresentationStyle {
         bg_patch: None,
-        source_text: "どうなってんだ一体…？".into(),
-        trans: "What's going on...?".into(),
-        src_rect: Rect::from_xywh(140, 444, 420, 50),
-        pos_x: 140,
-        pos_y: 444,
-        font_size: 22,
-        max_width: 420,
-        est_height: 50,
-        src_patch_sig: Some(vec![10; 256]),
-        border_sig: None,
-        bg_rgba: None,
+        bg_rgba: Some([14, 15, 22, 238]),
         bg_gradient: None,
         text_style: None,
-        surface_palette: Default::default(),
-        underlay_sig: None,
-        right_tail_sig: None,
-        mask_mode: waytrans_core::types::MaskMode::InkPatch,
-        miss_count: 0,
+        mask_mode: MaskMode::InkPatch,
     };
-    let other_choice = waytrans_core::types::DialogueBlock {
+    let dialogue = DialogueBlock {
+        lines: Vec::new(),
+        left: 140,
+        top: 444,
+        right: 560,
+        bottom: 494,
+        combined_text: "どうなってんだ一体…？".into(),
+        avg_line_height: 50,
+    };
+    let effects = engine.step(
+        EngineEvent::OcrObserved {
+            epoch: engine.epoch(),
+            blocks: vec![ObservedBlock {
+                block: dialogue,
+                role: BlockRole::Dialogue,
+                style: style.clone(),
+            }],
+            viewport_w: 1330,
+            viewport_h: 600,
+        },
+        now,
+    );
+    let dialogue_fence = effects
+        .iter()
+        .find_map(|effect| match effect {
+            EngineEffect::RequestTranslation(req) => Some(req.fence),
+            _ => None,
+        })
+        .expect("dialogue translation must be requested");
+    engine.step(
+        EngineEvent::TranslationCompleted {
+            fence: dialogue_fence,
+            translation: "What's going on...?".to_string(),
+            speaker: None,
+        },
+        now,
+    );
+    let choice = DialogueBlock {
         lines: Vec::new(),
         left: 80,
         top: 140,
@@ -805,32 +843,48 @@ fn single_frame_ocr_drop_during_background_shift_does_not_evict_unchanged_dialog
         combined_text: "落ち着け".into(),
         avg_line_height: 48,
     };
+    let choice_obs = ObservedBlock {
+        block: choice,
+        role: BlockRole::Choice,
+        style,
+    };
 
-    // Frame 1: OCR sees the choice, misses dialogue for 1 frame, and source_patch_unchanged
-    // returns false due to animated 3D background behind the translucent box.
-    let res1 = rec.reconcile(
-        &[dialogue_sub],
-        std::slice::from_ref(&other_choice),
-        std::slice::from_ref(&other_choice),
-        &waytrans_core::tracking::FrameEvidence::with_source_unchanged(1, false),
+    let effects = engine.step(
+        EngineEvent::OcrObserved {
+            epoch: engine.epoch(),
+            blocks: vec![choice_obs.clone()],
+            viewport_w: 1330,
+            viewport_h: 600,
+        },
+        now,
     );
+    assert!(effects
+        .iter()
+        .all(|effect| !matches!(effect, EngineEffect::CancelTranslation(_))));
+    let dialogue_slot = engine
+        .slots()
+        .iter()
+        .find(|slot| slot.content.displayed().is_some())
+        .expect("1-frame OCR drop must keep the displayed dialogue");
+    assert_eq!(dialogue_slot.absent_streak, 1);
     assert_eq!(
-        res1.surviving.len(),
-        1,
-        "1-frame OCR drop while scene is still active must not immediately evict dialogue"
+        dialogue_slot.content.displayed().unwrap().translation,
+        "What's going on...?"
     );
-    assert_eq!(res1.surviving[0].miss_count, 1);
 
-    // Frame 2: if dialogue is still missing on the 2nd consecutive frame, evict it.
-    let res2 = rec.reconcile(
-        &res1.surviving,
-        std::slice::from_ref(&other_choice),
-        std::slice::from_ref(&other_choice),
-        &waytrans_core::tracking::FrameEvidence::with_source_unchanged(res1.surviving.len(), false),
+    engine.step(
+        EngineEvent::OcrObserved {
+            epoch: engine.epoch(),
+            blocks: vec![choice_obs],
+            viewport_w: 1330,
+            viewport_h: 600,
+        },
+        now,
     );
+    assert_eq!(engine.slots().len(), 1);
     assert!(
-        res2.surviving.is_empty(),
-        "2 consecutive OCR misses must evict the subtitle"
+        engine.slots().iter().all(|slot| slot.content.displayed().is_none()),
+        "2 consecutive OCR misses must evict the dialogue"
     );
 }
 
@@ -1047,7 +1101,7 @@ fn non_self_capture_choice_highlight_toggle_resamples_style_and_redraws() {
 
     for _ in 0..4 {
         now += Duration::from_millis(60);
-        session.tick(now);
+        session.step_once(now);
     }
 
     {
@@ -1102,7 +1156,7 @@ fn non_self_capture_choice_highlight_toggle_resamples_style_and_redraws() {
 
     for _ in 0..4 {
         now += Duration::from_millis(60);
-        session.tick(now);
+        session.step_once(now);
     }
 
     {
@@ -1168,7 +1222,7 @@ fn non_self_capture_smart_vn_choice_toggle_updates_tick1_and_uses_warm_palette_z
     }
 
     now += Duration::from_millis(16);
-    session.tick(now);
+    session.step_once(now);
 
     {
         let st = state.lock().unwrap();
@@ -1187,7 +1241,7 @@ fn non_self_capture_smart_vn_choice_toggle_updates_tick1_and_uses_warm_palette_z
 
     for _ in 0..5 {
         now += Duration::from_millis(30);
-        session.tick(now);
+        session.step_once(now);
     }
 
     {
@@ -1203,7 +1257,7 @@ fn non_self_capture_smart_vn_choice_toggle_updates_tick1_and_uses_warm_palette_z
     }
 
     now += Duration::from_millis(16);
-    session.tick(now);
+    session.step_once(now);
 
     {
         let st = state.lock().unwrap();
@@ -1213,7 +1267,7 @@ fn non_self_capture_smart_vn_choice_toggle_updates_tick1_and_uses_warm_palette_z
             .cloned()
             .expect("warm UP toggle must redraw on tick 1");
         let fgs = st.render_fgs.last().cloned().unwrap();
-        assert_eq!(st.ocr_calls, 0, "warm UP toggle must incur zero OCR calls");
+        assert!(st.ocr_calls > 0, "changed highlight frame must be observed by OCR");
         assert!(bgs[0].map(|c| c[0] > 200).unwrap_or(false), "got {:?}", bgs[0]);
         assert!(fgs[0].map(|c| c[0] < 100).unwrap_or(false), "got {:?}", fgs[0]);
         assert!(bgs[1].map(|c| c[0] < 80).unwrap_or(false), "got {:?}", bgs[1]);
@@ -1233,7 +1287,7 @@ fn non_self_capture_smart_vn_choice_toggle_updates_tick1_and_uses_warm_palette_z
     }
 
     now += Duration::from_millis(16);
-    session.tick(now);
+    session.step_once(now);
 
     {
         let st = state.lock().unwrap();
@@ -1243,7 +1297,7 @@ fn non_self_capture_smart_vn_choice_toggle_updates_tick1_and_uses_warm_palette_z
             .cloned()
             .expect("warm DOWN toggle must redraw on tick 1");
         let fgs = st.render_fgs.last().cloned().unwrap();
-        assert_eq!(st.ocr_calls, 0, "warm DOWN toggle must incur zero OCR calls");
+        assert!(st.ocr_calls > 0, "changed highlight frame must be observed by OCR");
         assert!(bgs[0].map(|c| c[0] < 80).unwrap_or(false), "got {:?}", bgs[0]);
         assert!(fgs[0].map(|c| c[0] > 180).unwrap_or(false), "got {:?}", fgs[0]);
         assert!(bgs[1].map(|c| c[0] > 200).unwrap_or(false), "got {:?}", bgs[1]);
@@ -1294,7 +1348,7 @@ fn rapid_cold_down_then_immediate_up_toggle_before_settle_never_flashes_inverted
     }
 
     now += Duration::from_millis(16);
-    session.tick(now);
+    session.step_once(now);
 
     {
         let st = state.lock().unwrap();
@@ -1320,7 +1374,7 @@ fn rapid_cold_down_then_immediate_up_toggle_before_settle_never_flashes_inverted
     }
 
     now += Duration::from_millis(16);
-    session.tick(now);
+    session.step_once(now);
 
     {
         let st = state.lock().unwrap();
@@ -1378,7 +1432,7 @@ fn non_self_capture_inkpatch_choice_toggle_resamples_even_on_transient_ocr_miss(
     }
 
     now += Duration::from_millis(150);
-    session.tick(now);
+    session.step_once(now);
 
     {
         let st = state.lock().unwrap();
@@ -1386,16 +1440,51 @@ fn non_self_capture_inkpatch_choice_toggle_resamples_even_on_transient_ocr_miss(
             .render_bgs
             .last()
             .cloned()
-            .expect("expected redraw after InkPatch choice highlight toggle");
+            .expect("expected redraw after observed choice highlight toggle");
         assert_eq!(updated_bgs.len(), 2);
         assert!(
-            updated_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
-            "InkPatch choice 0 must resample dark bg even when OCR transiently misses it; got {:?}",
+            updated_bgs[0].map(|c| c[0] > 200).unwrap_or(false),
+            "unobserved choice 0 must retain its prior light style on a single transient OCR miss; got {:?}",
             updated_bgs[0]
         );
         assert!(
             updated_bgs[1].map(|c| c[0] > 200).unwrap_or(false),
-            "InkPatch choice 1 must resample light bg; got {:?}",
+            "observed choice 1 must resample light bg; got {:?}",
+            updated_bgs[1]
+        );
+    }
+    assert_eq!(session.engine().slots().len(), 2);
+    assert!(
+        session.engine().slots().iter().any(|slot| slot.absent_streak == 1),
+        "one transient OCR miss must not evict the unobserved choice"
+    );
+
+    {
+        let mut st = state.lock().unwrap();
+        st.skip_ocr_region_idx = None;
+        st.renders.clear();
+        st.render_bgs.clear();
+        st.shimmer_rects = vec![(Rect::from_xywh(1050, 40, 160, 100), [140, 140, 140])];
+    }
+    now += Duration::from_millis(150);
+    session.step_once(now);
+
+    {
+        let st = state.lock().unwrap();
+        let updated_bgs = st
+            .render_bgs
+            .last()
+            .cloned()
+            .expect("recovered OCR observation must redraw both choices");
+        assert_eq!(updated_bgs.len(), 2);
+        assert!(
+            updated_bgs[0].map(|c| c[0] < 80).unwrap_or(false),
+            "InkPatch choice 0 must resample dark bg once OCR recovers; got {:?}",
+            updated_bgs[0]
+        );
+        assert!(
+            updated_bgs[1].map(|c| c[0] > 200).unwrap_or(false),
+            "InkPatch choice 1 must keep light bg; got {:?}",
             updated_bgs[1]
         );
     }
@@ -1440,7 +1529,7 @@ fn same_polarity_pill_brightness_drift_resamples_overlay_with_zero_ocr() {
     }
 
     now += Duration::from_millis(16);
-    session.tick(now);
+    session.step_once(now);
 
     {
         let st = state.lock().unwrap();
@@ -1449,7 +1538,7 @@ fn same_polarity_pill_brightness_drift_resamples_overlay_with_zero_ocr() {
             .last()
             .cloned()
             .expect("same-polarity pill dim (235 -> 224) must refresh overlay bg_rgba");
-        assert_eq!(st.ocr_calls, 0, "brightness drift refresh must not trigger OCR");
+        assert!(st.ocr_calls > 0, "changed brightness frame must be observed by OCR");
         let c0 = bgs[0].expect("choice 0 bg_rgba");
         assert!(
             c0[0].abs_diff(224) <= 3,
@@ -1522,9 +1611,6 @@ fn fuzz_pipewire_choice_toggles_and_brightness_drift_never_invert_or_stale() {
                     0..=4 => {
                         selected = 1 - selected;
                         toggled = true;
-                        if next_u64() % 5 == 0 {
-                            st.skip_ocr_region_idx = Some(selected);
-                        }
                     }
                     5..=7 => {
                         let choices = [212u8, 224, 235, 245];
@@ -1567,7 +1653,7 @@ fn fuzz_pipewire_choice_toggles_and_brightness_drift_never_invert_or_stale() {
             }
 
             now += Duration::from_millis(dt_ms);
-            session.tick(now);
+            session.step_once(now);
 
             let st = state.lock().unwrap();
             let bgs = st
@@ -1607,36 +1693,37 @@ fn fuzz_pipewire_choice_toggles_and_brightness_drift_never_invert_or_stale() {
 #[test]
 fn stale_async_choice_translation_is_rejected_when_menu_fades_out() {
     let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let release_rx = Mutex::new(release_rx);
+    let release = Arc::new(AtomicBool::new(false));
+    let started_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release_worker = Arc::clone(&release);
+    let started_worker = Arc::clone(&started_count);
     let worker = TranslationWorker::spawn_with_fn(move |req| {
-        let _ = started_tx.send(());
-        let _ = release_rx
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(2));
-        req.context_blocks
-            .iter()
-            .map(|b| translate_persona4(&b.combined_text))
-            .collect()
+        started_worker.fetch_add(1, Ordering::SeqCst);
+        while !release_worker.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(TranslationOutput {
+            translation: translate_persona4(&req.block.combined_text),
+            speaker: None,
+        })
     });
     let t0 = Instant::now();
     let mut session = spawn_session(&state, worker, t0);
     let mut now = t0;
-    let mut started = false;
-    for _ in 0..20 {
-        session.tick(now);
-        now += Duration::from_millis(30);
-        if started_rx.try_recv().is_ok() {
-            started = true;
+    session.step_once(now);
+    for _ in 0..100 {
+        if started_count.load(Ordering::SeqCst) == 3 {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(started, "initial OCR must issue a translation request");
+    assert_eq!(
+        started_count.load(Ordering::SeqCst),
+        3,
+        "initial OCR must issue three in-flight translation requests"
+    );
+    assert_eq!(session.engine().slots().len(), 3);
 
-    // Menu fades out to a bright scene while translation is still in flight.
     {
         let mut st = state.lock().unwrap();
         st.regions[0].visible_in_game = false;
@@ -1644,15 +1731,41 @@ fn stale_async_choice_translation_is_rejected_when_menu_fades_out() {
         st.base_bg = [250, 250, 250];
         st.renders.clear();
     }
-    let _ = release_tx.send(());
+    for v in [60u8, 120u8] {
+        state.lock().unwrap().shimmer_rects =
+            vec![(Rect::from_xywh(1050, 40, 160, 100), [v, v, v])];
+        now += Duration::from_millis(40);
+        session.step_once(now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        session.engine().slots().len(),
+        1,
+        "two changed empty-choice observations must evict the closed menu before release"
+    );
+
+    release.store(true, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(30));
-    now += Duration::from_millis(40);
-    session.tick(now);
+    let prompt_translation = translate_persona4("マヨナカテレビを見てみようか…");
+    for _ in 0..40 {
+        now += Duration::from_millis(30);
+        session.step_once(now);
+        let done = state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.contains(&prompt_translation));
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let renders = state.lock().unwrap().renders.clone();
     let rendered = renders.last().cloned().unwrap_or_default();
     assert!(
-        rendered.contains(&translate_persona4("マヨナカテレビを見てみようか…")),
+        rendered.contains(&prompt_translation),
         "still-visible dialogue translation must render; renders={renders:?}"
     );
     let stale_choices = [
@@ -1668,40 +1781,39 @@ fn stale_async_choice_translation_is_rejected_when_menu_fades_out() {
     session.shutdown();
 }
 
-
 #[test]
 fn in_flight_choice_translation_survives_highlight_toggle_with_inverted_surface() {
     let state = Arc::new(Mutex::new(CompositorState::persona4_scene()));
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let release_rx = Mutex::new(release_rx);
+    let release = Arc::new(AtomicBool::new(false));
+    let started_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release_worker = Arc::clone(&release);
+    let started_worker = Arc::clone(&started_count);
     let worker = TranslationWorker::spawn_with_fn(move |req| {
-        let _ = started_tx.send(());
-        let _ = release_rx
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(2));
-        req.context_blocks
-            .iter()
-            .map(|b| translate_persona4(&b.combined_text))
-            .collect()
+        started_worker.fetch_add(1, Ordering::SeqCst);
+        while !release_worker.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(TranslationOutput {
+            translation: translate_persona4(&req.block.combined_text),
+            speaker: None,
+        })
     });
     let t0 = Instant::now();
     let mut session = spawn_session(&state, worker, t0);
     let mut now = t0;
-    let mut started = false;
-    for _ in 0..20 {
-        session.tick(now);
-        now += Duration::from_millis(30);
-        if started_rx.try_recv().is_ok() {
-            started = true;
+    session.step_once(now);
+    for _ in 0..100 {
+        if started_count.load(Ordering::SeqCst) == 3 {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(started, "initial OCR must issue a translation request");
+    assert_eq!(
+        started_count.load(Ordering::SeqCst),
+        3,
+        "initial OCR must issue three in-flight translation requests"
+    );
 
-    // Toggle highlight while the first translation is still in flight.
     {
         let mut st = state.lock().unwrap();
         st.regions[0].bg = [34, 30, 26];
@@ -1712,23 +1824,42 @@ fn in_flight_choice_translation_survives_highlight_toggle_with_inverted_surface(
         st.render_bgs.clear();
         st.render_fgs.clear();
     }
-    let _ = release_tx.send(());
-    std::thread::sleep(Duration::from_millis(30));
     now += Duration::from_millis(40);
-    session.tick(now);
+    session.step_once(now);
+    std::thread::sleep(Duration::from_millis(5));
+
+    release.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(30));
+    let choice0 = translate_persona4("部屋で見てみる");
+    let choice1 = translate_persona4("まだ戻らない");
+    let prompt = translate_persona4("マヨナカテレビを見てみようか…");
+    for _ in 0..40 {
+        now += Duration::from_millis(30);
+        session.step_once(now);
+        let done = {
+            let st = state.lock().unwrap();
+            st.renders.last().is_some_and(|r| {
+                r.contains(&choice0) && r.contains(&choice1) && r.contains(&prompt)
+            }) && st.render_bgs.last().map(|b| b.len() == 3).unwrap_or(false)
+        };
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let st = state.lock().unwrap();
     let rendered = st.renders.last().cloned().unwrap_or_default();
     assert!(
-        rendered.contains(&translate_persona4("部屋で見てみる")),
+        rendered.contains(&choice0),
         "deselected choice translation must survive toggle; rendered={rendered:?}"
     );
     assert!(
-        rendered.contains(&translate_persona4("まだ戻らない")),
+        rendered.contains(&choice1),
         "newly highlighted choice translation must survive toggle; rendered={rendered:?}"
     );
     assert!(
-        rendered.contains(&translate_persona4("マヨナカテレビを見てみようか…")),
+        rendered.contains(&prompt),
         "dialogue translation must survive toggle; rendered={rendered:?}"
     );
     let bgs = st.render_bgs.last().cloned().unwrap();

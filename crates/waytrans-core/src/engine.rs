@@ -1,0 +1,1233 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::identity::{
+    classify_observation, is_same_source_text, normalize_source_text, ObservationRelation,
+};
+use crate::layout::compute_smart_placement;
+use crate::scene::{
+    ContentRev, Displayed, Epoch, Fence, GroupId, ObservedBlock, PendingTranslation,
+    PlacedSlotGeometry, PresentationStyle, SceneSlot, SlotContent, SlotId, SourceIdentity,
+};
+use crate::types::{
+    boxes_overlap, DialogueBlock, MaskMode, OcclusionMode, OverlayItem, Rect, RenderPlan,
+};
+use crate::vn_layout::{BlockRole, ClassifiedBlock};
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub source_lang: String,
+    pub target_lang: String,
+    pub occlusion_mode: OcclusionMode,
+    pub absence_threshold: u32,
+    pub choice_absence_threshold: u32,
+    pub retry_backoff: Duration,
+    pub scan_offset: (i32, i32),
+    pub scan_w: u32,
+    pub scan_h: u32,
+    pub mon_w: u32,
+    pub mon_h: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlotTranslationRequest {
+    pub fence: Fence,
+    pub group_id: Option<GroupId>,
+    pub block: DialogueBlock,
+    pub role: BlockRole,
+    pub context_blocks: Vec<DialogueBlock>,
+    pub classified_blocks: Vec<ClassifiedBlock>,
+    pub viewport_height: i32,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    OcrObserved {
+        epoch: Epoch,
+        blocks: Vec<ObservedBlock>,
+        viewport_w: i32,
+        viewport_h: i32,
+    },
+    TranslationCompleted {
+        fence: Fence,
+        translation: String,
+        speaker: Option<String>,
+    },
+    TranslationFailed {
+        fence: Fence,
+        reason: String,
+    },
+    WindowMoved {
+        scan_offset: (i32, i32),
+        mon_w: u32,
+        mon_h: u32,
+    },
+    WindowResized {
+        scan_offset: (i32, i32),
+        scan_w: u32,
+        scan_h: u32,
+        mon_w: u32,
+        mon_h: u32,
+    },
+    OcclusionChanged {
+        occluding_rects: Vec<Rect>,
+        target_focused: bool,
+    },
+    PausedChanged {
+        paused: bool,
+    },
+    Tick,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineEffect {
+    RequestTranslation(SlotTranslationRequest),
+    CancelTranslation(Fence),
+    CancelEpoch(Epoch),
+    Present(RenderPlan),
+    RecordTurn {
+        speaker: Option<String>,
+        source: String,
+        translation: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneEngine {
+    config: EngineConfig,
+    epoch: Epoch,
+    next_slot_id: u64,
+    next_group_id: u64,
+    next_content_rev: u64,
+    slots: Vec<SceneSlot>,
+    paused: bool,
+    occluding_rects: Vec<Rect>,
+    target_focused: bool,
+    last_plan: Option<RenderPlan>,
+    last_observed: Vec<ObservedBlock>,
+    last_observed_blocks: Vec<DialogueBlock>,
+    last_classified_blocks: Vec<ClassifiedBlock>,
+    last_viewport_h: i32,
+}
+
+impl SceneEngine {
+    pub fn new(config: EngineConfig) -> Self {
+        let last_viewport_h = config.scan_h as i32;
+        let initial_plan = RenderPlan::visible(
+            1,
+            Vec::new(),
+            Vec::new(),
+            config.scan_offset,
+            Vec::new(),
+        );
+        Self {
+            config,
+            epoch: Epoch(1),
+            next_slot_id: 1,
+            next_group_id: 1,
+            next_content_rev: 1,
+            slots: Vec::new(),
+            paused: false,
+            occluding_rects: Vec::new(),
+            target_focused: true,
+            last_plan: Some(initial_plan),
+            last_observed: Vec::new(),
+            last_observed_blocks: Vec::new(),
+            last_classified_blocks: Vec::new(),
+            last_viewport_h,
+        }
+    }
+
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    pub fn slots(&self) -> &[SceneSlot] {
+        &self.slots
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn step(&mut self, event: EngineEvent, now: Instant) -> Vec<EngineEffect> {
+        let mut effects = Vec::new();
+        match event {
+            EngineEvent::OcrObserved {
+                epoch,
+                blocks,
+                viewport_w: _,
+                viewport_h,
+            } => {
+                if epoch < self.epoch {
+                    return effects;
+                }
+                if epoch > self.epoch {
+                    self.epoch = epoch;
+                }
+                self.last_viewport_h = viewport_h;
+                self.handle_observation(blocks, now, &mut effects);
+            }
+            EngineEvent::TranslationCompleted {
+                fence,
+                translation,
+                speaker,
+            } => {
+                self.handle_translation_completed(fence, translation, speaker, now, &mut effects);
+            }
+            EngineEvent::TranslationFailed { fence, reason: _ } => {
+                let retry_at = now + self.config.retry_backoff;
+                if let Some(idx) = self.find_pending_index(fence) {
+                    let _ = self.slots[idx].content.fail_replace(fence, retry_at);
+                }
+            }
+            EngineEvent::WindowMoved {
+                scan_offset,
+                mon_w,
+                mon_h,
+            } => {
+                let (dx, dy) = (
+                    scan_offset.0 - self.config.scan_offset.0,
+                    scan_offset.1 - self.config.scan_offset.1,
+                );
+                self.config.scan_offset = scan_offset;
+                self.config.mon_w = mon_w;
+                self.config.mon_h = mon_h;
+                if dx != 0 || dy != 0 {
+                    for slot in &mut self.slots {
+                        if let Some(displayed) = displayed_mut(&mut slot.content) {
+                            displayed.placed.pos_x += dx;
+                            displayed.placed.pos_y += dy;
+                        }
+                    }
+                }
+            }
+            EngineEvent::WindowResized {
+                scan_offset,
+                scan_w,
+                scan_h,
+                mon_w,
+                mon_h,
+            } => {
+                let old_epoch = self.epoch;
+                self.config.scan_offset = scan_offset;
+                self.config.scan_w = scan_w;
+                self.config.scan_h = scan_h;
+                self.config.mon_w = mon_w;
+                self.config.mon_h = mon_h;
+                self.epoch = Epoch(self.epoch.0.wrapping_add(1));
+                self.slots.clear();
+                self.last_observed.clear();
+                self.last_observed_blocks.clear();
+                self.last_classified_blocks.clear();
+                self.last_viewport_h = scan_h as i32;
+                effects.push(EngineEffect::CancelEpoch(old_epoch));
+            }
+            EngineEvent::OcclusionChanged {
+                occluding_rects,
+                target_focused,
+            } => {
+                self.occluding_rects = occluding_rects;
+                self.target_focused = target_focused;
+            }
+            EngineEvent::PausedChanged { paused } => {
+                self.paused = paused;
+            }
+            EngineEvent::Tick => {
+                self.handle_tick(now, &mut effects);
+            }
+        }
+        self.present_if_changed(&mut effects);
+        effects
+    }
+
+    fn alloc_rev(&mut self) -> ContentRev {
+        let rev = ContentRev(self.next_content_rev);
+        self.next_content_rev = self.next_content_rev.wrapping_add(1);
+        rev
+    }
+
+    fn handle_observation(
+        &mut self,
+        blocks: Vec<ObservedBlock>,
+        now: Instant,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        self.last_observed = blocks.clone();
+        self.last_observed_blocks = blocks.iter().map(|o| o.block.clone()).collect();
+        self.last_classified_blocks = build_classified(&blocks);
+
+        let choice_count = blocks
+            .iter()
+            .filter(|o| o.role == BlockRole::Choice)
+            .count();
+        let choice_group = if choice_count >= 2 {
+            let existing = self
+                .slots
+                .iter()
+                .filter(|s| {
+                    s.role == BlockRole::Choice
+                        && s.group_id.is_some()
+                        && blocks.iter().any(|o| {
+                            boxes_overlap(s.rect, o.block.rect(), 24)
+                        })
+                })
+                .filter_map(|s| s.group_id)
+                .next();
+            Some(existing.unwrap_or_else(|| {
+                let group = GroupId(self.next_group_id);
+                self.next_group_id = self.next_group_id.wrapping_add(1);
+                group
+            }))
+        } else {
+            None
+        };
+
+        let mut seen: HashSet<SlotId> = HashSet::new();
+        for obs in &blocks {
+            let relation = classify_observation(obs, &self.slots);
+            match relation {
+                ObservationRelation::Same(id) => {
+                    if let Some(idx) = self.slots.iter().position(|s| s.id == id) {
+                        let rect = obs.block.rect();
+                        let slot = &mut self.slots[idx];
+                        slot.rect = rect;
+                        slot.role = obs.role;
+                        slot.last_seen_at = now;
+                        slot.absent_streak = 0;
+                        if obs.role == BlockRole::Choice {
+                            if let Some(group) = choice_group {
+                                slot.group_id = Some(group);
+                            }
+                        } else {
+                            slot.group_id = None;
+                        }
+                        update_source_rect(&mut slot.content, rect);
+                        let _ = slot.content.update_style(obs.style.clone());
+                        seen.insert(id);
+                    }
+                }
+                ObservationRelation::FragmentOf(id) => {
+                    if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+                        slot.last_seen_at = now;
+                        slot.absent_streak = 0;
+                        seen.insert(id);
+                    }
+                }
+                ObservationRelation::Extends(id) | ObservationRelation::Replaces(id) => {
+                    if let Some(idx) = self.slots.iter().position(|s| s.id == id) {
+                        let slot = &mut self.slots[idx];
+                        if obs.role == BlockRole::Choice {
+                            if let Some(group) = choice_group {
+                                slot.group_id = Some(group);
+                            }
+                        } else {
+                            slot.group_id = None;
+                        }
+                        self.request_translation_for_slot(idx, obs, now, effects);
+                        seen.insert(id);
+                    }
+                }
+                ObservationRelation::Unrelated => {
+                    let id = SlotId(self.next_slot_id);
+                    self.next_slot_id = self.next_slot_id.wrapping_add(1);
+                    let group_id = if obs.role == BlockRole::Choice {
+                        choice_group
+                    } else {
+                        None
+                    };
+                    self.slots.push(SceneSlot {
+                        id,
+                        group_id,
+                        role: obs.role,
+                        rect: obs.block.rect(),
+                        content: SlotContent::Empty { pending: None },
+                        absent_streak: 0,
+                        last_seen_at: now,
+                    });
+                    let idx = self.slots.len() - 1;
+                    self.request_translation_for_slot(idx, obs, now, effects);
+                    seen.insert(id);
+                }
+            }
+        }
+
+        let occluded: Vec<bool> = self
+            .slots
+            .iter()
+            .map(|slot| self.is_slot_occluded(slot.rect))
+            .collect();
+        let active_groups: HashSet<GroupId> = self
+            .slots
+            .iter()
+            .filter(|slot| seen.contains(&slot.id))
+            .filter_map(|slot| slot.group_id)
+            .collect();
+        let mut evict: HashSet<SlotId> = HashSet::new();
+        for (slot, &is_occluded) in self.slots.iter_mut().zip(occluded.iter()) {
+            if seen.contains(&slot.id) {
+                slot.absent_streak = 0;
+                continue;
+            }
+            if let Some(group) = slot.group_id {
+                if active_groups.contains(&group) {
+                    slot.absent_streak = 0;
+                    continue;
+                }
+            }
+            if is_occluded {
+                continue;
+            }
+            let threshold = if slot.group_id.is_some() {
+                self.config.choice_absence_threshold.max(1)
+            } else {
+                self.config.absence_threshold.max(1)
+            };
+            slot.absent_streak = slot.absent_streak.saturating_add(1);
+            if slot.absent_streak >= threshold {
+                evict.insert(slot.id);
+            }
+        }
+        let group_ids: HashSet<GroupId> = self
+            .slots
+            .iter()
+            .filter_map(|s| s.group_id)
+            .collect();
+        for group in group_ids {
+            if active_groups.contains(&group) {
+                continue;
+            }
+            let all_due = self
+                .slots
+                .iter()
+                .zip(occluded.iter())
+                .filter(|(s, _)| s.group_id == Some(group))
+                .all(|(s, &is_occluded)| !is_occluded && evict.contains(&s.id));
+            if all_due {
+                for s in self.slots.iter().filter(|s| s.group_id == Some(group)) {
+                    evict.insert(s.id);
+                }
+            } else {
+                for s in self.slots.iter().filter(|s| s.group_id == Some(group)) {
+                    evict.remove(&s.id);
+                }
+            }
+        }
+        if !evict.is_empty() {
+            for slot in self.slots.iter().filter(|s| evict.contains(&s.id)) {
+                if let Some(pending) = slot.content.pending() {
+                    effects.push(EngineEffect::CancelTranslation(pending.fence));
+                }
+            }
+            self.slots.retain(|s| !evict.contains(&s.id));
+        }
+    }
+
+    fn is_slot_occluded(&self, rect: Rect) -> bool {
+        if self.config.occlusion_mode == OcclusionMode::Off || self.occluding_rects.is_empty() {
+            return false;
+        }
+        let (dx, dy) = self.config.scan_offset;
+        self.occluding_rects
+            .iter()
+            .any(|occ| boxes_overlap(rect, occ.translated(-dx, -dy), 0))
+    }
+
+    fn request_translation_for_slot(
+        &mut self,
+        idx: usize,
+        obs: &ObservedBlock,
+        now: Instant,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if let Some(pending) = self.slots[idx].content.pending() {
+            if is_same_source_text(&pending.source.raw_text, &obs.block.combined_text, 0.85) {
+                let slot = &mut self.slots[idx];
+                slot.role = obs.role;
+                slot.rect = obs.block.rect();
+                slot.absent_streak = 0;
+                slot.last_seen_at = now;
+                let _ = slot.content.update_style(obs.style.clone());
+                return;
+            }
+        }
+        let rev = self.alloc_rev();
+        let slot_id = self.slots[idx].id;
+        let fence = Fence {
+            epoch: self.epoch,
+            slot_id,
+            content_rev: rev,
+        };
+        let pending = PendingTranslation {
+            fence,
+            source: Arc::new(source_identity(obs)),
+            style: obs.style.clone(),
+            requested_at: now,
+        };
+        let superseded = {
+            let slot = &mut self.slots[idx];
+            slot.role = obs.role;
+            slot.rect = obs.block.rect();
+            slot.absent_streak = 0;
+            slot.last_seen_at = now;
+            slot.content.begin_replace(pending)
+        };
+        if let Some(old_fence) = superseded {
+            effects.push(EngineEffect::CancelTranslation(old_fence));
+        }
+        let group_id = self.slots[idx].group_id;
+        let context_blocks = if self.last_observed_blocks.is_empty() {
+            vec![obs.block.clone()]
+        } else {
+            self.last_observed_blocks.clone()
+        };
+        let classified_blocks = if self.last_classified_blocks.is_empty() {
+            build_classified(std::slice::from_ref(obs))
+        } else {
+            self.last_classified_blocks.clone()
+        };
+        effects.push(EngineEffect::RequestTranslation(SlotTranslationRequest {
+            fence,
+            group_id,
+            block: obs.block.clone(),
+            role: obs.role,
+            context_blocks,
+            classified_blocks,
+            viewport_height: self.last_viewport_h,
+        }));
+    }
+
+    fn find_pending_index(&self, fence: Fence) -> Option<usize> {
+        if fence.epoch != self.epoch {
+            return None;
+        }
+        self.slots.iter().position(|s| {
+            s.content
+                .pending()
+                .map(|p| p.fence == fence)
+                .unwrap_or(false)
+        })
+    }
+
+    fn handle_translation_completed(
+        &mut self,
+        fence: Fence,
+        translation: String,
+        speaker: Option<String>,
+        now: Instant,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        let Some(idx) = self.find_pending_index(fence) else {
+            return;
+        };
+        let trimmed = translation.trim().to_string();
+        if trimmed.is_empty() {
+            let retry_at = now + self.config.retry_backoff;
+            let _ = self.slots[idx].content.fail_replace(fence, retry_at);
+            return;
+        }
+        let pending_source = self.slots[idx]
+            .content
+            .pending()
+            .map(|p| Arc::clone(&p.source));
+        let Some(source) = pending_source else {
+            return;
+        };
+        let block = self
+            .last_observed
+            .iter()
+            .find(|o| o.block.combined_text == source.raw_text && boxes_overlap(o.block.rect(), source.rect, 16))
+            .map(|o| o.block.clone())
+            .unwrap_or_else(|| block_from_source(&source));
+        let (pos_x, pos_y, font_size, max_width, est_height) = compute_smart_placement(
+            &block,
+            &trimmed,
+            self.config.mon_w as i32,
+            self.config.mon_h as i32,
+            self.config.scan_offset,
+        );
+        let placed = PlacedSlotGeometry {
+            pos_x,
+            pos_y,
+            font_size,
+            max_width,
+            est_height,
+        };
+        if self.slots[idx]
+            .content
+            .finish_replace(fence, trimmed.clone(), placed)
+        {
+            effects.push(EngineEffect::RecordTurn {
+                speaker,
+                source: source.raw_text.trim().to_string(),
+                translation: trimmed,
+            });
+        }
+    }
+
+    fn handle_tick(&mut self, now: Instant, effects: &mut Vec<EngineEffect>) {
+        let due: Vec<(usize, Arc<SourceIdentity>)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| match &slot.content {
+                SlotContent::Failed { source, retry_at } if now >= *retry_at => {
+                    Some((idx, Arc::clone(source)))
+                }
+                _ => None,
+            })
+            .collect();
+        for (idx, source) in due {
+            let role = self.slots[idx].role;
+            let obs = self
+                .last_observed
+                .iter()
+                .find(|o| {
+                    o.block.combined_text == source.raw_text
+                        && boxes_overlap(o.block.rect(), source.rect, 16)
+                })
+                .cloned()
+                .unwrap_or_else(|| ObservedBlock {
+                    block: block_from_source(&source),
+                    role,
+                    style: default_style_for_role(role),
+                });
+            self.request_translation_for_slot(idx, &obs, now, effects);
+        }
+    }
+
+    fn present_if_changed(&mut self, effects: &mut Vec<EngineEffect>) {
+        let plan = self.build_plan();
+        if self.last_plan.as_ref() != Some(&plan) {
+            self.last_plan = Some(plan.clone());
+            effects.push(EngineEffect::Present(plan));
+        }
+    }
+
+    fn build_plan(&self) -> RenderPlan {
+        let hide_for_occlusion = self.config.occlusion_mode == OcclusionMode::Hide
+            && (!self.target_focused || !self.occluding_rects.is_empty());
+        let visible = !self.paused && !hide_for_occlusion;
+        let (dx, dy) = self.config.scan_offset;
+        let mut items = Vec::new();
+        let mut source_obstacles = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            source_obstacles.push(Rect::from_xywh(
+                dx + slot.rect.left,
+                dy + slot.rect.top,
+                slot.rect.width(),
+                slot.rect.height(),
+            ));
+            if let Some(displayed) = slot.content.displayed() {
+                let source = &displayed.source;
+                let style = &displayed.style;
+                let placed = displayed.placed;
+                items.push(OverlayItem {
+                    bg_patch: style
+                        .bg_patch
+                        .as_ref()
+                        .map(|patch| Arc::new(patch.translated(dx, dy))),
+                    pos_x: placed.pos_x,
+                    pos_y: placed.pos_y,
+                    font_size: placed.font_size,
+                    max_width: placed.max_width,
+                    est_height: placed.est_height,
+                    actual_w: placed.max_width,
+                    trans: displayed.translation.clone(),
+                    src_left_mon: dx + source.rect.left,
+                    src_w: source.rect.width(),
+                    src_top_mon: dy + source.rect.top,
+                    src_bottom_mon: dy + source.rect.bottom,
+                    bg_rgba: style.bg_rgba,
+                    bg_gradient: style.bg_gradient,
+                    text_style: style
+                        .text_style
+                        .map(|style| style.translated(dx, dy)),
+                    mask_mode: style.mask_mode,
+                });
+            }
+        }
+        let occluding_rects = if self.config.occlusion_mode == OcclusionMode::Off {
+            Vec::new()
+        } else {
+            self.occluding_rects.clone()
+        };
+        RenderPlan {
+            epoch: self.epoch.0,
+            visible,
+            items,
+            source_obstacles,
+            scan_offset: self.config.scan_offset,
+            occluding_rects,
+        }
+    }
+}
+
+fn displayed_mut(content: &mut SlotContent) -> Option<&mut Displayed> {
+    match content {
+        SlotContent::Stable(displayed) => Some(displayed),
+        SlotContent::Replacing { displayed, .. } => Some(displayed),
+        _ => None,
+    }
+}
+
+fn update_source_rect(content: &mut SlotContent, rect: Rect) {
+    match content {
+        SlotContent::Stable(displayed) => {
+            Arc::make_mut(&mut displayed.source).rect = rect;
+        }
+        SlotContent::Replacing {
+            displayed,
+            incoming,
+        } => {
+            Arc::make_mut(&mut displayed.source).rect = rect;
+            Arc::make_mut(&mut incoming.source).rect = rect;
+        }
+        SlotContent::Empty {
+            pending: Some(pending),
+        } => {
+            Arc::make_mut(&mut pending.source).rect = rect;
+        }
+        SlotContent::Failed { source, .. } => {
+            Arc::make_mut(source).rect = rect;
+        }
+        SlotContent::Empty { pending: None } => {}
+    }
+}
+
+fn source_identity(obs: &ObservedBlock) -> SourceIdentity {
+    let raw_text = obs.block.combined_text.clone();
+    SourceIdentity {
+        normalized_text: normalize_source_text(&raw_text),
+        raw_text,
+        rect: obs.block.rect(),
+        role: obs.role,
+    }
+}
+
+fn block_from_source(source: &SourceIdentity) -> DialogueBlock {
+    DialogueBlock {
+        lines: Vec::new(),
+        left: source.rect.left,
+        top: source.rect.top,
+        right: source.rect.right,
+        bottom: source.rect.bottom,
+        combined_text: source.raw_text.clone(),
+        avg_line_height: source.rect.height().max(12),
+    }
+}
+
+fn default_style_for_role(role: BlockRole) -> PresentationStyle {
+    PresentationStyle {
+        bg_rgba: Some([14, 15, 22, 238]),
+        mask_mode: MaskMode::from_role(role.as_str()),
+        ..Default::default()
+    }
+}
+
+fn build_classified(blocks: &[ObservedBlock]) -> Vec<ClassifiedBlock> {
+    let speaker = blocks
+        .iter()
+        .find(|o| o.role == BlockRole::Speaker)
+        .map(|o| o.block.combined_text.trim().to_string())
+        .filter(|s| !s.is_empty());
+    blocks
+        .iter()
+        .map(|o| ClassifiedBlock {
+            block: o.block.clone(),
+            role: o.role,
+            speaker: if o.role == BlockRole::Speaker {
+                None
+            } else {
+                speaker.clone()
+            },
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::OcrLine;
+
+    fn config() -> EngineConfig {
+        EngineConfig {
+            source_lang: "ja".to_string(),
+            target_lang: "en".to_string(),
+            occlusion_mode: OcclusionMode::Clip,
+            absence_threshold: 2,
+            choice_absence_threshold: 2,
+            retry_backoff: Duration::from_millis(750),
+            scan_offset: (10, 20),
+            scan_w: 800,
+            scan_h: 600,
+            mon_w: 1920,
+            mon_h: 1080,
+        }
+    }
+
+    fn block(text: &str, left: i32, top: i32, w: i32, h: i32) -> DialogueBlock {
+        DialogueBlock {
+            lines: vec![OcrLine {
+                text: text.to_string(),
+                left,
+                top,
+                width: w,
+                height: h,
+                conf: 95.0,
+            }],
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+            combined_text: text.to_string(),
+            avg_line_height: h,
+        }
+    }
+
+    fn style(tag: u8) -> PresentationStyle {
+        PresentationStyle {
+            bg_patch: None,
+            bg_rgba: Some([tag, tag, tag, 238]),
+            bg_gradient: None,
+            text_style: None,
+            mask_mode: MaskMode::InkPatch,
+        }
+    }
+
+    fn observed(text: &str, rect: (i32, i32, i32, i32), role: BlockRole) -> ObservedBlock {
+        ObservedBlock {
+            block: block(text, rect.0, rect.1, rect.2, rect.3),
+            role,
+            style: style(10),
+        }
+    }
+
+    fn ocr_event(engine: &SceneEngine, blocks: Vec<ObservedBlock>) -> EngineEvent {
+        EngineEvent::OcrObserved {
+            epoch: engine.epoch(),
+            blocks,
+            viewport_w: 800,
+            viewport_h: 600,
+        }
+    }
+
+    fn requests(effects: &[EngineEffect]) -> Vec<&SlotTranslationRequest> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                EngineEffect::RequestTranslation(req) => Some(req),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn presents(effects: &[EngineEffect]) -> Vec<&RenderPlan> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                EngineEffect::Present(plan) => Some(plan),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn dispatch_new_slot(
+        engine: &mut SceneEngine,
+        text: &str,
+        rect: (i32, i32, i32, i32),
+        now: Instant,
+    ) -> Fence {
+        let effects = engine.step(
+            ocr_event(engine, vec![observed(text, rect, BlockRole::Dialogue)]),
+            now,
+        );
+        let reqs = requests(&effects);
+        assert_eq!(reqs.len(), 1);
+        reqs[0].fence
+    }
+
+    fn complete(
+        engine: &mut SceneEngine,
+        fence: Fence,
+        translation: &str,
+        now: Instant,
+    ) -> Vec<EngineEffect> {
+        engine.step(
+            EngineEvent::TranslationCompleted {
+                fence,
+                translation: translation.to_string(),
+                speaker: None,
+            },
+            now,
+        )
+    }
+
+    #[test]
+    fn replace_keeps_displayed_until_new_translation_arrives() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let fence_a = dispatch_new_slot(&mut engine, "古い台詞です", (100, 400, 400, 80), now);
+        complete(&mut engine, fence_a, "Old line", now);
+
+        let effects = engine.step(
+            ocr_event(
+                &engine,
+                vec![observed(
+                    "完全に新しい台詞",
+                    (100, 400, 400, 80),
+                    BlockRole::Dialogue,
+                )],
+            ),
+            now,
+        );
+        let reqs = requests(&effects);
+        assert_eq!(reqs.len(), 1);
+        let fence_b = reqs[0].fence;
+        assert_ne!(fence_a, fence_b);
+        let present = presents(&effects);
+        assert!(present.is_empty());
+        assert_eq!(engine.slots()[0].content.displayed().unwrap().translation, "Old line");
+
+        let cancels: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                EngineEffect::CancelTranslation(f) => Some(*f),
+                _ => None,
+            })
+            .collect();
+        assert!(cancels.is_empty());
+
+        let effects = complete(&mut engine, fence_b, "New line", now);
+        let present = presents(&effects);
+        assert_eq!(present.len(), 1);
+        assert_eq!(present[0].items.len(), 1);
+        assert_eq!(present[0].items[0].trans, "New line");
+
+        let stale = complete(&mut engine, fence_a, "Stale", now);
+        assert!(presents(&stale).is_empty());
+    }
+
+    #[test]
+    fn replacing_same_slot_cancels_only_that_slots_fence() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let fence_a = dispatch_new_slot(&mut engine, "一つ目の台詞", (100, 100, 300, 60), now);
+        let fence_b = dispatch_new_slot(&mut engine, "二つ目の台詞", (100, 300, 300, 60), now);
+        assert_ne!(fence_a.slot_id, fence_b.slot_id);
+
+        let effects = engine.step(
+            ocr_event(
+                &engine,
+                vec![
+                    observed("別の台詞に変わる", (100, 100, 300, 60), BlockRole::Dialogue),
+                    observed("二つ目の台詞", (100, 300, 300, 60), BlockRole::Dialogue),
+                ],
+            ),
+            now,
+        );
+        let cancels: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                EngineEffect::CancelTranslation(f) => Some(*f),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cancels, vec![fence_a]);
+        let reqs = requests(&effects);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].fence.slot_id, fence_a.slot_id);
+        assert!(engine
+            .slots()
+            .iter()
+            .any(|s| s.content.pending().map(|p| p.fence) == Some(fence_b)));
+    }
+
+    #[test]
+    fn fragment_observation_never_replaces_or_spawns() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let fence = dispatch_new_slot(
+            &mut engine,
+            "これはとても長い台詞です",
+            (100, 400, 500, 80),
+            now,
+        );
+        complete(&mut engine, fence, "This is a long line", now);
+        let effects = engine.step(
+            ocr_event(
+                &engine,
+                vec![observed(
+                    "これはとても",
+                    (100, 400, 180, 80),
+                    BlockRole::Dialogue,
+                )],
+            ),
+            now,
+        );
+        assert!(requests(&effects).is_empty());
+        assert!(engine.slots().len() == 1);
+        let slot = &engine.slots()[0];
+        assert!(matches!(slot.content, SlotContent::Stable(_)));
+        assert_eq!(
+            slot.content.displayed().unwrap().translation,
+            "This is a long line"
+        );
+    }
+
+    #[test]
+    fn same_observation_updates_style_without_retranslating() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let fence = dispatch_new_slot(&mut engine, "同じ台詞です", (100, 400, 300, 60), now);
+        complete(&mut engine, fence, "Same line", now);
+
+        let mut obs = observed("同じ台詞です", (100, 400, 300, 60), BlockRole::Dialogue);
+        obs.style = style(200);
+        let effects = engine.step(ocr_event(&engine, vec![obs]), now);
+        assert!(requests(&effects).is_empty());
+        let present = presents(&effects);
+        assert_eq!(present.len(), 1);
+        assert_eq!(present[0].items[0].bg_rgba, Some([200, 200, 200, 238]));
+        assert_eq!(present[0].items[0].trans, "Same line");
+    }
+
+    #[test]
+    fn choice_group_groups_and_evicts_atomically() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let effects = engine.step(
+            ocr_event(
+                &engine,
+                vec![
+                    observed("選択肢一", (100, 400, 200, 40), BlockRole::Choice),
+                    observed("選択肢二", (100, 460, 200, 40), BlockRole::Choice),
+                ],
+            ),
+            now,
+        );
+        let reqs = requests(&effects);
+        assert_eq!(reqs.len(), 2);
+        let g1 = reqs[0].group_id;
+        let g2 = reqs[1].group_id;
+        assert!(g1.is_some());
+        assert_eq!(g1, g2);
+        complete(&mut engine, reqs[0].fence, "Choice one", now);
+        complete(&mut engine, reqs[1].fence, "Choice two", now);
+        assert_eq!(engine.slots().len(), 2);
+
+        let effects = engine.step(ocr_event(&engine, vec![]), now);
+        assert_eq!(engine.slots().len(), 2);
+        assert!(presents(&effects).is_empty());
+
+        let effects = engine.step(ocr_event(&engine, vec![]), now);
+        let present = presents(&effects);
+        assert_eq!(present.len(), 1);
+        assert!(present[0].items.is_empty());
+        assert!(engine.slots().is_empty());
+    }
+
+    #[test]
+    fn absence_skips_occluded_slots() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let fence = dispatch_new_slot(&mut engine, "隠れた台詞です", (100, 400, 300, 60), now);
+        complete(&mut engine, fence, "Hidden line", now);
+
+        let occlusion = Rect::from_xywh(110, 420, 200, 100);
+        engine.step(
+            EngineEvent::OcclusionChanged {
+                occluding_rects: vec![occlusion],
+                target_focused: true,
+            },
+            now,
+        );
+        for _ in 0..5 {
+            engine.step(ocr_event(&engine, vec![]), now);
+        }
+        assert_eq!(engine.slots().len(), 1);
+        assert!(engine.slots()[0].absent_streak == 0);
+
+        engine.step(
+            EngineEvent::OcclusionChanged {
+                occluding_rects: vec![],
+                target_focused: true,
+            },
+            now,
+        );
+        engine.step(ocr_event(&engine, vec![]), now);
+        assert_eq!(engine.slots().len(), 1);
+        engine.step(ocr_event(&engine, vec![]), now);
+        assert!(engine.slots().is_empty());
+    }
+
+    #[test]
+    fn window_moved_repositions_in_one_plan_without_requests() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let fence = dispatch_new_slot(&mut engine, "動く台詞です", (100, 400, 300, 60), now);
+        complete(&mut engine, fence, "Moved line", now);
+        let before_pos = engine.slots()[0].content.displayed().unwrap().placed.pos_x;
+
+        let effects = engine.step(
+            EngineEvent::WindowMoved {
+                scan_offset: (40, 50),
+                mon_w: 1920,
+                mon_h: 1080,
+            },
+            now,
+        );
+        assert!(requests(&effects).is_empty());
+        let present = presents(&effects);
+        assert_eq!(present.len(), 1);
+        assert_eq!(present[0].scan_offset, (40, 50));
+        assert_eq!(present[0].items.len(), 1);
+        assert_eq!(present[0].items[0].src_left_mon, 40 + 100);
+        assert_eq!(
+            present[0].items[0].pos_x,
+            before_pos + 30
+        );
+    }
+
+    #[test]
+    fn window_resized_bumps_epoch_cancels_and_clears() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let fence = dispatch_new_slot(&mut engine, "台詞です", (100, 400, 300, 60), now);
+        complete(&mut engine, fence, "Line", now);
+        let old_epoch = engine.epoch();
+
+        let effects = engine.step(
+            EngineEvent::WindowResized {
+                scan_offset: (0, 0),
+                scan_w: 1024,
+                scan_h: 768,
+                mon_w: 1920,
+                mon_h: 1080,
+            },
+            now,
+        );
+        assert_eq!(engine.epoch().0, old_epoch.0 + 1);
+        assert!(engine.slots().is_empty());
+        let cancels: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                EngineEffect::CancelEpoch(e) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cancels, vec![old_epoch]);
+        let present = presents(&effects);
+        assert_eq!(present.len(), 1);
+        assert_eq!(present[0].epoch, engine.epoch().0);
+        assert!(present[0].items.is_empty());
+    }
+
+    #[test]
+    fn pause_and_hide_occlusion_fold_into_plan_visible() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let fence = dispatch_new_slot(&mut engine, "表示台詞です", (100, 400, 300, 60), now);
+        complete(&mut engine, fence, "Visible line", now);
+
+        let effects = engine.step(EngineEvent::PausedChanged { paused: true }, now);
+        let present = presents(&effects);
+        assert_eq!(present.len(), 1);
+        assert!(!present[0].visible);
+        let effects = engine.step(EngineEvent::PausedChanged { paused: true }, now);
+        assert!(presents(&effects).is_empty());
+        let effects = engine.step(EngineEvent::PausedChanged { paused: false }, now);
+        assert!(presents(&effects)[0].visible);
+
+        let mut hide_config = config();
+        hide_config.occlusion_mode = OcclusionMode::Hide;
+        let mut hide_engine = SceneEngine::new(hide_config);
+        let fence = dispatch_new_slot(&mut hide_engine, "隠す台詞です", (100, 400, 300, 60), now);
+        complete(&mut hide_engine, fence, "Hide line", now);
+        let effects = hide_engine.step(
+            EngineEvent::OcclusionChanged {
+                occluding_rects: vec![Rect::from_xywh(0, 0, 50, 50)],
+                target_focused: true,
+            },
+            now,
+        );
+        let present = presents(&effects);
+        assert_eq!(present.len(), 1);
+        assert!(!present[0].visible);
+        let effects = hide_engine.step(
+            EngineEvent::OcclusionChanged {
+                occluding_rects: vec![],
+                target_focused: false,
+            },
+            now,
+        );
+        assert!(!presents(&effects)[0].visible);
+        let effects = hide_engine.step(
+            EngineEvent::OcclusionChanged {
+                occluding_rects: vec![],
+                target_focused: true,
+            },
+            now,
+        );
+        assert!(presents(&effects)[0].visible);
+    }
+
+    #[test]
+    fn tick_deduplicates_present_and_retries_after_backoff() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        assert!(engine.step(EngineEvent::Tick, now).is_empty());
+        let fence = dispatch_new_slot(&mut engine, "失敗する台詞", (100, 400, 300, 60), now);
+        let effects = engine.step(
+            EngineEvent::TranslationFailed {
+                fence,
+                reason: "timeout".to_string(),
+            },
+            now,
+        );
+        assert!(requests(&effects).is_empty());
+        let early = engine.step(EngineEvent::Tick, now + Duration::from_millis(100));
+        assert!(requests(&early).is_empty());
+        let due = engine.step(EngineEvent::Tick, now + Duration::from_millis(800));
+        let reqs = requests(&due);
+        assert_eq!(reqs.len(), 1);
+        assert_ne!(reqs[0].fence, fence);
+        let again = engine.step(EngineEvent::Tick, now + Duration::from_millis(801));
+        assert!(requests(&again).is_empty());
+    }
+
+    #[test]
+    fn failed_replacement_keeps_displayed_content() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let fence_a = dispatch_new_slot(&mut engine, "元の台詞です", (100, 400, 300, 60), now);
+        complete(&mut engine, fence_a, "Original", now);
+        let effects = engine.step(
+            ocr_event(
+                &engine,
+                vec![observed(
+                    "置き換えの台詞",
+                    (100, 400, 300, 60),
+                    BlockRole::Dialogue,
+                )],
+            ),
+            now,
+        );
+        let fence_b = requests(&effects)[0].fence;
+        let effects = engine.step(
+            EngineEvent::TranslationFailed {
+                fence: fence_b,
+                reason: "network".to_string(),
+            },
+            now,
+        );
+        let present = presents(&effects);
+        assert!(present.is_empty());
+        assert_eq!(engine.slots()[0].content.displayed().unwrap().translation, "Original");
+    }
+}

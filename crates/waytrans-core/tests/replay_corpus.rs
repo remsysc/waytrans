@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
-use waytrans_core::{
-    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
+use waytrans_core::types::{
+    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayPresenter, Rect, RenderPlan, Result,
     ScreenCapture,
 };
 
@@ -81,6 +81,7 @@ struct ReplayState {
     width: u32,
     height: u32,
     bg_rgb: [u8; 3],
+    pulse: u8,
     regions: Vec<ReplayRegion>,
     active_items: Vec<OverlayItem>,
     renders: Vec<Vec<String>>,
@@ -93,6 +94,7 @@ impl ReplayState {
             width,
             height,
             bg_rgb,
+            pulse: 0,
             regions,
             active_items: Vec::new(),
             renders: Vec::new(),
@@ -107,8 +109,13 @@ impl ReplayState {
 
     fn build_frame(&self) -> Frame {
         let mut rgb = vec![0u8; (self.width * self.height * 3) as usize];
+        let bg = [
+            self.bg_rgb[0].saturating_add(self.pulse),
+            self.bg_rgb[1].saturating_add(self.pulse),
+            self.bg_rgb[2].saturating_add(self.pulse),
+        ];
         for px in rgb.chunks_exact_mut(3) {
-            px.copy_from_slice(&self.bg_rgb);
+            px.copy_from_slice(&bg);
         }
         // Paint distinct high-contrast text-band strips inside each active region so diff/patch
         // signatures reflect actual region content.
@@ -194,18 +201,15 @@ struct ReplayOverlay {
     state: Arc<Mutex<ReplayState>>,
 }
 
-impl OverlayRenderer for ReplayOverlay {
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        _source_obstacles: &[Rect],
-        _scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>> {
+impl OverlayPresenter for ReplayOverlay {
+    fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>> {
         let mut st = self.state.lock().unwrap();
-        st.active_items = items.to_vec();
+        st.visibility_events.push(plan.visible);
+        st.active_items = plan.items.clone();
         st.renders
-            .push(items.iter().map(|i| i.trans.clone()).collect());
-        Ok(items
+            .push(plan.items.iter().map(|i| i.trans.clone()).collect());
+        Ok(plan
+            .items
             .iter()
             .map(|i| {
                 Rect::from_xywh(
@@ -216,11 +220,6 @@ impl OverlayRenderer for ReplayOverlay {
                 )
             })
             .collect())
-    }
-
-    fn set_visible(&mut self, visible: bool) -> Result<()> {
-        self.state.lock().unwrap().visibility_events.push(visible);
-        Ok(())
     }
 }
 
@@ -277,10 +276,10 @@ fn replay_sequences_run_deterministically_through_live_session() {
             first.regions.clone(),
         )));
         let worker = TranslationWorker::spawn_with_fn(|req| {
-            req.context_blocks
-                .iter()
-                .map(|b| format!("EN:{}", b.combined_text.trim()))
-                .collect()
+            Ok(TranslationOutput {
+                translation: format!("EN:{}", req.block.combined_text.trim()),
+                speaker: None,
+            })
         });
         let t0 = Instant::now();
         let mut session = LiveSession::with_worker(
@@ -310,7 +309,8 @@ fn replay_sequences_run_deterministically_through_live_session() {
             }
 
             for _ in 0..40 {
-                session.tick(now);
+                state.lock().unwrap().pulse ^= 32;
+                session.step_once(now);
                 now += Duration::from_millis(150);
                 std::thread::yield_now();
                 let current: Vec<String> = state

@@ -1,13 +1,11 @@
 use std::time::Instant;
 
-use waytrans_core::diff::compute_image_signature;
-use waytrans_core::settle::{PixelSettleGate, SettleDecision, StaticHudFilter};
 use waytrans_core::text_pipe::{
     dialogue_to_anchored_blocks, parse_pipe_payload, split_speaker_and_dialogue, TextPipeEvent,
     TextPipeNormalizer,
 };
-use waytrans_core::types::{DialogueBlock, Frame, OcrLine, Rect};
-use waytrans_core::vn_layout::{VnLayoutTracker, VnSceneArchetype};
+use waytrans_core::types::{DialogueBlock, OcrLine, Rect};
+use waytrans_core::vn_layout::{StaticHudFilter, VnLayoutTracker, VnSceneArchetype};
 
 fn make_block(text: &str, left: i32, top: i32, width: i32, height: i32) -> DialogueBlock {
     let line = OcrLine {
@@ -27,94 +25,6 @@ fn make_block(text: &str, left: i32, top: i32, width: i32, height: i32) -> Dialo
         avg_line_height: height,
         lines: vec![line],
     }
-}
-
-fn render_vn_frame(width: u32, height: u32, text_chars: usize) -> Frame {
-    let mut rgb = vec![24u8; (width * height * 3) as usize];
-    let box_x = 120;
-    let box_y = 520;
-    let box_w = 1040;
-    let box_h = 160;
-    for y in box_y..(box_y + box_h).min(height) {
-        for x in box_x..(box_x + box_w).min(width) {
-            let idx = ((y * width + x) * 3) as usize;
-            rgb[idx..idx + 3].copy_from_slice(&[20, 28, 44]);
-        }
-    }
-    for c in 0..text_chars {
-        let gx = box_x + 24 + (c as u32) * 28;
-        let gy = box_y + 44;
-        for y in gy..(gy + 28).min(height) {
-            for x in gx..(gx + 20).min(width) {
-                let idx = ((y * width + x) * 3) as usize;
-                rgb[idx..idx + 3].copy_from_slice(&[245, 245, 245]);
-            }
-        }
-    }
-    Frame::new(width, height, rgb)
-}
-
-#[test]
-fn adv_typewriter_settle_gate_runs_ocr_once_per_line_with_tight_dirty_rect() {
-    let mut gate = PixelSettleGate::new(2, 12, 4, 24);
-    let w = 1280;
-    let h = 720;
-
-    let initial = render_vn_frame(w, h, 0);
-    let sig0 = compute_image_signature(&initial, &[]);
-    assert!(matches!(
-        gate.observe(sig0, w, h),
-        SettleDecision::RunOcr { .. }
-    ));
-
-    let mut ocr_calls = 0usize;
-    let mut settled_rect = None;
-
-    for chars in [3, 7, 12, 18, 24, 24, 24, 24] {
-        let frame = render_vn_frame(w, h, chars);
-        let sig = compute_image_signature(&frame, &[]);
-        match gate.observe(sig, w, h) {
-            SettleDecision::RunOcr { dirty_rect } => {
-                ocr_calls += 1;
-                settled_rect = Some(dirty_rect);
-            }
-            SettleDecision::Mutating { .. } | SettleDecision::Idle => {}
-        }
-    }
-
-    assert_eq!(ocr_calls, 1, "typewriter animation must trigger exactly one OCR pass after settling");
-    let dirty = settled_rect.expect("settled dirty rect");
-    assert!(dirty.top >= 460, "dirty rect should stay localized to dialogue box, got {:?}", dirty);
-    assert!(
-        dirty.area() < ((w * h) as i64) / 2,
-        "dirty rect should crop away static upper scene, got {:?}",
-        dirty
-    );
-}
-
-#[test]
-fn settle_gate_forces_ocr_when_animation_never_settles() {
-    let mut gate = PixelSettleGate::new(2, 12, 4, 24).with_max_mutating_frames(8);
-    let w = 1280;
-    let h = 720;
-
-    let mut first = true;
-    let mut run_ocr_count = 0usize;
-    for i in 0..40u32 {
-        let frame = render_vn_frame(w, h, (i % 5 + 1) as usize);
-        let sig = compute_image_signature(&frame, &[]);
-        let decision = gate.observe(sig, w, h);
-        if matches!(decision, SettleDecision::RunOcr { .. }) {
-            if !first {
-                run_ocr_count += 1;
-            }
-            first = false;
-        }
-    }
-    assert!(
-        run_ocr_count >= 1,
-        "continuous animation must still trigger OCR via the max_mutating_frames cap"
-    );
 }
 
 #[test]
@@ -603,30 +513,25 @@ fn text_pipe_session_renders_without_ocr_or_blinking() {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
-    use waytrans_core::live::{TextPipeSession, TranslationWorker};
-    use waytrans_core::types::{OverlayItem, OverlayRenderer, Result};
+    use waytrans_core::runtime::{TranslationOutput, TranslationWorker};
+    use waytrans_core::text_pipe::TextPipeSession;
+    use waytrans_core::types::{OverlayPresenter, RenderPlan, Result};
 
-    #[derive(Default)]
     struct MockOverlay {
         renders: Arc<Mutex<Vec<Vec<String>>>>,
         visibility_changes: Arc<Mutex<Vec<bool>>>,
+        previous_visible: bool,
     }
 
-    impl OverlayRenderer for MockOverlay {
-        fn update_subtitles(
-            &mut self,
-            items: &mut [OverlayItem],
-            _source_obstacles: &[Rect],
-            _scan_offset: (i32, i32),
-        ) -> Result<Vec<Rect>> {
-            let texts = items.iter().map(|i| i.trans.clone()).collect();
+    impl OverlayPresenter for MockOverlay {
+        fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>> {
+            let texts = plan.items.iter().map(|i| i.trans.clone()).collect();
             self.renders.lock().unwrap().push(texts);
+            if plan.visible != self.previous_visible {
+                self.previous_visible = plan.visible;
+                self.visibility_changes.lock().unwrap().push(plan.visible);
+            }
             Ok(Vec::new())
-        }
-
-        fn set_visible(&mut self, visible: bool) -> Result<()> {
-            self.visibility_changes.lock().unwrap().push(visible);
-            Ok(())
         }
 
         fn shutdown(&mut self) {}
@@ -637,12 +542,13 @@ fn text_pipe_session_renders_without_ocr_or_blinking() {
     let overlay = MockOverlay {
         renders: Arc::clone(&renders),
         visibility_changes: Arc::clone(&vis),
+        previous_visible: true,
     };
     let worker = TranslationWorker::spawn_with_fn(|req| {
-        req.context_blocks
-            .iter()
-            .map(|b| format!("EN:{}", b.combined_text))
-            .collect()
+        Ok(TranslationOutput {
+            translation: format!("EN:{}", req.block.combined_text),
+            speaker: None,
+        })
     });
 
     let mut session = TextPipeSession::with_worker(
@@ -681,31 +587,23 @@ fn text_pipe_session_solid_bar_speaker_above_body_and_dismiss() {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
-    use waytrans_core::live::{TextPipeSession, TranslationWorker};
-    use waytrans_core::types::{MaskMode, OverlayItem, OverlayRenderer, Result};
+    use waytrans_core::runtime::{TranslationOutput, TranslationWorker};
+    use waytrans_core::text_pipe::TextPipeSession;
+    use waytrans_core::types::{MaskMode, OverlayPresenter, RenderPlan, Result};
 
-    #[derive(Default)]
     struct CaptureOverlay {
         batches: Arc<Mutex<Vec<Vec<(String, i32, MaskMode)>>>>,
     }
 
-    impl OverlayRenderer for CaptureOverlay {
-        fn update_subtitles(
-            &mut self,
-            items: &mut [OverlayItem],
-            _source_obstacles: &[Rect],
-            _scan_offset: (i32, i32),
-        ) -> Result<Vec<Rect>> {
-            let batch = items
+    impl OverlayPresenter for CaptureOverlay {
+        fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>> {
+            let batch = plan
+                .items
                 .iter()
                 .map(|i| (i.trans.clone(), i.pos_y, i.mask_mode))
                 .collect();
             self.batches.lock().unwrap().push(batch);
             Ok(Vec::new())
-        }
-
-        fn set_visible(&mut self, _visible: bool) -> Result<()> {
-            Ok(())
         }
 
         fn shutdown(&mut self) {}
@@ -716,10 +614,10 @@ fn text_pipe_session_solid_bar_speaker_above_body_and_dismiss() {
         batches: Arc::clone(&batches),
     };
     let worker = TranslationWorker::spawn_with_fn(|req| {
-        req.context_blocks
-            .iter()
-            .map(|b| format!("EN:{}", b.combined_text))
-            .collect()
+        Ok(TranslationOutput {
+            translation: format!("EN:{}", req.block.combined_text),
+            speaker: None,
+        })
     });
 
     let mut session = TextPipeSession::with_worker(
