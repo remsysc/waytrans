@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
 use waytrans_core::types::{
-    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayPresenter, Rect, RenderPlan, Result,
     ScreenCapture,
 };
 
@@ -31,6 +31,7 @@ struct AlphaScene {
     renders: Vec<Vec<String>>,
     rendered_alphas: Vec<u8>,
     visibility_events: Vec<bool>,
+    previous_visible: bool,
     ocr_calls: usize,
 }
 
@@ -62,6 +63,7 @@ impl AlphaScene {
             renders: Vec::new(),
             rendered_alphas: Vec::new(),
             visibility_events: Vec::new(),
+            previous_visible: true,
             ocr_calls: 0,
         }
     }
@@ -166,17 +168,17 @@ struct AlphaOverlay {
     state: Arc<Mutex<AlphaScene>>,
 }
 
-impl OverlayRenderer for AlphaOverlay {
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        _source_obstacles: &[Rect],
-        _scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>> {
+impl OverlayPresenter for AlphaOverlay {
+    fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>> {
         let mut st = self.state.lock().unwrap();
+        st.overlay_visible = plan.visible;
+        if plan.visible != st.previous_visible {
+            st.previous_visible = plan.visible;
+            st.visibility_events.push(plan.visible);
+        }
         let mut rects = Vec::new();
         let mut masks = Vec::new();
-        for item in items.iter() {
+        for item in plan.items.iter() {
             let color = item
                 .bg_gradient
                 .map(|g| g.sample(0.5, 0.5))
@@ -192,16 +194,9 @@ impl OverlayRenderer for AlphaOverlay {
             }
         }
         st.renders
-            .push(items.iter().map(|i| i.trans.clone()).collect());
+            .push(plan.items.iter().map(|i| i.trans.clone()).collect());
         st.overlay_rects = rects;
         Ok(masks)
-    }
-
-    fn set_visible(&mut self, visible: bool) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
-        st.overlay_visible = visible;
-        st.visibility_events.push(visible);
-        Ok(())
     }
 }
 
@@ -289,10 +284,10 @@ fn spawn_progression_session(
             state: Arc::clone(state),
         },
         TranslationWorker::spawn_with_fn(|req| {
-            req.context_blocks
-                .iter()
-                .map(|b| scene_translation(&b.combined_text))
-                .collect()
+            Ok(TranslationOutput {
+                translation: scene_translation(&req.block.combined_text),
+                speaker: None,
+            })
         }),
         None,
         LiveSessionConfig::new(
@@ -313,7 +308,7 @@ fn wait_for_render_count(
 ) -> Instant {
     let mut now = start;
     for _ in 0..40 {
-        session.tick(now);
+        session.step_once(now);
         std::thread::sleep(Duration::from_millis(4));
         now += Duration::from_millis(30);
         let done = state
@@ -363,7 +358,7 @@ fn alpha_scene_static_and_shimmer_ticks_have_zero_blinks_and_renders() {
                 ];
             }
         }
-        session.tick(now);
+        session.step_once(now);
         now += Duration::from_millis(120);
     }
     let st = state.lock().unwrap();
@@ -403,7 +398,7 @@ fn excluded_overlay_backend_uses_opaque_alpha_and_never_blinks() {
     }
     let mut updated = false;
     for _ in 0..5 {
-        session.tick(now);
+        session.step_once(now);
         std::thread::sleep(Duration::from_millis(4));
         now += Duration::from_millis(120);
         if state
@@ -445,15 +440,20 @@ fn typewriter_same_box_progression_evicts_old_line_and_waits_for_complete_senten
         st.dialogue.text = "日曜の朝は".into();
         st.dialogue.rect = Rect::from_xywh(88, 184, 220, 58);
     }
-    session.tick(now);
+    session.step_once(now);
     std::thread::sleep(Duration::from_millis(4));
     now += Duration::from_millis(30);
     {
         let st = state.lock().unwrap();
-        assert_eq!(
-            st.renders.last(),
-            Some(&vec!["Yosuke Hanamura".to_string()]),
-            "stale previous dialogue must evict immediately while new typewriter line grows"
+        assert!(
+            st.renders.last().is_some_and(|r| {
+                r.contains(&"Yosuke Hanamura".to_string())
+                    && r.contains(&scene_translation(
+                        "明日は日曜だし、朝イチでジュネスに集合な!",
+                    ))
+            }),
+            "previous dialogue must stay displayed while the replacement translation is pending: {:?}",
+            st.renders
         );
     }
     {
@@ -463,7 +463,7 @@ fn typewriter_same_box_progression_evicts_old_line_and_waits_for_complete_senten
     }
     let mut updated = false;
     for _ in 0..8 {
-        session.tick(now);
+        session.step_once(now);
         std::thread::sleep(Duration::from_millis(4));
         now += Duration::from_millis(30);
         if state.lock().unwrap().renders.last().is_some_and(|r| {
@@ -480,12 +480,17 @@ fn typewriter_same_box_progression_evicts_old_line_and_waits_for_complete_senten
         state.lock().unwrap().renders
     );
     let st = state.lock().unwrap();
+    let completed_at = st
+        .renders
+        .iter()
+        .position(|r| r.contains(&scene_translation("日曜の朝はジュネス集合な!")))
+        .expect("completed sentence must render");
     assert!(
-        !st.renders
+        !st.renders[completed_at..]
             .iter()
             .flatten()
-            .any(|t| t.contains("日曜の朝は")),
-        "partial typewriter prefix must not be translated: {:?}",
+            .any(|t| t == &scene_translation("日曜の朝は")),
+        "stale partial typewriter prefix must not replace the completed sentence: {:?}",
         st.renders
     );
     assert_eq!(
@@ -542,7 +547,7 @@ fn right_tail_growth_past_wider_inplace_overlay_evicts_stale_partial_subtitle() 
 
     let mut updated = false;
     for _ in 0..12 {
-        session.tick(now);
+        session.step_once(now);
         std::thread::sleep(Duration::from_millis(4));
         now += Duration::from_millis(80);
         if state.lock().unwrap().renders.last().is_some_and(|r| {

@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use waytrans_core::{
-    CaptureTrust, Frame, MaskMode, OverlayAppearance, OverlayItem, OverlayRenderer,
-    PlacedOverlayBlock, Rect, ScreenCapture,
+    CaptureTrust, Frame, MaskMode, OverlayAppearance, OverlayItem, OverlayPresenter,
+    PlacedOverlayBlock, Rect, RenderPlan, ScreenCapture,
 };
 use waytrans_wayland::{
     get_active_monitor_geometry, list_ext_toplevels, CaptureOpenOptions, ExtToplevelCapture,
@@ -88,7 +88,7 @@ fn ext_copy_excludes_magenta_layer_overlay_across_100_frames() {
         if i % 10 == 0 {
             let show_magenta = (i / 10) % 2 == 0;
             if show_magenta {
-                let mut items = vec![OverlayItem::from_placed_block(
+                let items = vec![OverlayItem::from_placed_block(
                     PlacedOverlayBlock {
                         bg_patch: None,
                         pos_x: scan_offset.0 + box_x,
@@ -106,12 +106,11 @@ fn ext_copy_excludes_magenta_layer_overlay_across_100_frames() {
                     scan_offset,
                 )];
                 overlay
-                    .update_subtitles(&mut items, &[], scan_offset)
+                    .present(RenderPlan::visible(1, items, Vec::new(), scan_offset, Vec::new()))
                     .expect("overlay update magenta");
             } else {
-                let mut empty = Vec::new();
                 overlay
-                    .update_subtitles(&mut empty, &[], scan_offset)
+                    .present(RenderPlan::visible(1, Vec::new(), Vec::new(), scan_offset, Vec::new()))
                     .expect("overlay clear");
             }
         }

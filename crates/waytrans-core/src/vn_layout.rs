@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -1255,6 +1256,179 @@ fn split_horizontal_choice_blocks(blocks: &[DialogueBlock]) -> Vec<DialogueBlock
         out.push(block.clone());
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HudKey {
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+    text: String,
+}
+
+impl HudKey {
+    fn from_block(block: &DialogueBlock) -> Self {
+        Self {
+            bx: block.left / 12,
+            by: block.top / 12,
+            bw: block.width() / 12,
+            bh: block.height() / 12,
+            text: block.combined_text.trim().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HudEntry {
+    count: u32,
+    absent: u32,
+}
+
+const MAX_ABSENT_GENERATIONS: u32 = 3;
+
+#[derive(Debug, Clone)]
+pub struct StaticHudFilter {
+    persistence_counts: HashMap<HudKey, HudEntry>,
+    suppress_threshold: u32,
+    prev_dialogue_sig: Option<String>,
+}
+
+impl Default for StaticHudFilter {
+    fn default() -> Self {
+        Self::new(3)
+    }
+}
+
+impl StaticHudFilter {
+    pub fn new(suppress_threshold: u32) -> Self {
+        Self {
+            persistence_counts: HashMap::new(),
+            suppress_threshold: suppress_threshold.max(2),
+            prev_dialogue_sig: None,
+        }
+    }
+
+    pub fn filter_scene(
+        &mut self,
+        blocks: Vec<DialogueBlock>,
+        viewport_w: i32,
+        viewport_h: i32,
+        scan_offset: (i32, i32),
+    ) -> Vec<DialogueBlock> {
+        let dialogue_sig = dialogue_signature(&blocks, viewport_w, viewport_h, scan_offset);
+        let dialogue_changed = self.prev_dialogue_sig.as_deref() != Some(dialogue_sig.as_str());
+
+        let bodies: Vec<DialogueBlock> = blocks
+            .iter()
+            .filter(|b| {
+                b.combined_text.chars().count() > 14
+                    || b.width() >= (viewport_w as f32 * 0.3) as i32
+            })
+            .cloned()
+            .collect();
+
+        let mut present_keys: Vec<HudKey> = Vec::new();
+        for block in &blocks {
+            if !is_hud_candidate(block, &bodies, viewport_w, viewport_h, scan_offset) {
+                continue;
+            }
+            let key = HudKey::from_block(block);
+            if dialogue_changed {
+                let entry = self.persistence_counts.entry(key.clone()).or_default();
+                entry.count = entry.count.saturating_add(1);
+            }
+            present_keys.push(key);
+        }
+
+        let present_set: HashSet<&HudKey> = present_keys.iter().collect();
+        for (key, entry) in self.persistence_counts.iter_mut() {
+            if present_set.contains(key) {
+                entry.absent = 0;
+            } else {
+                entry.absent += 1;
+            }
+        }
+        self.persistence_counts
+            .retain(|_, entry| entry.absent <= MAX_ABSENT_GENERATIONS);
+
+        let mut out = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            if !is_hud_candidate(&block, &bodies, viewport_w, viewport_h, scan_offset) {
+                out.push(block);
+                continue;
+            }
+            let key = HudKey::from_block(&block);
+            if self
+                .persistence_counts
+                .get(&key)
+                .map(|e| e.count)
+                .unwrap_or(0)
+                < self.suppress_threshold
+            {
+                out.push(block);
+            }
+        }
+
+        self.prev_dialogue_sig = Some(dialogue_sig);
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.persistence_counts.clear();
+        self.prev_dialogue_sig = None;
+    }
+}
+
+fn dialogue_signature(
+    blocks: &[DialogueBlock],
+    viewport_w: i32,
+    viewport_h: i32,
+    scan_offset: (i32, i32),
+) -> String {
+    let mut texts: Vec<&str> = blocks
+        .iter()
+        .filter(|b| !positional_hud(b, viewport_w, viewport_h, scan_offset))
+        .map(|b| b.combined_text.trim())
+        .collect();
+    texts.sort_unstable();
+    texts.join("|")
+}
+
+fn positional_hud(
+    block: &DialogueBlock,
+    viewport_w: i32,
+    viewport_h: i32,
+    scan_offset: (i32, i32),
+) -> bool {
+    let abs_left = scan_offset.0 + block.left;
+    let abs_right = scan_offset.0 + block.right;
+    let abs_top = scan_offset.1 + block.top;
+    let abs_bottom = scan_offset.1 + block.bottom;
+    let in_top_strip = abs_bottom <= (viewport_h as f32 * 0.16) as i32;
+    let in_bottom_toolbar = abs_top >= (viewport_h as f32 * 0.90) as i32;
+    let in_side_corner = (abs_right <= (viewport_w as f32 * 0.25) as i32
+        || abs_left >= (viewport_w as f32 * 0.75) as i32)
+        && (abs_top <= (viewport_h as f32 * 0.20) as i32
+            || abs_top >= (viewport_h as f32 * 0.90) as i32);
+    in_top_strip || in_bottom_toolbar || in_side_corner
+}
+
+fn is_hud_candidate(
+    block: &DialogueBlock,
+    bodies: &[DialogueBlock],
+    viewport_w: i32,
+    viewport_h: i32,
+    scan_offset: (i32, i32),
+) -> bool {
+    let char_count = block.combined_text.chars().count();
+    if char_count > 14 {
+        return false;
+    }
+    if crate::vn_layout::is_speaker_nameplate(block, bodies) {
+        return false;
+    }
+    positional_hud(block, viewport_w, viewport_h, scan_offset)
 }
 
 #[cfg(test)]

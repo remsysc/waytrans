@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use waytrans_core::live::{LivePhase, LiveSession, LiveSessionConfig, TranslationWorker};
-use waytrans_core::{
-    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
+use waytrans_core::types::{
+    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayPresenter, Rect, RenderPlan, Result,
     ScreenCapture,
 };
 
@@ -71,6 +71,7 @@ struct SoakState {
     width: u32,
     height: u32,
     bg_rgb: [u8; 3],
+    pulse: u8,
     regions: Vec<ReplayRegion>,
     cached_frame: Frame,
     active_items: Vec<OverlayItem>,
@@ -81,10 +82,15 @@ struct SoakState {
 }
 
 impl SoakState {
-    fn render_frame(width: u32, height: u32, bg_rgb: [u8; 3], regions: &[ReplayRegion]) -> Frame {
+    fn render_frame(width: u32, height: u32, bg_rgb: [u8; 3], regions: &[ReplayRegion], pulse: u8) -> Frame {
         let mut rgb = vec![0u8; (width * height * 3) as usize];
+        let bg = [
+            bg_rgb[0].saturating_add(pulse),
+            bg_rgb[1].saturating_add(pulse),
+            bg_rgb[2].saturating_add(pulse),
+        ];
         for px in rgb.chunks_exact_mut(3) {
-            px.copy_from_slice(&bg_rgb);
+            px.copy_from_slice(&bg);
         }
         for (i, r) in regions.iter().enumerate() {
             let fg = [235u8.saturating_sub((i as u8) * 15), 240, 248];
@@ -105,11 +111,12 @@ impl SoakState {
     }
 
     fn new(bg_rgb: [u8; 3], regions: Vec<ReplayRegion>) -> Self {
-        let cached_frame = Self::render_frame(1280, 720, bg_rgb, &regions);
+        let cached_frame = Self::render_frame(1280, 720, bg_rgb, &regions, 0);
         Self {
             width: 1280,
             height: 720,
             bg_rgb,
+            pulse: 0,
             regions,
             cached_frame,
             active_items: Vec::new(),
@@ -123,7 +130,12 @@ impl SoakState {
     fn set_scene(&mut self, bg_rgb: [u8; 3], regions: Vec<ReplayRegion>) {
         self.bg_rgb = bg_rgb;
         self.regions = regions;
-        self.cached_frame = Self::render_frame(self.width, self.height, self.bg_rgb, &self.regions);
+        self.cached_frame = Self::render_frame(self.width, self.height, self.bg_rgb, &self.regions, self.pulse);
+    }
+
+    fn toggle_pulse(&mut self) {
+        self.pulse ^= 32;
+        self.cached_frame = Self::render_frame(self.width, self.height, self.bg_rgb, &self.regions, self.pulse);
     }
 
     fn build_frame(&self) -> Frame {
@@ -187,17 +199,16 @@ struct SoakOverlay {
     state: Arc<Mutex<SoakState>>,
 }
 
-impl OverlayRenderer for SoakOverlay {
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        _source_obstacles: &[Rect],
-        _scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>> {
+impl OverlayPresenter for SoakOverlay {
+    fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>> {
         let mut st = self.state.lock().unwrap();
-        st.active_items = items.to_vec();
+        st.active_items = plan.items.clone();
         st.render_count += 1;
-        Ok(items
+        if !plan.visible {
+            st.hide_count += 1;
+        }
+        Ok(plan
+            .items
             .iter()
             .map(|i| {
                 Rect::from_xywh(
@@ -208,13 +219,6 @@ impl OverlayRenderer for SoakOverlay {
                 )
             })
             .collect())
-    }
-
-    fn set_visible(&mut self, visible: bool) -> Result<()> {
-        if !visible {
-            self.state.lock().unwrap().hide_count += 1;
-        }
-        Ok(())
     }
 }
 
@@ -255,25 +259,32 @@ fn run_soak(
     let waits_c = Arc::clone(&queue_waits_ms);
     let worker = TranslationWorker::spawn_with_fn(move |req| {
         let start = Instant::now();
+        let target_key = req.block.combined_text.trim().to_string();
         let mut cache_guard = cache_c.lock().unwrap();
-        let mut out = Vec::with_capacity(req.context_blocks.len());
+        let mut target = format!("EN:{}", target_key);
         for b in &req.context_blocks {
             let key = b.combined_text.trim().to_string();
             *reqs_c.lock().unwrap() += 1;
-            if let Some(hit) = cache_guard.get(&key) {
+            let tr = if let Some(hit) = cache_guard.get(&key) {
                 *hits_c.lock().unwrap() += 1;
-                out.push(hit.clone());
+                hit.clone()
             } else {
                 let tr = format!("EN:{}", key);
-                cache_guard.insert(key, tr.clone());
-                out.push(tr);
+                cache_guard.insert(key.clone(), tr.clone());
+                tr
+            };
+            if key == target_key {
+                target = tr;
             }
         }
         waits_c
             .lock()
             .unwrap()
             .push(start.elapsed().as_secs_f64() * 1000.0 + extra_scene_delay_ms as f64);
-        out
+        Ok(TranslationOutput {
+            translation: target,
+            speaker: None,
+        })
     });
     let t0 = Instant::now();
     let mut session = LiveSession::with_worker(
@@ -328,18 +339,16 @@ fn run_soak(
 
                 // Settle phase: deterministic ticks with zero wall-clock sleeps.
                 for _ in 0..45 {
-                    session.tick(now);
-                    // The translation worker runs on a background thread. Pump it
-                    // to completion at the same synthetic timestamp so OS thread
-                    // scheduling never adds extra 150ms pseudo-ticks (p95 flake).
+                    state.lock().unwrap().toggle_pulse();
+                    session.step_once(now);
                     let spin_deadline = Instant::now() + Duration::from_secs(5);
-                    while matches!(session.state().phase, LivePhase::Translating { .. }) {
+                    while !session.is_idle() {
                         assert!(
                             Instant::now() < spin_deadline,
                             "translation worker did not respond within 5s"
                         );
                         std::thread::yield_now();
-                        session.tick(now);
+                        session.step_once(now);
                     }
                     now += Duration::from_millis(150);
                     std::thread::yield_now();
@@ -371,7 +380,7 @@ fn run_soak(
                 // Post-settle hold: 3 static ticks must produce zero blinks.
                 let hides_before = state.lock().unwrap().hide_count;
                 for _ in 0..3 {
-                    session.tick(now);
+                    session.step_once(now);
                     now += Duration::from_millis(150);
                 }
                 let hides_after = state.lock().unwrap().hide_count;

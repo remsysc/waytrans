@@ -1,14 +1,15 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
-use waytrans_core::tracking::{
-    FrameEvidence, StickyEvidence, StickySubtitle, SubtitleReconciler, SurfacePalette,
-};
+use waytrans_core::engine::{EngineConfig, EngineEffect, EngineEvent, SceneEngine};
+use waytrans_core::identity::{classify_observation, is_ocr_fragment_of_source, ObservationRelation};
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
+use waytrans_core::scene::{ObservedBlock, PresentationStyle, SlotContent};
 use waytrans_core::types::{
-    CaptureTrust, DialogueBlock, Frame, MaskMode, OcrEngine, OcrLine, OverlayItem, OverlayRenderer,
-    Rect, Result, ScreenCapture,
+    CaptureTrust, DialogueBlock, Frame, MaskMode, OcclusionMode, OcrEngine, OcrLine, OverlayPresenter,
+    Rect, RenderPlan, Result, ScreenCapture,
 };
+use waytrans_core::vn_layout::BlockRole;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OcrMode {
@@ -39,6 +40,7 @@ struct Scene {
     renders: Vec<Vec<String>>,
     render_rects: Vec<Vec<(i32, i32, i32, i32)>>,
     visibility_events: Vec<bool>,
+    previous_visible: bool,
     partial_prefix_lines: usize,
     box_pads: (i32, i32, i32, i32),
 }
@@ -63,6 +65,7 @@ impl Scene {
             renders: Vec::new(),
             render_rects: Vec::new(),
             visibility_events: Vec::new(),
+            previous_visible: true,
             partial_prefix_lines: 0,
             box_pads: (-150, -80, 420, 90),
         }
@@ -161,28 +164,29 @@ struct SceneOverlay {
     state: Arc<Mutex<Scene>>,
 }
 
-impl OverlayRenderer for SceneOverlay {
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        _source_obstacles: &[Rect],
-        scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>> {
+impl OverlayPresenter for SceneOverlay {
+    fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>> {
         let mut st = self.state.lock().unwrap();
+        st.overlay_visible = plan.visible;
+        if plan.visible != st.previous_visible {
+            st.previous_visible = plan.visible;
+            st.visibility_events.push(plan.visible);
+        }
         st.renders
-            .push(items.iter().map(|i| i.trans.clone()).collect());
+            .push(plan.items.iter().map(|i| i.trans.clone()).collect());
         st.render_rects.push(
-            items
+            plan.items
                 .iter()
                 .map(|i| (i.pos_x, i.pos_y, i.actual_w, i.est_height))
                 .collect(),
         );
-        let masks: Vec<Rect> = items
+        let masks: Vec<Rect> = plan
+            .items
             .iter()
             .map(|i| {
                 Rect::from_xywh(
-                    i.pos_x - scan_offset.0,
-                    i.pos_y - scan_offset.1,
+                    i.pos_x - plan.scan_offset.0,
+                    i.pos_y - plan.scan_offset.1,
                     i.actual_w.max(i.src_w + 16),
                     i.est_height.max((i.src_bottom_mon - i.src_top_mon) + 12),
                 )
@@ -190,13 +194,6 @@ impl OverlayRenderer for SceneOverlay {
             .collect();
         st.overlay_rects = masks.clone();
         Ok(masks)
-    }
-
-    fn set_visible(&mut self, visible: bool) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
-        st.overlay_visible = visible;
-        st.visibility_events.push(visible);
-        Ok(())
     }
 }
 
@@ -289,10 +286,10 @@ fn translate(text: &str) -> String {
 
 fn spawn(state: Arc<Mutex<Scene>>, t0: Instant) -> Session {
     let worker = TranslationWorker::spawn_with_fn(|req| {
-        req.context_blocks
-            .iter()
-            .map(|b| translate(&b.combined_text))
-            .collect()
+        Ok(TranslationOutput {
+            translation: translate(&req.block.combined_text),
+            speaker: None,
+        })
     });
     LiveSession::with_worker(
         SceneCapture {
@@ -314,7 +311,7 @@ fn spawn(state: Arc<Mutex<Scene>>, t0: Instant) -> Session {
 fn tick_until_full(session: &mut Session, state: &Arc<Mutex<Scene>>, t0: Instant) -> Instant {
     let mut now = t0;
     for _ in 0..60 {
-        session.tick(now);
+        session.step_once(now);
         std::thread::sleep(Duration::from_millis(4));
         now += Duration::from_millis(30);
         let st = state.lock().unwrap();
@@ -338,7 +335,7 @@ fn tick_for(
     let end = *now + Duration::from_millis(duration_ms);
     while *now < end {
         *now += Duration::from_millis(step_ms);
-        session.tick(*now);
+        session.step_once(*now);
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -363,16 +360,22 @@ fn dimmed_dialogue_box_keeps_full_translation_and_never_fragments_on_low_contras
 
     {
         let st = state.lock().unwrap();
+        let still_displayed = session
+            .engine()
+            .slots()
+            .iter()
+            .filter_map(|s| s.content.displayed())
+            .any(|d| d.translation == "Shall we depart then?");
         assert!(
-            st.renders
-                .last()
-                .is_some_and(|r| r.iter().any(|t| t == "Shall we depart then?")),
+            still_displayed,
             "dimming must not evict the existing full-line translation; renders={:?} events={:?}",
             st.renders,
             st.visibility_events
         );
         assert!(
-            !st.renders.iter().any(|r| r.is_empty()),
+            st.renders
+                .iter()
+                .all(|r| r.iter().any(|t| t == "Shall we depart then?")),
             "full-line translation must never be dropped to an empty overlay; renders={:?}",
             st.renders
         );
@@ -393,11 +396,22 @@ fn dimmed_dialogue_box_keeps_full_translation_and_never_fragments_on_low_contras
         st.partial_prefix_lines > 0,
         "left-prefix OCR must actually have been observed by the reconciler"
     );
-    let last = st.renders.last().cloned().unwrap_or_default();
-    assert_eq!(
-        last,
-        vec!["Shall we depart then?".to_string()],
+    let still_displayed = session
+        .engine()
+        .slots()
+        .iter()
+        .filter_map(|s| s.content.displayed())
+        .any(|d| d.translation == "Shall we depart then?");
+    assert!(
+        still_displayed,
         "left-prefix OCR must not replace the full translation with a tiny fragment; renders={:?}",
+        st.renders
+    );
+    assert!(
+        st.renders
+            .iter()
+            .all(|r| r.iter().any(|t| t == "Shall we depart then?")),
+        "left-prefix OCR must not produce a fragment-only render; renders={:?}",
         st.renders
     );
     assert!(
@@ -417,216 +431,201 @@ fn dimmed_dialogue_box_keeps_full_translation_and_never_fragments_on_low_contras
     session.shutdown();
 }
 
-#[test]
-fn reconciler_treats_low_contrast_prefix_as_fragment_not_replacement() {
-    let src_rect = Rect::from_xywh(300, 230, 520, 34);
-    let sticky = StickySubtitle {
-        bg_patch: None,
-        source_text: "それでは、早く出発しましょう。".into(),
-        trans: "Shall we depart then?".into(),
-        src_rect,
-        pos_x: 300,
-        pos_y: 230,
-        font_size: 22,
-        max_width: 520,
-        est_height: 34,
-        src_patch_sig: Some(vec![1; 256]),
-        border_sig: None,
-        bg_rgba: None,
-        bg_gradient: None,
-        text_style: None,
-        surface_palette: SurfacePalette::default(),
-        underlay_sig: None,
-        right_tail_sig: None,
-        mask_mode: MaskMode::InkPatch,
-        miss_count: 0,
-    };
-    let prefix = DialogueBlock {
+fn engine_config() -> EngineConfig {
+    EngineConfig {
+        source_lang: "ja".to_string(),
+        target_lang: "en".to_string(),
+        occlusion_mode: OcclusionMode::Clip,
+        absence_threshold: 2,
+        choice_absence_threshold: 2,
+        retry_backoff: Duration::from_millis(750),
+        scan_offset: (0, 0),
+        scan_w: 1166,
+        scan_h: 422,
+        mon_w: 1166,
+        mon_h: 422,
+    }
+}
+
+fn dialogue_block(text: &str, rect: Rect) -> DialogueBlock {
+    DialogueBlock {
         lines: Vec::new(),
-        left: 300,
-        top: 230,
-        right: 300 + 520 / 4,
-        bottom: 264,
-        combined_text: "それでは".into(),
-        avg_line_height: 34,
-    };
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        combined_text: text.to_string(),
+        avg_line_height: rect.height(),
+    }
+}
 
-    let mut reconciler = SubtitleReconciler::new(2);
-    let res = reconciler.reconcile(
-        &[sticky],
-        std::slice::from_ref(&prefix),
-        std::slice::from_ref(&prefix),
-        &FrameEvidence::with_source_unchanged(1, true),
-    );
+fn observed(block: DialogueBlock, role: BlockRole) -> ObservedBlock {
+    ObservedBlock {
+        block,
+        role,
+        style: PresentationStyle {
+            bg_patch: None,
+            bg_rgba: Some([14, 15, 22, 238]),
+            bg_gradient: None,
+            text_style: None,
+            mask_mode: MaskMode::InkPatch,
+        },
+    }
+}
 
-    assert_eq!(
-        res.surviving.len(),
-        1,
-        "full-line sticky must survive a truncated prefix OCR result"
+fn ocr_event(engine: &SceneEngine, blocks: Vec<ObservedBlock>) -> EngineEvent {
+    EngineEvent::OcrObserved {
+        epoch: engine.epoch(),
+        blocks,
+        viewport_w: 1166,
+        viewport_h: 422,
+    }
+}
+
+fn request_fences(effects: &[EngineEffect]) -> Vec<waytrans_core::scene::Fence> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            EngineEffect::RequestTranslation(req) => Some(req.fence),
+            _ => None,
+        })
+        .collect()
+}
+
+fn seed_displayed_dialogue(engine: &mut SceneEngine, now: Instant) {
+    let full = dialogue_block(
+        "それでは、早く出発しましょう。",
+        Rect::from_xywh(300, 230, 520, 34),
     );
-    assert_eq!(res.surviving[0].trans, "Shall we depart then?");
-    assert!(
-        res.new_blocks.is_empty(),
-        "prefix must not be queued as a new translatable block; new_blocks={:?}",
-        res.new_blocks
+    let effects = engine.step(
+        ocr_event(engine, vec![observed(full, BlockRole::Dialogue)]),
+        now,
+    );
+    let fences = request_fences(&effects);
+    assert_eq!(fences.len(), 1);
+    engine.step(
+        EngineEvent::TranslationCompleted {
+            fence: fences[0],
+            translation: "Shall we depart then?".to_string(),
+            speaker: None,
+        },
+        now,
     );
 }
 
-fn persona3_sticky(src_rect: Rect) -> StickySubtitle {
-    StickySubtitle {
-        bg_patch: None,
-        source_text: "それでは、早く出発しましょう。".into(),
-        trans: "Shall we depart then?".into(),
-        src_rect,
-        pos_x: src_rect.left,
-        pos_y: src_rect.top,
-        font_size: 22,
-        max_width: src_rect.width(),
-        est_height: src_rect.height(),
-        src_patch_sig: Some(vec![1; 256]),
-        border_sig: None,
-        bg_rgba: None,
-        bg_gradient: None,
-        text_style: None,
-        surface_palette: SurfacePalette::default(),
-        underlay_sig: None,
-        right_tail_sig: None,
-        mask_mode: MaskMode::InkPatch,
-        miss_count: 0,
-    }
+#[test]
+fn reconciler_treats_low_contrast_prefix_as_fragment_not_replacement() {
+    let now = Instant::now();
+    let mut engine = SceneEngine::new(engine_config());
+    seed_displayed_dialogue(&mut engine, now);
+    let prefix = dialogue_block(
+        "それでは",
+        Rect::from_xywh(300, 230, 130, 34),
+    );
+    let prefix_obs = observed(prefix, BlockRole::Dialogue);
+    assert_eq!(
+        classify_observation(&prefix_obs, engine.slots()),
+        ObservationRelation::FragmentOf(engine.slots()[0].id)
+    );
+    let effects = engine.step(ocr_event(&engine, vec![prefix_obs]), now);
+    assert!(request_fences(&effects).is_empty());
+    assert_eq!(engine.slots().len(), 1);
+    assert!(matches!(engine.slots()[0].content, SlotContent::Stable(_)));
+    assert_eq!(
+        engine.slots()[0]
+            .content
+            .displayed()
+            .unwrap()
+            .translation,
+        "Shall we depart then?"
+    );
 }
 
 #[test]
 fn reconciler_preserves_full_line_and_refreshes_patch_on_partial_prefix_despite_source_change()
 {
-    let src_rect = Rect::from_xywh(300, 230, 520, 34);
-    let sticky = persona3_sticky(src_rect);
-    let prefix = DialogueBlock {
-        lines: Vec::new(),
-        left: 300,
-        top: 230,
-        right: 300 + 520 / 4,
-        bottom: 264,
-        combined_text: "それでは".into(),
-        avg_line_height: 34,
-    };
-    let evidence = FrameEvidence {
-        sticky: vec![StickyEvidence {
-            inplace_unchanged: false,
-            source_unchanged: Some(false),
-            source_luma_only: false,
-            surface_only_change: false,
-            refreshed_patch_sig: Some(vec![7; 256]),
-        }],
-    };
-
-    let mut reconciler = SubtitleReconciler::new(2);
-    let mut current = vec![sticky];
+    let now = Instant::now();
+    let mut engine = SceneEngine::new(engine_config());
+    seed_displayed_dialogue(&mut engine, now);
+    let full_rect = Rect::from_xywh(300, 230, 520, 34);
+    let prefix = dialogue_block(
+        "それでは",
+        Rect::from_xywh(300, 230, 130, 34),
+    );
     for scan in 0..4 {
-        let res = reconciler.reconcile(
-            &current,
-            std::slice::from_ref(&prefix),
-            std::slice::from_ref(&prefix),
-            &evidence,
-        );
-        assert_eq!(
-            res.surviving.len(),
-            1,
-            "scan {scan}: full-line sticky must survive a partial prefix even when pixel evidence reports source_changed; new_blocks={:?}",
-            res.new_blocks
-        );
-        assert_eq!(res.surviving[0].trans, "Shall we depart then?");
-        assert_eq!(
-            res.surviving[0].src_patch_sig,
-            Some(vec![7; 256]),
-            "scan {scan}: partial OCR of the same line must move the patch baseline to the new dimmed frame so subsequent empty/missed OCR is not treated as a source change"
+        let effects = engine.step(
+            ocr_event(
+                &engine,
+                vec![observed(prefix.clone(), BlockRole::Dialogue)],
+            ),
+            now,
         );
         assert!(
-            res.new_blocks.is_empty(),
-            "scan {scan}: truncated prefix must never be queued for translation; new_blocks={:?}",
-            res.new_blocks
+            request_fences(&effects).is_empty(),
+            "scan {scan}: truncated prefix must never be queued for translation"
         );
-        assert!(!res.removed_any);
-        current = res.surviving;
+        assert_eq!(engine.slots().len(), 1);
+        assert!(matches!(engine.slots()[0].content, SlotContent::Stable(_)));
+        let displayed = engine.slots()[0].content.displayed().unwrap();
+        assert_eq!(displayed.translation, "Shall we depart then?");
+        assert_eq!(displayed.source.rect, full_rect);
+        assert_eq!(displayed.source.raw_text, "それでは、早く出発しましょう。");
     }
 }
 
 #[test]
 fn reconciles_punctuation_and_space_omission_in_partial_prefix_as_fragment() {
     let src_rect = Rect::from_xywh(300, 230, 520, 34);
-    let sticky = persona3_sticky(src_rect);
-    let mut reconciler = SubtitleReconciler::new(2);
+    let frag_rect = Rect::from_xywh(300, 230, 260, 34);
     for text in ["それでは早く", "それでは 早く", "それでは、早く"] {
-        let prefix = DialogueBlock {
-            lines: Vec::new(),
-            left: 300,
-            top: 230,
-            right: 300 + 520 / 2,
-            bottom: 264,
-            combined_text: text.into(),
-            avg_line_height: 34,
-        };
-        let res = reconciler.reconcile(
-            std::slice::from_ref(&sticky),
-            std::slice::from_ref(&prefix),
-            std::slice::from_ref(&prefix),
-            &FrameEvidence::with_source_unchanged(1, true),
-        );
-        assert_eq!(
-            res.surviving.len(),
-            1,
-            "fragment {text:?} with omitted punctuation/spacing must still match the full source line"
-        );
         assert!(
-            res.new_blocks.is_empty(),
-            "fragment {text:?} must not be queued; new_blocks={:?}",
-            res.new_blocks
+            is_ocr_fragment_of_source(
+                "それでは、早く出発しましょう。",
+                text,
+                frag_rect,
+                src_rect,
+            ),
+            "fragment {text:?} with omitted punctuation/spacing must still match the full source line"
         );
     }
 }
 
 #[test]
 fn luma_only_dimmed_sticky_is_not_scene_cut_evicted_by_disjoint_choice_ocr() {
-    let src_rect = Rect::from_xywh(300, 230, 520, 34);
-    let sticky = persona3_sticky(src_rect);
-    let choice = DialogueBlock {
-        lines: Vec::new(),
-        left: 480,
-        top: 120,
-        right: 640,
-        bottom: 160,
-        combined_text: "はい".into(),
-        avg_line_height: 40,
-    };
-    let evidence = FrameEvidence {
-        sticky: vec![StickyEvidence {
-            inplace_unchanged: false,
-            source_unchanged: Some(true),
-            source_luma_only: true,
-            surface_only_change: false,
-            refreshed_patch_sig: Some(vec![3; 256]),
-        }],
-    };
-    let mut reconciler = SubtitleReconciler::new(2);
-    let mut current = vec![sticky];
+    let now = Instant::now();
+    let mut engine = SceneEngine::new(engine_config());
+    seed_displayed_dialogue(&mut engine, now);
+    let choice = dialogue_block("はい", Rect::from_xywh(480, 120, 160, 40));
+    let effects = engine.step(
+        ocr_event(
+            &engine,
+            vec![observed(choice, BlockRole::Choice)],
+        ),
+        now,
+    );
+    let fences = request_fences(&effects);
+    assert_eq!(fences.len(), 1);
+    engine.step(
+        EngineEvent::TranslationCompleted {
+            fence: fences[0],
+            translation: "Yes".to_string(),
+            speaker: None,
+        },
+        now,
+    );
     for scan in 0..3 {
-        let res = reconciler.reconcile(
-            &current,
-            std::slice::from_ref(&choice),
-            std::slice::from_ref(&choice),
-            &evidence,
+        let effects = engine.step(EngineEvent::Tick, now);
+        assert!(request_fences(&effects).is_empty());
+        assert!(
+            engine.slots().iter().any(|slot| {
+                slot.content
+                    .displayed()
+                    .is_some_and(|d| d.translation == "Shall we depart then?")
+            }),
+            "scan {scan}: dimmed dialogue must not be evicted by disjoint choice OCR"
         );
-        assert_eq!(
-            res.surviving.len(),
-            1,
-            "scan {scan}: dimmed dialogue box must not be evicted by the scene-cut gate just because OCR now sees only the choice menu; surviving={:?}",
-            res.surviving
-        );
-        assert_eq!(res.surviving[0].trans, "Shall we depart then?");
-        assert_eq!(res.surviving[0].src_patch_sig, Some(vec![3; 256]));
-        assert!(!res.removed_any);
-        current = res.surviving;
     }
+    assert_eq!(engine.slots().len(), 2);
 }
 
 #[test]
@@ -656,15 +655,21 @@ fn dimmed_dialogue_box_stays_intact_while_choice_menu_is_ocr_visible() {
     tick_for(&mut session, &mut now, 1500, 60);
     {
         let st = state.lock().unwrap();
+        let still_displayed = session
+            .engine()
+            .slots()
+            .iter()
+            .filter_map(|s| s.content.displayed())
+            .any(|d| d.translation == "Shall we depart then?");
         assert!(
-            st.renders
-                .last()
-                .is_some_and(|r| r.iter().any(|t| t == "Shall we depart then?")),
+            still_displayed,
             "dimming with a choice menu visible must keep the full dialogue translation; renders={:?}",
             st.renders
         );
         assert!(
-            !st.renders.iter().any(|r| r.is_empty()),
+            st.renders
+                .iter()
+                .all(|r| r.iter().any(|t| t == "Shall we depart then?")),
             "dialogue overlay must never be dropped while dimmed; renders={:?}",
             st.renders
         );
@@ -679,10 +684,17 @@ fn dimmed_dialogue_box_stays_intact_while_choice_menu_is_ocr_visible() {
     tick_for(&mut session, &mut now, 1600, 60);
     let st = state.lock().unwrap();
     assert!(st.partial_prefix_lines > 0);
+    let still_displayed = session
+        .engine()
+        .slots()
+        .iter()
+        .filter_map(|s| s.content.displayed())
+        .any(|d| d.translation == "Shall we depart then?");
     assert!(
-        st.renders
-            .last()
-            .is_some_and(|r| r.iter().any(|t| t == "Shall we depart then?")),
+        still_displayed && st
+            .renders
+            .iter()
+            .all(|r| r.iter().any(|t| t == "Shall we depart then?")),
         "choice menu + low-contrast prefix OCR must keep the full dialogue translation; renders={:?}",
         st.renders
     );

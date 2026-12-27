@@ -5,12 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
-use waytrans_core::settle::StaticHudFilter;
-use waytrans_core::vn_layout::{VnLayoutTracker, VnSceneArchetype};
-use waytrans_core::{
-    CaptureTrust, Frame, OverlayItem, OverlayRenderer, Rect, Result as CoreResult, ScreenCapture,
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
+use waytrans_core::types::{
+    CaptureTrust, Frame, OverlayPresenter, Rect, RenderPlan, Result as CoreResult, ScreenCapture,
 };
+use waytrans_core::vn_layout::{StaticHudFilter, VnLayoutTracker, VnSceneArchetype};
 use waytrans_ocr::{read_blocks_from_frame, TesseractOcr};
 
 #[derive(Deserialize)]
@@ -82,6 +81,7 @@ struct FixtureCompositor {
     base_frame: Frame,
     renders: Vec<Vec<String>>,
     visibility_events: Vec<bool>,
+    previous_visible: bool,
 }
 
 struct FixtureCapture {
@@ -111,23 +111,16 @@ struct FixtureOverlay {
     shared: Arc<Mutex<FixtureCompositor>>,
 }
 
-impl OverlayRenderer for FixtureOverlay {
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        _source_obstacles: &[Rect],
-        _scan_offset: (i32, i32),
-    ) -> CoreResult<Vec<Rect>> {
+impl OverlayPresenter for FixtureOverlay {
+    fn present(&mut self, plan: RenderPlan) -> CoreResult<Vec<Rect>> {
         let mut st = self.shared.lock().unwrap();
         st.renders
-            .push(items.iter().map(|i| i.trans.clone()).collect());
+            .push(plan.items.iter().map(|i| i.trans.clone()).collect());
+        if plan.visible != st.previous_visible {
+            st.previous_visible = plan.visible;
+            st.visibility_events.push(plan.visible);
+        }
         Ok(Vec::new())
-    }
-
-    fn set_visible(&mut self, visible: bool) -> CoreResult<()> {
-        let mut st = self.shared.lock().unwrap();
-        st.visibility_events.push(visible);
-        Ok(())
     }
 }
 
@@ -174,13 +167,14 @@ fn real_persona4_fixture_stays_zero_extra_renders_and_clears_on_room() {
         base_frame: choices_frame,
         renders: Vec::new(),
         visibility_events: Vec::new(),
+        previous_visible: true,
     }));
 
     let worker = TranslationWorker::spawn_with_fn(|req| {
-        req.context_blocks
-            .iter()
-            .map(|b| format!("EN:{}", b.combined_text.trim()))
-            .collect()
+        Ok(TranslationOutput {
+            translation: format!("EN:{}", req.block.combined_text.trim()),
+            speaker: None,
+        })
     });
 
     let t0 = Instant::now();
@@ -200,7 +194,7 @@ fn real_persona4_fixture_stays_zero_extra_renders_and_clears_on_room() {
 
     let mut now = t0;
     for _ in 0..30 {
-        session.tick(now);
+        session.step_once(now);
         std::thread::sleep(Duration::from_millis(5));
         now += Duration::from_millis(40);
         if shared
@@ -227,7 +221,7 @@ fn real_persona4_fixture_stays_zero_extra_renders_and_clears_on_room() {
     }
 
     for _ in 0..15 {
-        session.tick(now);
+        session.step_once(now);
         now += Duration::from_millis(150);
     }
 
@@ -253,13 +247,21 @@ fn real_persona4_fixture_stays_zero_extra_renders_and_clears_on_room() {
         st.visibility_events.clear();
     }
     now += Duration::from_millis(700);
-    session.tick(now);
+    session.step_once(now);
+    now += Duration::from_millis(150);
+    {
+        let mut st = shared.lock().unwrap();
+        for px in st.base_frame.rgb.chunks_exact_mut(3) {
+            px[0] = px[0].saturating_add(32);
+        }
+    }
+    session.step_once(now);
 
     let st = shared.lock().unwrap();
     assert_eq!(
         st.renders.last(),
         Some(&Vec::<String>::new()),
-        "switching to no_text_room.png must clear all subtitles on the next tick"
+        "switching to no_text_room.png must clear all subtitles after absence confirmation"
     );
     assert!(
         st.visibility_events.is_empty(),

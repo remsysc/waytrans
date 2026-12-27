@@ -12,15 +12,16 @@ use clap::{Parser, ValueEnum};
 use tracing::info;
 use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
 use waytrans_core::layout::compute_smart_placement;
-use waytrans_core::live::{LivePhase, LiveSession, LiveSessionConfig, TextPipeSession};
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig};
+use waytrans_core::text_pipe::TextPipeSession;
 use waytrans_core::translator::{
     detect_local_ollama_model, find_profile_for_windows, unload_local_ollama_model,
     TranslatorService,
 };
 use waytrans_core::{
     load_appearance_config, AppearanceOverrides, ContrastMode, DialogueBlock, Engine, Frame,
-    MaskMode, OcclusionMode, OverlayAppearance, OverlayItem, OverlayRenderer, RegionSpec,
-    ScreenCapture,
+    MaskMode, OcclusionMode, OverlayAppearance, OverlayItem, OverlayPresenter, RegionSpec,
+    RenderPlan, ScreenCapture,
 };
 use waytrans_ocr::{
     read_blocks_from_frame, setup_japanese_models, setup_onnx_models, DynamicOcr, OcrBackendKind,
@@ -1236,11 +1237,8 @@ fn run_live_loop(args: &Args) -> i32 {
             let _ = session.set_paused(false);
             let deadline = Instant::now() + Duration::from_secs(10);
             while running.load(Ordering::SeqCst) && Instant::now() < deadline {
-                let next_delay = session.tick(Instant::now());
-                let state = session.state();
-                if state.in_flight_key.is_none()
-                    && matches!(state.phase, LivePhase::Idle | LivePhase::Displaying)
-                {
+                let next_delay = session.step_once(Instant::now());
+                if session.is_idle() {
                     break;
                 }
                 thread::sleep(next_delay.min(Duration::from_millis(50)));
@@ -1248,7 +1246,7 @@ fn run_live_loop(args: &Args) -> i32 {
             continue;
         }
 
-        let next_delay = session.tick(Instant::now());
+        let next_delay = session.step_once(Instant::now());
         thread::sleep(next_delay);
     }
 
@@ -1371,7 +1369,7 @@ fn run_oneshot(args: &Args) -> i32 {
             WaylandLayerOverlay::new_for_output(mon_w, mon_h, mon_name.as_deref(), appearance)
         {
             let scan_offset = (rx - mon_x, ry - mon_y);
-            let mut items = build_oneshot_overlay_items(
+            let items = build_oneshot_overlay_items(
                 &frame,
                 &blocks,
                 &translations,
@@ -1380,7 +1378,8 @@ fn run_oneshot(args: &Args) -> i32 {
                 mon_h as i32,
                 scan_offset,
             );
-            let _ = overlay.update_subtitles(&mut items, &[], scan_offset);
+            let plan = RenderPlan::visible(1, items, Vec::new(), scan_offset, Vec::new());
+            let _ = overlay.present(plan);
             let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
             thread::sleep(Duration::from_secs(wait_secs));
             overlay.shutdown();

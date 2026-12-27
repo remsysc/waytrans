@@ -261,7 +261,7 @@ impl BackgroundPatch {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OverlayItem {
     pub bg_patch: Option<std::sync::Arc<BackgroundPatch>>,
     pub pos_x: i32,
@@ -492,21 +492,48 @@ pub trait ScreenCapture: Send {
     }
 }
 
-/// Cross-platform click-through subtitle overlay renderer.
-pub trait OverlayRenderer: Send {
-    /// Measure/resolve collisions and render `items` on screen.
-    /// Returns rendered subtitle bounding rectangles in scan-local coordinates.
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        source_obstacles: &[Rect],
-        scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>>;
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderPlan {
+    pub epoch: u64,
+    pub visible: bool,
+    pub items: Vec<OverlayItem>,
+    pub source_obstacles: Vec<Rect>,
+    pub scan_offset: (i32, i32),
+    pub occluding_rects: Vec<Rect>,
+}
 
-    fn set_visible(&mut self, visible: bool) -> Result<()>;
-    fn set_occluding_rects(&mut self, _rects: &[Rect]) -> Result<()> {
-        Ok(())
+impl RenderPlan {
+    pub fn hidden(epoch: u64, scan_offset: (i32, i32), occluding_rects: Vec<Rect>) -> Self {
+        Self {
+            epoch,
+            visible: false,
+            items: Vec::new(),
+            source_obstacles: Vec::new(),
+            scan_offset,
+            occluding_rects,
+        }
     }
+
+    pub fn visible(
+        epoch: u64,
+        items: Vec<OverlayItem>,
+        source_obstacles: Vec<Rect>,
+        scan_offset: (i32, i32),
+        occluding_rects: Vec<Rect>,
+    ) -> Self {
+        Self {
+            epoch,
+            visible: true,
+            items,
+            source_obstacles,
+            scan_offset,
+            occluding_rects,
+        }
+    }
+}
+
+pub trait OverlayPresenter: Send {
+    fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>>;
     fn shutdown(&mut self) {}
 }
 

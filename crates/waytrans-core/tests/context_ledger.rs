@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use waytrans_core::context::Role;
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
-use waytrans_core::{
-    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
+use waytrans_core::types::{
+    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayPresenter, Rect, RenderPlan, Result,
     ScreenCapture,
 };
 
@@ -92,22 +92,15 @@ impl OcrEngine for MockOcr {
 }
 
 struct MockOverlay(Arc<Mutex<MockState>>);
-impl OverlayRenderer for MockOverlay {
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        _source_obstacles: &[Rect],
-        _scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>> {
+impl OverlayPresenter for MockOverlay {
+    fn present(&mut self, plan: RenderPlan) -> Result<Vec<Rect>> {
         let mut st = self.0.lock().unwrap();
-        st.rendered = items.iter().map(|i| i.trans.clone()).collect();
-        Ok(items
+        st.rendered = plan.items.iter().map(|i| i.trans.clone()).collect();
+        Ok(plan
+            .items
             .iter()
             .map(|i| Rect::from_xywh(i.pos_x, i.pos_y, i.max_width.max(40), i.est_height.max(20)))
             .collect())
-    }
-    fn set_visible(&mut self, _visible: bool) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -128,10 +121,10 @@ fn live_session_ledger_keeps_speaker_turns_across_scene_cuts() {
         rendered: Vec::new(),
     }));
     let worker = TranslationWorker::spawn_with_fn(|req| {
-        req.context_blocks
-            .iter()
-            .map(|b| format!("EN:{}", b.combined_text.trim()))
-            .collect()
+        Ok(TranslationOutput {
+            translation: format!("EN:{}", req.block.combined_text.trim()),
+            speaker: None,
+        })
     });
     let t0 = Instant::now();
     let mut session = LiveSession::with_worker(
@@ -146,7 +139,7 @@ fn live_session_ledger_keeps_speaker_turns_across_scene_cuts() {
 
     let mut now = t0;
     for _ in 0..30 {
-        session.tick(now);
+        session.step_once(now);
         now += Duration::from_millis(150);
         std::thread::yield_now();
         if session.context_store().len() >= 2 {
@@ -181,7 +174,7 @@ fn live_session_ledger_keeps_speaker_turns_across_scene_cuts() {
         }];
     }
     for _ in 0..30 {
-        session.tick(now);
+        session.step_once(now);
         now += Duration::from_millis(150);
         std::thread::yield_now();
         if session
@@ -231,10 +224,10 @@ fn stale_response_discarded_by_scene_gen_never_enters_ledger() {
                 .unwrap()
                 .recv_timeout(Duration::from_millis(400));
         }
-        req.context_blocks
-            .iter()
-            .map(|b| format!("EN:{}", b.combined_text.trim()))
-            .collect()
+        Ok(TranslationOutput {
+            translation: format!("EN:{}", req.block.combined_text.trim()),
+            speaker: None,
+        })
     });
 
     let t0 = Instant::now();
@@ -249,12 +242,10 @@ fn stale_response_discarded_by_scene_gen_never_enters_ledger() {
     );
 
     let mut now = t0;
-    // Trigger scene 1 request (blocked in worker).
     for _ in 0..4 {
-        session.tick(now);
+        session.step_once(now);
         now += Duration::from_millis(150);
     }
-    // Pause and resume advances scene_gen so the in-flight scene 1 response becomes stale.
     session.set_paused(true);
     {
         let mut st = state.lock().unwrap();
@@ -264,11 +255,13 @@ fn stale_response_discarded_by_scene_gen_never_enters_ledger() {
             text: "新しいシーンのセリフ".into(),
         }];
     }
-    let _ = gate_tx.send(());
     session.set_paused(false);
+    session.step_once(now);
+    now += Duration::from_millis(150);
+    let _ = gate_tx.send(());
 
     for _ in 0..20 {
-        session.tick(now);
+        session.step_once(now);
         now += Duration::from_millis(150);
         std::thread::yield_now();
         if session

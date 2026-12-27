@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use cosmic_text::{FontSystem, SwashCache};
 use tiny_skia::{Color, Pixmap};
 use waytrans_core::appearance::{relative_luminance, OverlayAppearance};
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
+use waytrans_core::runtime::{LiveSession, LiveSessionConfig, TranslationOutput, TranslationWorker};
 use waytrans_core::types::{
-    CaptureTrust, Frame, MaskMode, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
-    ScreenCapture,
+    CaptureTrust, Frame, MaskMode, OcrEngine, OcrLine, OverlayItem, OverlayPresenter, Rect,
+    RenderPlan, Result, ScreenCapture,
 };
 use waytrans_wayland::overlay::{prepare_draw_items, render_item_to_pixmap, PreparedDraw};
 
@@ -32,6 +32,7 @@ struct E2eSceneState {
     overlay_visible: bool,
     overlay_pixmap: Pixmap,
     renders_seen: usize,
+    pulse: bool,
 }
 
 impl E2eSceneState {
@@ -47,6 +48,7 @@ impl E2eSceneState {
             overlay_visible: true,
             overlay_pixmap: pixmap,
             renders_seen: 0,
+            pulse: false,
         }
     }
 
@@ -70,6 +72,8 @@ impl E2eSceneState {
                 }
             }
         };
+        let pulse_color = if self.pulse { [240, 40, 240] } else { [40, 240, 40] };
+        fill(&mut rgb, Rect::from_xywh(0, 0, 36, 36), pulse_color);
 
         // Pass 1: draw all dialogue/choice surfaces first so shared boxes never erase earlier lines.
         for reg in &self.regions {
@@ -266,21 +270,16 @@ impl RealWaylandRasterOverlay {
     }
 }
 
-impl OverlayRenderer for RealWaylandRasterOverlay {
-    fn update_subtitles(
-        &mut self,
-        items: &mut [OverlayItem],
-        source_obstacles: &[Rect],
-        scan_offset: (i32, i32),
-    ) -> Result<Vec<Rect>> {
+impl OverlayPresenter for RealWaylandRasterOverlay {
+    fn present(&mut self, mut plan: RenderPlan) -> Result<Vec<Rect>> {
         let (mon_w, mon_h) = {
             let st = self.state.lock().unwrap();
             (st.width as i32, st.height as i32)
         };
         let (prepared, masks) = prepare_draw_items(
-            items,
-            source_obstacles,
-            scan_offset,
+            &mut plan.items,
+            &plan.source_obstacles,
+            plan.scan_offset,
             mon_w,
             mon_h,
             &mut self.font_system,
@@ -302,13 +301,9 @@ impl OverlayRenderer for RealWaylandRasterOverlay {
         let mut st = self.state.lock().unwrap();
         st.prepared = prepared;
         st.overlay_pixmap = pixmap;
+        st.overlay_visible = plan.visible;
         st.renders_seen += 1;
         Ok(masks)
-    }
-
-    fn set_visible(&mut self, visible: bool) -> Result<()> {
-        self.state.lock().unwrap().overlay_visible = visible;
-        Ok(())
     }
 }
 
@@ -317,40 +312,41 @@ fn spawn_e2e_session(
     t0: Instant,
 ) -> LiveSession<E2eCapture, E2eOcr, RealWaylandRasterOverlay> {
     let worker = TranslationWorker::spawn_with_fn(|req| {
-        req.context_blocks
-            .iter()
-            .map(|b| match b.combined_text.trim() {
-                "お父さんは？" => "What about Dad?".into(),
-                "早起きだね" => "You're an early riser.".into(),
-                "菜々子だけだ。" => "It's just Nanako alone.".into(),
-                "落ち着け" => "Calm down.".into(),
-                "雪子に連絡を" => "Contact Yukiko.".into(),
-                "千枝に連絡を" => "Contact Chie.".into(),
-                "花村 陽介" => "Yosuke Hanamura".into(),
-                "どうなってんだ一体…？" => "What on earth is going on...?".into(),
-                "お、おっけ、分かってるって。" => "O-okay, I got it.".into(),
-                "【岡部倫太郎】" => "Rintaro Okabe".into(),
-                "機関の陰謀だ……\n電話レンジ(仮)を起動しろ！" => {
-                    "It's the Organization's conspiracy... Start the PhoneWave!".into()
-                }
-                "霧切響子" => "Kyoko Kirigiri".into(),
-                "……落ち着いて。まだ結論を急ぐ段階じゃないわ。" => {
-                    "...Calm down. It's too early to jump to conclusions.".into()
-                }
-                "？？？" => "???".into(),
-                "異議ありっ！その証言には明確な矛盾がある！" => {
-                    "Objection! There's a clear contradiction in that testimony!".into()
-                }
-                "証拠品を提示すれば全てが明らかになる！" => {
-                    "Presenting this evidence will make everything clear!".into()
-                }
-                "静かな雨が窓を叩いていた。" => "A quiet rain was tapping against the window.".into(),
-                "時計の針だけが規則正しく進んでいる。" => {
-                    "Only the hands of the clock kept ticking steadily.".into()
-                }
-                other => format!("EN:{other}"),
-            })
-            .collect()
+        let translation: String = match req.block.combined_text.trim() {
+            "お父さんは？" => "What about Dad?".into(),
+            "早起きだね" => "You're an early riser.".into(),
+            "菜々子だけだ。" => "It's just Nanako alone.".into(),
+            "落ち着け" => "Calm down.".into(),
+            "雪子に連絡を" => "Contact Yukiko.".into(),
+            "千枝に連絡を" => "Contact Chie.".into(),
+            "花村 陽介" => "Yosuke Hanamura".into(),
+            "どうなってんだ一体…？" => "What on earth is going on...?".into(),
+            "お、おっけ、分かってるって。" => "O-okay, I got it.".into(),
+            "【岡部倫太郎】" => "Rintaro Okabe".into(),
+            "機関の陰謀だ……\n電話レンジ(仮)を起動しろ！" => {
+                "It's the Organization's conspiracy... Start the PhoneWave!".into()
+            }
+            "霧切響子" => "Kyoko Kirigiri".into(),
+            "……落ち着いて。まだ結論を急ぐ段階じゃないわ。" => {
+                "...Calm down. It's too early to jump to conclusions.".into()
+            }
+            "？？？" => "???".into(),
+            "異議ありっ！その証言には明確な矛盾がある！" => {
+                "Objection! There's a clear contradiction in that testimony!".into()
+            }
+            "証拠品を提示すれば全てが明らかになる！" => {
+                "Presenting this evidence will make everything clear!".into()
+            }
+            "静かな雨が窓を叩いていた。" => "A quiet rain was tapping against the window.".into(),
+            "時計の針だけが規則正しく進んでいる。" => {
+                "Only the hands of the clock kept ticking steadily.".into()
+            }
+            other => format!("EN:{other}"),
+        };
+        Ok(TranslationOutput {
+            translation,
+            speaker: None,
+        })
     });
 
     let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(50))
@@ -380,7 +376,11 @@ fn step_until(
 ) -> Instant {
     let mut now = start;
     for _ in 0..max_ticks {
-        session.tick(now);
+        {
+            let mut st = state.lock().unwrap();
+            st.pulse = !st.pulse;
+        }
+        session.step_once(now);
         std::thread::sleep(Duration::from_millis(5));
         now += Duration::from_millis(40);
         if predicate(&state.lock().unwrap()) {
