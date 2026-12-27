@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use waytrans_core::context::Role;
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::{
-    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result, ScreenCapture,
+    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+    ScreenCapture,
 };
 
 #[derive(Clone)]
@@ -58,8 +59,8 @@ impl ScreenCapture for MockCap {
     fn monitor_geometry(&self) -> (i32, i32, u32, u32) {
         (0, 0, 1280, 720)
     }
-    fn captures_own_overlay(&self) -> bool {
-        false
+    fn capture_trust(&self) -> CaptureTrust {
+        CaptureTrust::Isolated
     }
 }
 

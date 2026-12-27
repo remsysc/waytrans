@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::types::{
-    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result, ScreenCapture,
+    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+    ScreenCapture,
 };
 
 struct SwitchableScene {
@@ -30,8 +31,8 @@ impl ScreenCapture for MockCapture {
         self.scan_geometry()
     }
 
-    fn captures_own_overlay(&self) -> bool {
-        false
+    fn capture_trust(&self) -> CaptureTrust {
+        CaptureTrust::Isolated
     }
 }
 

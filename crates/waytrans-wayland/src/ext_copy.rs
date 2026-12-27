@@ -1708,10 +1708,6 @@ impl ScreenCapture for ExtToplevelCapture {
         monitor
     }
 
-    fn captures_own_overlay(&self) -> bool {
-        false
-    }
-
     fn capture_trust(&self) -> CaptureTrust {
         CaptureTrust::Isolated
     }

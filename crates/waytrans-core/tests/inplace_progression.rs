@@ -1,10 +1,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use waytrans_core::appearance::SELF_CAPTURE_UNDERLAY_ALPHA;
 use waytrans_core::live::{LiveSession, LiveSessionConfig, TranslationWorker};
 use waytrans_core::types::{
-    Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
+    CaptureTrust, Frame, OcrEngine, OcrLine, OverlayItem, OverlayRenderer, Rect, Result,
     ScreenCapture,
 };
 
@@ -141,13 +140,12 @@ impl AlphaScene {
 
 struct AlphaCapture {
     state: Arc<Mutex<AlphaScene>>,
-    captures_overlay: bool,
 }
 
 impl ScreenCapture for AlphaCapture {
     fn capture(&mut self) -> Result<Frame> {
         let st = self.state.lock().unwrap();
-        Ok(st.render_frame(self.captures_overlay))
+        Ok(st.render_frame(false))
     }
 
     fn scan_geometry(&self) -> (i32, i32, u32, u32) {
@@ -159,8 +157,8 @@ impl ScreenCapture for AlphaCapture {
         self.scan_geometry()
     }
 
-    fn captures_own_overlay(&self) -> bool {
-        self.captures_overlay
+    fn capture_trust(&self) -> CaptureTrust {
+        CaptureTrust::Isolated
     }
 }
 
@@ -278,13 +276,11 @@ type ProgressionSession = LiveSession<AlphaCapture, SceneOcr, AlphaOverlay>;
 
 fn spawn_progression_session(
     state: &Arc<Mutex<AlphaScene>>,
-    captures_overlay: bool,
     t0: Instant,
 ) -> ProgressionSession {
     LiveSession::with_worker(
         AlphaCapture {
             state: Arc::clone(state),
-            captures_overlay,
         },
         SceneOcr {
             state: Arc::clone(state),
@@ -335,117 +331,10 @@ fn wait_for_render_count(
 }
 
 #[test]
-fn same_box_dialogue_progresses_immediately_with_single_underlay_peek() {
-    let state = Arc::new(Mutex::new(AlphaScene::progression()));
-    let t0 = Instant::now();
-    let mut session = spawn_progression_session(&state, true, t0);
-    let mut now = wait_for_render_count(&mut session, &state, t0, 2);
-    let initial_alphas = state.lock().unwrap().rendered_alphas.clone();
-    assert!(!initial_alphas.is_empty());
-    assert!(
-        initial_alphas.iter().all(|&a| a == SELF_CAPTURE_UNDERLAY_ALPHA),
-        "self-capturing inplace patches must use {SELF_CAPTURE_UNDERLAY_ALPHA} alpha, got {initial_alphas:?}"
-    );
-    {
-        let mut st = state.lock().unwrap();
-        st.renders.clear();
-        st.visibility_events.clear();
-        st.rendered_alphas.clear();
-    }
-    for _ in 0..4 {
-        session.tick(now);
-        now += Duration::from_millis(40);
-    }
-    {
-        let st = state.lock().unwrap();
-        assert_eq!(
-            st.renders.len(),
-            0,
-            "idle pre-change ticks must not re-render"
-        );
-        assert_eq!(
-            st.visibility_events.len(),
-            0,
-            "idle pre-change ticks must not blink"
-        );
-    }
-    {
-        let mut st = state.lock().unwrap();
-        st.dialogue.text = "日曜の朝はジュネス集合な!".into();
-        st.dialogue.rect = Rect::from_xywh(88, 184, 420, 58);
-    }
-    let change_tick = now;
-    let deadline = now + Duration::from_millis(700);
-    let mut updated_at = None;
-    let mut ticks_used = 0usize;
-    while now <= deadline {
-        session.tick(now);
-        ticks_used += 1;
-        std::thread::sleep(Duration::from_millis(4));
-        now += Duration::from_millis(40);
-        let last = state.lock().unwrap().renders.last().cloned();
-        if last.as_ref().is_some_and(|r| {
-            r.len() == 2
-                && r.contains(&"Yosuke Hanamura".to_string())
-                && r.contains(&scene_translation("日曜の朝はジュネス集合な!"))
-        }) {
-            updated_at = Some(now);
-            break;
-        }
-    }
-    assert!(
-        updated_at.is_some() && ticks_used <= 5,
-        "same-box progression should update within 5 ticks (used {ticks_used}); change_tick={change_tick:?} now={now:?} renders={:?}",
-        state.lock().unwrap().renders
-    );
-    let alphas_after_change = state.lock().unwrap().rendered_alphas.clone();
-    assert!(
-        alphas_after_change.iter().all(|&a| a == SELF_CAPTURE_UNDERLAY_ALPHA),
-        "inplace alpha must stay {SELF_CAPTURE_UNDERLAY_ALPHA} after progression: {alphas_after_change:?}"
-    );
-    {
-        let mut st = state.lock().unwrap();
-        let hide_count = st.visibility_events.iter().filter(|&&v| !v).count();
-        assert_eq!(
-            hide_count, 0,
-            "selective peek must progress dialogue without global hide-blinks: {:?}",
-            st.visibility_events
-        );
-        assert!(
-            st.renders
-                .iter()
-                .all(|r| r.contains(&"Yosuke Hanamura".to_string())),
-            "unchanged speaker nameplate must stay visible during selective peek: {:?}",
-            st.renders
-        );
-        st.renders.clear();
-        st.visibility_events.clear();
-    }
-    for _ in 0..5 {
-        session.tick(now);
-        now += Duration::from_millis(150);
-    }
-    {
-        let st = state.lock().unwrap();
-        assert_eq!(
-            st.renders.len(),
-            0,
-            "post-change idle ticks must not re-render"
-        );
-        assert_eq!(
-            st.visibility_events.len(),
-            0,
-            "post-change idle ticks must not blink"
-        );
-    }
-    session.shutdown();
-}
-
-#[test]
 fn alpha_scene_static_and_shimmer_ticks_have_zero_blinks_and_renders() {
     let state = Arc::new(Mutex::new(AlphaScene::progression()));
     let t0 = Instant::now();
-    let mut session = spawn_progression_session(&state, true, t0);
+    let mut session = spawn_progression_session(&state, t0);
     let mut now = wait_for_render_count(&mut session, &state, t0, 2);
     {
         let mut st = state.lock().unwrap();
@@ -498,7 +387,7 @@ fn alpha_scene_static_and_shimmer_ticks_have_zero_blinks_and_renders() {
 fn excluded_overlay_backend_uses_opaque_alpha_and_never_blinks() {
     let state = Arc::new(Mutex::new(AlphaScene::progression()));
     let t0 = Instant::now();
-    let mut session = spawn_progression_session(&state, false, t0);
+    let mut session = spawn_progression_session(&state, t0);
     let mut now = wait_for_render_count(&mut session, &state, t0, 2);
     let alphas = state.lock().unwrap().rendered_alphas.clone();
     assert!(
@@ -544,63 +433,10 @@ fn excluded_overlay_backend_uses_opaque_alpha_and_never_blinks() {
 }
 
 #[test]
-fn dark_on_light_same_box_progression_is_detected_by_minmax_underlay_sensor() {
-    let mut scene = AlphaScene::progression();
-    scene.box_bg = [248, 152, 16];
-    scene.speaker.fg = [24, 20, 16];
-    scene.dialogue.visible = false;
-    let state = Arc::new(Mutex::new(scene));
-    let t0 = Instant::now();
-    let mut session = spawn_progression_session(&state, true, t0);
-    let mut now = wait_for_render_count(&mut session, &state, t0, 1);
-    {
-        let mut st = state.lock().unwrap();
-        assert_eq!(
-            st.renders.last(),
-            Some(&vec!["Yosuke Hanamura".to_string()])
-        );
-        st.renders.clear();
-        st.visibility_events.clear();
-        st.speaker.text = "里中千枝".into();
-        st.speaker.rect = Rect::from_xywh(72, 124, 180, 46);
-    }
-    let mut updated = false;
-    for _ in 0..8 {
-        session.tick(now);
-        std::thread::sleep(Duration::from_millis(4));
-        now += Duration::from_millis(40);
-        if state
-            .lock()
-            .unwrap()
-            .renders
-            .last()
-            .is_some_and(|r| r == &vec!["Chie Satonaka".to_string()])
-        {
-            updated = true;
-            break;
-        }
-    }
-    assert!(
-        updated,
-        "dark-on-light nameplate change must trigger underlay peek; renders={:?}",
-        state.lock().unwrap().renders
-    );
-    let hide_count = state
-        .lock()
-        .unwrap()
-        .visibility_events
-        .iter()
-        .filter(|&&v| !v)
-        .count();
-    assert_eq!(hide_count, 1);
-    session.shutdown();
-}
-
-#[test]
 fn typewriter_same_box_progression_evicts_old_line_and_waits_for_complete_sentence() {
     let state = Arc::new(Mutex::new(AlphaScene::progression()));
     let t0 = Instant::now();
-    let mut session = spawn_progression_session(&state, true, t0);
+    let mut session = spawn_progression_session(&state, t0);
     let mut now = wait_for_render_count(&mut session, &state, t0, 2);
     {
         let mut st = state.lock().unwrap();
@@ -677,7 +513,7 @@ fn right_tail_growth_past_wider_inplace_overlay_evicts_stale_partial_subtitle() 
     scene.overlay_extra_w = 140;
     let state = Arc::new(Mutex::new(scene));
     let t0 = Instant::now();
-    let mut session = spawn_progression_session(&state, true, t0);
+    let mut session = spawn_progression_session(&state, t0);
     let mut now = wait_for_render_count(&mut session, &state, t0, 2);
     {
         let mut st = state.lock().unwrap();

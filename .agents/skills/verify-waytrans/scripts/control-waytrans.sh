@@ -89,7 +89,7 @@ cmd_doctor() {
 			echo "tool.$cmd: OK ($(command -v "$cmd"))"
 		else
 			echo "tool.$cmd: MISSING"
-			if [[ "$cmd" == "grim" || "$cmd" == "python3" ]]; then
+			if [[ "$cmd" == "python3" ]]; then
 				healthy=0
 			fi
 		fi
@@ -336,7 +336,7 @@ cmd_start_live() {
 	fi
 
 	mkdir -p "$RUN_DIR/cache" "$RUN_DIR/config" "$(dirname "$log_file")"
-	env -u RUST_LOG WAYTRANS_CAPTURE_BACKEND="${WAYTRANS_CAPTURE_BACKEND:-grim}" \
+	env -u RUST_LOG WAYTRANS_CAPTURE_BACKEND="${WAYTRANS_CAPTURE_BACKEND:-ext-copy}" \
 	XDG_CACHE_HOME="$RUN_DIR/cache" \
 	XDG_CONFIG_HOME="$RUN_DIR/config" \
 		"$BIN_PATH" --live --no-tray -V "$@" > "$log_file" 2>&1 &

@@ -12,7 +12,7 @@ use clap::{Parser, ValueEnum};
 use tracing::info;
 use waytrans_core::diff::{sample_background_patch, sample_text_block_style};
 use waytrans_core::layout::compute_smart_placement;
-use waytrans_core::live::{LiveSession, LiveSessionConfig, TextPipeSession};
+use waytrans_core::live::{LivePhase, LiveSession, LiveSessionConfig, TextPipeSession};
 use waytrans_core::translator::{
     detect_local_ollama_model, find_profile_for_windows, unload_local_ollama_model,
     TranslatorService,
@@ -27,7 +27,7 @@ use waytrans_ocr::{
 };
 
 use waytrans_wayland::{
-    check_capture_dependencies, check_slurp_dependency, copy_to_clipboard,
+    check_slurp_dependency, copy_to_clipboard,
     find_single_window_containing_rect, get_active_monitor_geometry, get_monitor_for_point,
     get_open_window_identities, hypr_ipc_paths, hypr_ipc_status, list_ext_toplevels,
     notify_fallback, probe_wayland_protocols, query_hypr_monitors_info, query_hypr_windows_info,
@@ -61,7 +61,7 @@ enum CliCaptureBackend {
     #[value(name = "ext-copy")]
     ExtCopy,
     Portal,
-    Grim,
+    Composited,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -132,9 +132,51 @@ impl From<CliCaptureBackend> for CaptureBackendPreference {
             CliCaptureBackend::Auto => CaptureBackendPreference::Auto,
             CliCaptureBackend::ExtCopy => CaptureBackendPreference::ExtCopy,
             CliCaptureBackend::Portal => CaptureBackendPreference::Portal,
-            CliCaptureBackend::Grim => CaptureBackendPreference::Grim,
+            CliCaptureBackend::Composited => CaptureBackendPreference::Composited,
         }
     }
+}
+
+fn validate_composited_live_contract(
+    backend: CliCaptureBackend,
+    allow_composited: bool,
+    no_overlay: bool,
+    manual_scan: bool,
+    non_overlapping: bool,
+    region: bool,
+    zone: CliZone,
+) -> std::result::Result<(), String> {
+    if backend != CliCaptureBackend::Composited {
+        return Ok(());
+    }
+    if !allow_composited {
+        return Err(
+            "--capture-backend composited requires --allow-composited (composited capture includes the waytrans overlay)"
+                .to_string(),
+        );
+    }
+    if no_overlay || manual_scan {
+        return Ok(());
+    }
+    if non_overlapping {
+        if region || matches!(zone, CliZone::Bottom) {
+            return Ok(());
+        }
+        return Err(
+            "--non-overlapping composited live capture requires a bounded scan region (--region or --zone bottom)"
+                .to_string(),
+        );
+    }
+    Err(
+        "composited live capture overlaps the overlay and cannot run continuously; pass --no-overlay, --manual-scan, or --non-overlapping with --zone bottom/--region"
+            .to_string(),
+    )
+}
+
+static MANUAL_SCAN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sigusr1(_: libc::c_int) {
+    MANUAL_SCAN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 
@@ -311,9 +353,18 @@ struct Args {
         env = "WAYTRANS_CAPTURE_BACKEND",
         value_enum,
         default_value_t = CliCaptureBackend::Auto,
-        help = "Wayland live capture backend ('auto', 'ext-copy', 'portal', or 'grim')"
+        help = "Wayland live capture backend ('auto', 'ext-copy', 'portal', or 'composited')"
     )]
     capture_backend: CliCaptureBackend,
+
+    #[arg(long, env = "WAYTRANS_ALLOW_COMPOSITED")]
+    allow_composited: bool,
+
+    #[arg(long)]
+    non_overlapping: bool,
+
+    #[arg(long)]
+    manual_scan: bool,
 
     #[arg(
         long,
@@ -486,7 +537,7 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
         CliInputMode::Stdin => "stdin pipe (zero-OCR)",
         CliInputMode::Vision => "vision",
     };
-    info!("Live capture backend: text-pipe ({input_desc}, captures_own_overlay=false)");
+    info!("Live capture backend: text-pipe ({input_desc}, trust=Isolated)");
 
     let calibrated_box: Option<waytrans_core::Rect> = if args.region {
         if let Err(e) = check_slurp_dependency() {
@@ -742,49 +793,6 @@ fn normalize_region_to_window(
     )))
 }
 
-fn open_portal_or_grim(
-    scan_x: i32,
-    scan_y: i32,
-    scan_w: u32,
-    scan_h: u32,
-    mon_x: i32,
-    mon_y: i32,
-    mon_w: u32,
-    mon_h: u32,
-) -> waytrans_core::Result<WaylandCapture> {
-    match WaylandCapture::open(
-        CaptureBackendPreference::Portal,
-        scan_x,
-        scan_y,
-        scan_w,
-        scan_h,
-        mon_x,
-        mon_y,
-        mon_w,
-        mon_h,
-    ) {
-        Ok(capture) => Ok(capture),
-        Err(portal_err) => {
-            check_capture_dependencies(false).map_err(|grim_err| {
-                waytrans_core::WaytransError::Capture(format!(
-                    "portal capture failed ({portal_err}) and grim fallback unavailable ({grim_err})"
-                ))
-            })?;
-            WaylandCapture::open(
-                CaptureBackendPreference::Grim,
-                scan_x,
-                scan_y,
-                scan_w,
-                scan_h,
-                mon_x,
-                mon_y,
-                mon_w,
-                mon_h,
-            )
-        }
-    }
-}
-
 fn run_list_windows() -> i32 {
     match list_ext_toplevels() {
         Ok(entries) => {
@@ -925,6 +933,21 @@ fn run_live_loop(args: &Args) -> i32 {
         return run_text_pipe_loop(args, &pid_path);
     }
 
+    if let Err(message) = validate_composited_live_contract(
+        args.capture_backend,
+        args.allow_composited,
+        args.no_overlay,
+        args.manual_scan,
+        args.non_overlapping,
+        args.region,
+        args.zone,
+    ) {
+        eprintln!("Capture contract error: {message}");
+        notify_fallback("Capture Error", &message, "waytrans");
+        let _ = fs::remove_file(&pid_path);
+        return 1;
+    }
+
     let use_fullscreen = !args.region;
     if !use_fullscreen {
         if let Err(e) = check_slurp_dependency() {
@@ -1042,7 +1065,8 @@ fn run_live_loop(args: &Args) -> i32 {
         (Engine::OpenAi, Some(m)) => format!("ollama:{m}"),
         _ => engine.as_str().to_string(),
     };
-    let mut capture_options = CaptureOpenOptions::default();
+    let mut capture_options =
+        CaptureOpenOptions::default().with_allow_composited(args.allow_composited);
     if let Some(window) = args.window.clone().or(auto_region_selector) {
         capture_options = capture_options.with_window(window);
     } else if use_fullscreen {
@@ -1054,22 +1078,23 @@ fn run_live_loop(args: &Args) -> i32 {
     if let Some(region) = ext_region {
         capture_options = capture_options.with_region(region);
     }
-    let capture = match if skip_ext_copy {
-        open_portal_or_grim(scan_x, scan_y, scan_w, scan_h, mon_x, mon_y, mon_w, mon_h)
+    let effective_preference = if skip_ext_copy {
+        CaptureBackendPreference::Portal
     } else {
-        WaylandCapture::open_with_options(
-            backend_preference,
-            capture_options,
-            scan_x,
-            scan_y,
-            scan_w,
-            scan_h,
-            mon_x,
-            mon_y,
-            mon_w,
-            mon_h,
-        )
-    } {
+        backend_preference
+    };
+    let capture = match WaylandCapture::open_with_options(
+        effective_preference,
+        capture_options,
+        scan_x,
+        scan_y,
+        scan_w,
+        scan_h,
+        mon_x,
+        mon_y,
+        mon_w,
+        mon_h,
+    ) {
         Ok(c) => c,
         Err(e) => {
             notify_fallback("Capture Error", &e.to_string(), "waytrans");
@@ -1082,9 +1107,9 @@ fn run_live_loop(args: &Args) -> i32 {
     let (_, _, overlay_mon_w, overlay_mon_h) = capture.monitor_geometry();
     let target_output = capture.monitor_name();
     info!(
-        "Live capture backend: {} (captures_own_overlay={})",
+        "Live capture backend: {} (trust={:?})",
         capture_backend_name,
-        capture.captures_own_overlay()
+        capture.capture_trust()
     );
 
     let overlay = match WaylandLayerOverlay::new_for_output(
@@ -1156,6 +1181,13 @@ fn run_live_loop(args: &Args) -> i32 {
         None
     };
 
+    if args.manual_scan {
+        MANUAL_SCAN_REQUESTED.store(false, Ordering::SeqCst);
+        unsafe {
+            libc::signal(libc::SIGUSR1, handle_sigusr1 as *const () as libc::sighandler_t);
+        }
+    }
+
     let base_interval = Duration::from_secs_f64(args.interval.max(0.05));
     let effective_psm = if !use_fullscreen || matches!(args.zone, CliZone::Bottom) {
         6
@@ -1180,6 +1212,7 @@ fn run_live_loop(args: &Args) -> i32 {
         Instant::now(),
     );
 
+    let mut startup_manual_scan = args.manual_scan;
     while running.load(Ordering::SeqCst) {
         let is_enabled = tray_state.enabled.load(Ordering::Relaxed);
         if session.set_paused(!is_enabled) {
@@ -1189,6 +1222,29 @@ fn run_live_loop(args: &Args) -> i32 {
         }
         if !is_enabled {
             thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+
+        if args.manual_scan {
+            let requested = std::mem::take(&mut startup_manual_scan)
+                || MANUAL_SCAN_REQUESTED.swap(false, Ordering::SeqCst);
+            if !requested {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            let _ = session.set_paused(true);
+            let _ = session.set_paused(false);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while running.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let next_delay = session.tick(Instant::now());
+                let state = session.state();
+                if state.in_flight_key.is_none()
+                    && matches!(state.phase, LivePhase::Idle | LivePhase::Displaying)
+                {
+                    break;
+                }
+                thread::sleep(next_delay.min(Duration::from_millis(50)));
+            }
             continue;
         }
 
@@ -1485,9 +1541,23 @@ mod tests {
             Args::try_parse_from(["waytrans", "--live", "--capture-backend", "portal"]).unwrap();
         assert_eq!(portal_args.capture_backend, CliCaptureBackend::Portal);
 
-        let grim_args =
-            Args::try_parse_from(["waytrans", "--live", "--capture-backend", "grim"]).unwrap();
-        assert_eq!(grim_args.capture_backend, CliCaptureBackend::Grim);
+        let composited_args = Args::try_parse_from([
+            "waytrans",
+            "--live",
+            "--capture-backend",
+            "composited",
+            "--allow-composited",
+            "--non-overlapping",
+            "--manual-scan",
+        ])
+        .unwrap();
+        assert_eq!(
+            composited_args.capture_backend,
+            CliCaptureBackend::Composited
+        );
+        assert!(composited_args.allow_composited);
+        assert!(composited_args.non_overlapping);
+        assert!(composited_args.manual_scan);
 
         let ext_args = Args::try_parse_from([
             "waytrans",
@@ -1512,6 +1582,96 @@ mod tests {
         let doctor_args = Args::try_parse_from(["waytrans", "--doctor"]).unwrap();
         assert!(doctor_args.doctor);
         assert!(!doctor_args.list_windows);
+    }
+
+    #[test]
+    fn composited_contract_requires_allow_composited() {
+        let result = validate_composited_live_contract(
+            CliCaptureBackend::Composited,
+            false,
+            false,
+            false,
+            false,
+            true,
+            CliZone::Bottom,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn composited_contract_rejects_continuous_overlapping_mode() {
+        let result = validate_composited_live_contract(
+            CliCaptureBackend::Composited,
+            true,
+            false,
+            false,
+            false,
+            false,
+            CliZone::All,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn composited_contract_rejects_non_overlapping_fullscreen_zone() {
+        let result = validate_composited_live_contract(
+            CliCaptureBackend::Composited,
+            true,
+            false,
+            false,
+            true,
+            false,
+            CliZone::All,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn composited_contract_accepts_non_overlapping_bounded_roi() {
+        assert!(validate_composited_live_contract(
+            CliCaptureBackend::Composited,
+            true,
+            false,
+            false,
+            true,
+            false,
+            CliZone::Bottom,
+        )
+        .is_ok());
+        assert!(validate_composited_live_contract(
+            CliCaptureBackend::Composited,
+            true,
+            false,
+            false,
+            true,
+            true,
+            CliZone::All,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn composited_contract_accepts_manual_scan_and_no_overlay() {
+        assert!(validate_composited_live_contract(
+            CliCaptureBackend::Composited,
+            true,
+            false,
+            true,
+            false,
+            false,
+            CliZone::All,
+        )
+        .is_ok());
+        assert!(validate_composited_live_contract(
+            CliCaptureBackend::Composited,
+            true,
+            true,
+            false,
+            false,
+            false,
+            CliZone::All,
+        )
+        .is_ok());
     }
 
     #[test]
