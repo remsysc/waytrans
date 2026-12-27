@@ -9,6 +9,7 @@ pub mod preprocess;
 pub mod runtime;
 pub mod scene;
 pub mod text_pipe;
+pub mod trace;
 pub mod translator;
 pub mod types;
 pub mod vn_layout;

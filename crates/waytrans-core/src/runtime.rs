@@ -21,6 +21,7 @@ use crate::ocr::read_blocks_from_frame;
 use crate::scene::{
     Epoch, Fence, ObservedBlock, PresentationStyle, SlotContent,
 };
+use crate::trace::{TraceEventKind, TraceLogger};
 use crate::types::{
     boxes_overlap, DialogueBlock, Frame, MaskMode, OcclusionMode, OcrEngine, OverlayPresenter,
     Rect, ScreenCapture,
@@ -364,6 +365,7 @@ pub struct LiveSession<C, O, P> {
     last_occluding_rects: Vec<Rect>,
     last_frame_sig: Option<Vec<u8>>,
     paused: bool,
+    trace: Option<TraceLogger>,
 }
 
 impl<C, O, P> LiveSession<C, O, P>
@@ -409,6 +411,9 @@ where
             mon_w,
             mon_h,
         };
+        let trace = TraceLogger::from_env();
+        let mut engine = SceneEngine::new(engine_config);
+        engine.set_trace_enabled(trace.is_some());
         let profile = translator
             .as_ref()
             .and_then(|t| t.profile.clone())
@@ -425,7 +430,7 @@ where
             overlay,
             worker,
             config,
-            engine: SceneEngine::new(engine_config),
+            engine,
             context_store: ContextStore::for_profile(profile),
             hud_filter: StaticHudFilter::default(),
             vn_layout,
@@ -438,7 +443,14 @@ where
             last_occluding_rects: Vec::new(),
             last_frame_sig: None,
             paused: false,
+            trace,
         }
+    }
+
+    pub fn with_trace_logger(mut self, trace: Option<TraceLogger>) -> Self {
+        self.engine.set_trace_enabled(trace.is_some());
+        self.trace = trace;
+        self
     }
 
     pub fn engine(&self) -> &SceneEngine {
@@ -466,9 +478,7 @@ where
             return false;
         }
         self.paused = paused;
-        let effects = self
-            .engine
-            .step(EngineEvent::PausedChanged { paused }, Instant::now());
+        let effects = self.step_engine(EngineEvent::PausedChanged { paused }, Instant::now());
         self.apply_effects(effects);
         true
     }
@@ -485,7 +495,7 @@ where
             Ok(frame) => frame,
             Err(err) => {
                 warn!("Capture failed: {err}");
-                let effects = self.engine.step(EngineEvent::Tick, now);
+                let effects = self.step_engine(EngineEvent::Tick, now);
                 self.apply_effects(effects);
                 return self.next_delay();
             }
@@ -507,7 +517,7 @@ where
                         viewport_w: frame.width as i32,
                         viewport_h: frame.height as i32,
                     };
-                    let effects = self.engine.step(event, now);
+                    let effects = self.step_engine(event, now);
                     self.apply_effects(effects);
                 }
                 Err(err) => {
@@ -515,7 +525,7 @@ where
                 }
             }
         } else {
-            let effects = self.engine.step(EngineEvent::Tick, now);
+            let effects = self.step_engine(EngineEvent::Tick, now);
             self.apply_effects(effects);
         }
         self.next_delay()
@@ -536,8 +546,26 @@ where
                     speaker: result.speaker,
                 }
             };
-            let effects = self.engine.step(event, now);
+            let effects = self.step_engine(event, now);
             self.apply_effects(effects);
+        }
+    }
+
+    fn step_engine(&mut self, event: EngineEvent, now: Instant) -> Vec<EngineEffect> {
+        let effects = self.engine.step(event, now);
+        self.flush_trace();
+        effects
+    }
+
+    fn flush_trace(&mut self) {
+        let events: Vec<TraceEventKind> = self.engine.drain_trace();
+        if events.is_empty() {
+            return;
+        }
+        if let Some(trace) = self.trace.as_ref() {
+            for event in events {
+                trace.record(event);
+            }
         }
     }
 
@@ -646,7 +674,7 @@ where
                 mon_w,
                 mon_h,
             };
-            let effects = self.engine.step(event, now);
+            let effects = self.step_engine(event, now);
             self.apply_effects(effects);
         } else {
             let event = EngineEvent::WindowMoved {
@@ -654,7 +682,7 @@ where
                 mon_w,
                 mon_h,
             };
-            let effects = self.engine.step(event, now);
+            let effects = self.step_engine(event, now);
             self.apply_effects(effects);
         }
     }
@@ -669,7 +697,7 @@ where
             ),
         };
         self.last_occluding_rects = occluding_rects.clone();
-        let effects = self.engine.step(
+        let effects = self.step_engine(
             EngineEvent::OcclusionChanged {
                 occluding_rects,
                 target_focused,
