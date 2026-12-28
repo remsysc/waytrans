@@ -23,7 +23,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Python gate tests
-        run: python3 -m unittest tests.test_bump_version tests.test_live_recording_gate
+        run: |
+          python3 -m unittest tests.test_bump_version tests.test_live_recording_gate tests.test_install_script
+          bash -n install.sh
       - name: Workspace validation (strict fixtures)
         run: ./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures
       - name: Multi-VN e2e pipeline
