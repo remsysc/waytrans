@@ -33,7 +33,7 @@ use waytrans_wayland::{
     get_open_window_identities, hypr_ipc_paths, hypr_ipc_status, list_ext_toplevels,
     notify_fallback, probe_wayland_protocols, query_hypr_monitors_info, query_hypr_windows_info,
     select_region_slurp, which_exists, CaptureBackendPreference, CaptureOpenOptions,
-    GrimCapture, HyprWindowInfo, WaylandCapture, WaylandLayerOverlay,
+    GrimCapture, HyprMonitorInfo, HyprWindowInfo, WaylandCapture, WaylandLayerOverlay,
 };
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -744,30 +744,51 @@ fn window_matches_selector(window: &HyprWindowInfo, selector: &str) -> bool {
         || window.initial_class.to_ascii_lowercase().contains(&lower)
 }
 
-fn profile_matched_window_identifiers() -> Vec<String> {
-    let clients = query_hypr_windows_info();
+fn profile_matched_window_identifiers_for(
+    clients: &[HyprWindowInfo],
+    monitors: &[HyprMonitorInfo],
+) -> Vec<String> {
     let mut matched = Vec::new();
     for client in clients {
-        let Some(stable_id) = client.stable_id.filter(|s| !s.is_empty()) else {
+        if !client.mapped || client.hidden {
+            continue;
+        }
+        let Some(stable_id) = client.stable_id.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
+        let on_active_workspace = monitors
+            .iter()
+            .find(|m| m.id == client.monitor_id)
+            .and_then(|m| m.active_workspace_id)
+            .zip(client.workspace_id)
+            .map(|(active, workspace)| active == workspace)
+            .unwrap_or(false);
+        if !on_active_workspace {
+            continue;
+        }
         let title = if !client.title.is_empty() {
-            client.title
+            client.title.clone()
         } else {
-            client.initial_title
+            client.initial_title.clone()
         };
         let class = if !client.class.is_empty() {
-            client.class
+            client.class.clone()
         } else {
-            client.initial_class
+            client.initial_class.clone()
         };
         if find_profile_for_windows(&[(title, class)], None).is_some()
-            && !matched.contains(&stable_id)
+            && !matched.iter().any(|id| id == stable_id)
         {
-            matched.push(stable_id);
+            matched.push(stable_id.to_string());
         }
     }
     matched
+}
+
+fn profile_matched_window_identifiers() -> Vec<String> {
+    let clients = query_hypr_windows_info();
+    let monitors = query_hypr_monitors_info();
+    profile_matched_window_identifiers_for(&clients, &monitors)
 }
 
 fn normalize_region_to_window(
@@ -1233,8 +1254,7 @@ fn run_live_loop(args: &Args) -> i32 {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            let _ = session.set_paused(true);
-            let _ = session.set_paused(false);
+            session.trigger_manual_scan();
             let deadline = Instant::now() + Duration::from_secs(10);
             while running.load(Ordering::SeqCst) && Instant::now() < deadline {
                 let next_delay = session.step_once(Instant::now());
@@ -1671,6 +1691,59 @@ mod tests {
             CliZone::All,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn profile_matched_windows_exclude_hidden_unmapped_and_other_workspaces() {
+        let monitor = HyprMonitorInfo {
+            id: 0,
+            name: Some("DP-1".into()),
+            x: 0,
+            y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale: 1.0,
+            focused: true,
+            active_workspace_id: Some(1),
+        };
+        let window = |stable_id: &str,
+                      mapped: bool,
+                      hidden: bool,
+                      monitor_id: i32,
+                      workspace_id: Option<i32>| HyprWindowInfo {
+            address: format!("0x{stable_id}"),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            monitor_id,
+            workspace_id,
+            mapped,
+            hidden,
+            floating: false,
+            pinned: false,
+            focus_history_id: 1,
+            fullscreen: 0,
+            stable_id: Some(stable_id.into()),
+            title: "Persona 4 Golden".into(),
+            class: "steam_app_1113000".into(),
+            initial_title: String::new(),
+            initial_class: String::new(),
+        };
+        let clients = vec![
+            window("visible", true, false, 0, Some(1)),
+            window("hidden", true, true, 0, Some(1)),
+            window("unmapped", false, false, 0, Some(1)),
+            window("other-workspace", true, false, 0, Some(2)),
+            window("other-monitor", true, false, 1, Some(1)),
+        ];
+        assert_eq!(
+            profile_matched_window_identifiers_for(&clients, &[monitor])
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["visible"]
+        );
     }
 
     #[test]

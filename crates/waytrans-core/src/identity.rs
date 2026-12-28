@@ -220,7 +220,10 @@ pub fn classify_observation(obs: &ObservedBlock, slots: &[SceneSlot]) -> Observa
         let matched_same = texts
             .into_iter()
             .flatten()
-            .any(|slot_text| is_same_source_text(slot_text, obs_text, 0.85));
+            .any(|slot_text| {
+                is_same_source_text(slot_text, obs_text, 0.85)
+                    && !is_grown_sentence(slot_text, obs_text)
+            });
         if matched_same && spatial_match(slot.rect, obs_rect) {
             let area = overlap_area(slot.rect, obs_rect);
             if best_same.map_or(true, |(best, _)| area > best) {

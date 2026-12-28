@@ -7,7 +7,7 @@ use crate::context::{
     ContextStore, Role, TurnRecord, DEFAULT_CONTEXT_BUDGET_CHARS,
 };
 use crate::layout::compute_smart_placement;
-use crate::runtime::{TranslationJob, TranslationWorker};
+use crate::runtime::{BatchSlotTarget, TranslationBatchJob, TranslationWorker};
 use crate::scene::{ContentRev, Epoch, Fence, SlotId};
 use crate::translator::TranslatorService;
 use crate::types::{
@@ -477,31 +477,28 @@ impl<P: OverlayPresenter> TextPipeSession<P> {
             self.scene_gen,
             DEFAULT_CONTEXT_BUDGET_CHARS,
         );
+        let classified_blocks: Vec<crate::vn_layout::ClassifiedBlock> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| crate::vn_layout::ClassifiedBlock {
+                block: b.clone(),
+                role: if has_speaker && i == 0 {
+                    crate::vn_layout::BlockRole::Speaker
+                } else {
+                    crate::vn_layout::BlockRole::Dialogue
+                },
+                speaker: if has_speaker && i == 0 {
+                    None
+                } else {
+                    incoming.speaker.clone()
+                },
+            })
+            .collect();
+        let mut targets = Vec::with_capacity(blocks.len());
         for (idx, block) in blocks.iter().enumerate() {
             let slot_id = SlotId(idx as u64 + 1);
             let (role_name, speaker) = classified[idx].clone();
-            let role = if role_name == "speaker" {
-                crate::vn_layout::BlockRole::Speaker
-            } else {
-                crate::vn_layout::BlockRole::Dialogue
-            };
-            let classified_blocks = blocks
-                .iter()
-                .enumerate()
-                .map(|(i, b)| crate::vn_layout::ClassifiedBlock {
-                    block: b.clone(),
-                    role: if has_speaker && i == 0 {
-                        crate::vn_layout::BlockRole::Speaker
-                    } else {
-                        crate::vn_layout::BlockRole::Dialogue
-                    },
-                    speaker: if has_speaker && i == 0 {
-                        None
-                    } else {
-                        incoming.speaker.clone()
-                    },
-                })
-                .collect();
+            let role = classified_blocks[idx].role;
             let fence = Fence {
                 epoch: Epoch(self.scene_gen),
                 slot_id,
@@ -510,19 +507,23 @@ impl<P: OverlayPresenter> TextPipeSession<P> {
             self.current_blocks
                 .push((slot_id, block.clone(), role_name, speaker));
             self.expected.insert(slot_id);
-            self.worker.submit(TranslationJob {
+            targets.push(BatchSlotTarget {
                 fence,
                 block: block.clone(),
                 role,
-                context_blocks: blocks.clone(),
-                classified_blocks,
-                context_pack: Some(Arc::clone(&context_pack)),
-                viewport_height: self.mon_h as i32,
-                source_lang: self.source_lang.clone(),
-                target_lang: self.target_lang.clone(),
-                proved_speaker_slot: false,
+                target_idx: idx,
             });
         }
+        self.worker.submit_batch(TranslationBatchJob {
+            context_blocks: blocks,
+            classified_blocks,
+            context_pack: Some(Arc::clone(&context_pack)),
+            viewport_height: self.mon_h as i32,
+            source_lang: self.source_lang.clone(),
+            target_lang: self.target_lang.clone(),
+            proved_speaker_slot: false,
+            targets,
+        });
         true
     }
 

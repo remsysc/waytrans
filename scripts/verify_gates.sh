@@ -12,7 +12,7 @@ RUN_IDLE_CPU=0
 RUN_GEOMETRY=0
 SOAK_SECONDS=0
 IDLE_SECONDS=10
-CAPTURE_BACKEND="grim"
+CAPTURE_BACKEND="ext-copy"
 
 usage() {
 	cat <<'EOF'
@@ -21,7 +21,7 @@ Usage: scripts/verify_gates.sh [options]
   --idle-cpu [SECS]      Measure idle CPU% at --interval 0.15 (gate < 2%) and --stop-live latency (gate < 1500 ms)
   --geometry             Verify live Wayland OutputHandler geometry against compositor bounds (Hyprland/Sway/River)
   --soak <SECS>          Run continuous live soak (e.g. 30 for smoke, 3600 for 1h PRD gate) tracking crashes and RSS
-  --capture-backend <B>  Capture backend for live runs: auto, portal, or grim (default: grim for non-interactive runs)
+  --capture-backend <B>  Capture backend for live runs: auto, ext-copy, portal, or composited (default: ext-copy for non-interactive runs)
   --all                  Run --unit, --geometry, --idle-cpu 10, and --soak 15
 EOF
 }

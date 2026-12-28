@@ -1,7 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::diff::{
+    has_significant_change, patch_changed_only_by_inverted_luma_transform,
+    patch_changed_only_by_luma_transform, region_patch_signature, sample_background_patch,
+    sample_text_block_style,
+};
 use crate::identity::{
     classify_observation, is_same_source_text, normalize_source_text, ObservationRelation,
 };
@@ -12,7 +17,8 @@ use crate::scene::{
 };
 use crate::trace::{hash_text, item_summaries, TraceEventKind, TraceRelationSummary};
 use crate::types::{
-    boxes_overlap, DialogueBlock, MaskMode, OcclusionMode, OverlayItem, Rect, RenderPlan,
+    boxes_overlap, BackgroundGradient, DialogueBlock, Frame, MaskMode, OcclusionMode, OverlayItem,
+    Rect, RenderPlan, TextBlockStyle,
 };
 use crate::vn_layout::{BlockRole, ClassifiedBlock};
 
@@ -78,6 +84,7 @@ pub enum EngineEvent {
     PausedChanged {
         paused: bool,
     },
+    CaptureLost,
     Tick,
 }
 
@@ -110,6 +117,9 @@ pub struct SceneEngine {
     last_observed_blocks: Vec<DialogueBlock>,
     last_classified_blocks: Vec<ClassifiedBlock>,
     last_viewport_h: i32,
+    slot_seen_patches: HashMap<SlotId, Vec<u8>>,
+    slot_latest_patches: HashMap<SlotId, Vec<u8>>,
+    last_absent: HashSet<SlotId>,
     trace_enabled: bool,
     trace_buffer: Vec<TraceEventKind>,
 }
@@ -139,6 +149,9 @@ impl SceneEngine {
             last_observed_blocks: Vec::new(),
             last_classified_blocks: Vec::new(),
             last_viewport_h,
+            slot_seen_patches: HashMap::new(),
+            slot_latest_patches: HashMap::new(),
+            last_absent: HashSet::new(),
             trace_enabled: false,
             trace_buffer: Vec::new(),
         }
@@ -175,7 +188,23 @@ impl SceneEngine {
         self.trace_enabled
     }
 
-    pub fn step(&mut self, event: EngineEvent, now: Instant) -> Vec<EngineEffect> {
+    pub fn has_pending_absence_confirmation(&self) -> bool {
+        self.slots.iter().any(|slot| slot.absent_streak > 0)
+    }
+
+    pub fn step_with_frame(
+        &mut self,
+        event: EngineEvent,
+        frame: Option<&Frame>,
+        now: Instant,
+    ) -> Vec<EngineEffect> {
+        if let Some(frame) = frame {
+            for slot in &self.slots {
+                if let Some(sig) = region_patch_signature(frame, slot.rect) {
+                    self.slot_latest_patches.insert(slot.id, sig);
+                }
+            }
+        }
         let mut effects = Vec::new();
         match event {
             EngineEvent::OcrObserved {
@@ -191,14 +220,21 @@ impl SceneEngine {
                     self.epoch = epoch;
                 }
                 self.last_viewport_h = viewport_h;
-                self.handle_observation(blocks, now, &mut effects);
+                self.handle_observation(blocks, frame, now, &mut effects);
             }
             EngineEvent::TranslationCompleted {
                 fence,
                 translation,
                 speaker,
             } => {
-                self.handle_translation_completed(fence, translation, speaker, now, &mut effects);
+                self.handle_translation_completed(
+                    fence,
+                    translation,
+                    speaker,
+                    frame,
+                    now,
+                    &mut effects,
+                );
             }
             EngineEvent::TranslationFailed { fence, reason: _ } => {
                 let retry_at = now + self.config.retry_backoff;
@@ -245,6 +281,9 @@ impl SceneEngine {
                 self.last_observed.clear();
                 self.last_observed_blocks.clear();
                 self.last_classified_blocks.clear();
+                self.slot_seen_patches.clear();
+                self.slot_latest_patches.clear();
+                self.last_absent.clear();
                 self.last_viewport_h = scan_h as i32;
                 effects.push(EngineEffect::CancelEpoch(old_epoch));
             }
@@ -258,12 +297,28 @@ impl SceneEngine {
             EngineEvent::PausedChanged { paused } => {
                 self.paused = paused;
             }
+            EngineEvent::CaptureLost => {
+                let old_epoch = self.epoch;
+                self.epoch = Epoch(self.epoch.0.wrapping_add(1));
+                self.slots.clear();
+                self.last_observed.clear();
+                self.last_observed_blocks.clear();
+                self.last_classified_blocks.clear();
+                self.slot_seen_patches.clear();
+                self.slot_latest_patches.clear();
+                self.last_absent.clear();
+                effects.push(EngineEffect::CancelEpoch(old_epoch));
+            }
             EngineEvent::Tick => {
                 self.handle_tick(now, &mut effects);
             }
         }
         self.present_if_changed(&mut effects);
         effects
+    }
+
+    pub fn step(&mut self, event: EngineEvent, now: Instant) -> Vec<EngineEffect> {
+        self.step_with_frame(event, None, now)
     }
 
     fn alloc_rev(&mut self) -> ContentRev {
@@ -275,12 +330,14 @@ impl SceneEngine {
     fn handle_observation(
         &mut self,
         blocks: Vec<ObservedBlock>,
+        frame: Option<&Frame>,
         now: Instant,
         effects: &mut Vec<EngineEffect>,
     ) {
         self.last_observed = blocks.clone();
         self.last_observed_blocks = blocks.iter().map(|o| o.block.clone()).collect();
         self.last_classified_blocks = build_classified(&blocks);
+        self.last_absent.clear();
 
         let choice_count = blocks
             .iter()
@@ -293,9 +350,7 @@ impl SceneEngine {
                 .filter(|s| {
                     s.role == BlockRole::Choice
                         && s.group_id.is_some()
-                        && blocks.iter().any(|o| {
-                            boxes_overlap(s.rect, o.block.rect(), 24)
-                        })
+                        && blocks.iter().any(|o| boxes_overlap(s.rect, o.block.rect(), 24))
                 })
                 .filter_map(|s| s.group_id)
                 .next();
@@ -324,6 +379,7 @@ impl SceneEngine {
 
         let mut seen: HashSet<SlotId> = HashSet::new();
         for obs in &blocks {
+            let obs_patch = frame.and_then(|f| region_patch_signature(f, obs.block.rect()));
             let relation = classify_observation(obs, &self.slots);
             if self.trace_enabled {
                 let slot_id = match relation {
@@ -343,9 +399,46 @@ impl SceneEngine {
             match relation {
                 ObservationRelation::Same(id) => {
                     if let Some(idx) = self.slots.iter().position(|s| s.id == id) {
-                        let rect = obs.block.rect();
+                        let geometry_within =
+                            rects_within_deadband(self.slots[idx].rect, obs.block.rect());
+                        let pending_fence = self.slots[idx].content.pending().map(|p| p.fence);
+                        if let Some(fence) = pending_fence {
+                            let pending_same = self.slots[idx]
+                                .content
+                                .pending()
+                                .map(|p| {
+                                    is_same_source_text(
+                                        &p.source.raw_text,
+                                        &obs.block.combined_text,
+                                        0.85,
+                                    )
+                                })
+                                .unwrap_or(false);
+                            if !pending_same
+                                && self.slots[idx].content.cancel_replace(fence)
+                            {
+                                effects.push(EngineEffect::CancelTranslation(fence));
+                            }
+                        }
+                        let old_style = self.slots[idx]
+                            .content
+                            .displayed()
+                            .map(|d| d.style.clone())
+                            .or_else(|| self.slots[idx].content.pending().map(|p| p.style.clone()));
+                        let effective_patch = if geometry_within {
+                            self.slot_latest_patches
+                                .get(&id)
+                                .cloned()
+                                .or_else(|| obs_patch.clone())
+                        } else {
+                            obs_patch.clone()
+                        };
                         let slot = &mut self.slots[idx];
-                        slot.rect = rect;
+                        if !geometry_within {
+                            let rect = obs.block.rect();
+                            slot.rect = rect;
+                            update_source_rect(&mut slot.content, rect);
+                        }
                         slot.role = obs.role;
                         slot.last_seen_at = now;
                         slot.absent_streak = 0;
@@ -356,15 +449,44 @@ impl SceneEngine {
                         } else {
                             slot.group_id = None;
                         }
-                        update_source_rect(&mut slot.content, rect);
-                        let _ = slot.content.update_style(obs.style.clone());
+                        let style_changed = old_style
+                            .as_ref()
+                            .map(|old| !styles_within_deadband(old, &obs.style))
+                            .unwrap_or(true);
+                        if style_changed {
+                            let _ = slot.content.update_style(obs.style.clone());
+                        }
+                        if let Some(sig) = effective_patch {
+                            if !geometry_within {
+                                self.slot_latest_patches.insert(id, sig.clone());
+                            }
+                            update_source_patch(&mut slot.content, sig.clone());
+                            self.slot_seen_patches.insert(id, sig);
+                        }
                         seen.insert(id);
                     }
                 }
                 ObservationRelation::FragmentOf(id) => {
-                    if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
-                        slot.last_seen_at = now;
-                        slot.absent_streak = 0;
+                    if let Some(idx) = self.slots.iter().position(|s| s.id == id) {
+                        if self.should_promote_fragment(id) {
+                            if obs.role == BlockRole::Choice {
+                                if let Some(group) = choice_group {
+                                    self.slots[idx].group_id = Some(group);
+                                }
+                            } else {
+                                self.slots[idx].group_id = None;
+                            }
+                            self.request_translation_for_slot(
+                                idx,
+                                obs,
+                                obs_patch.clone(),
+                                now,
+                                effects,
+                            );
+                        } else if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+                            slot.last_seen_at = now;
+                            slot.absent_streak = 0;
+                        }
                         seen.insert(id);
                     }
                 }
@@ -378,7 +500,13 @@ impl SceneEngine {
                         } else {
                             slot.group_id = None;
                         }
-                        self.request_translation_for_slot(idx, obs, now, effects);
+                        self.request_translation_for_slot(
+                            idx,
+                            obs,
+                            obs_patch.clone(),
+                            now,
+                            effects,
+                        );
                         seen.insert(id);
                     }
                 }
@@ -400,7 +528,13 @@ impl SceneEngine {
                         last_seen_at: now,
                     });
                     let idx = self.slots.len() - 1;
-                    self.request_translation_for_slot(idx, obs, now, effects);
+                    self.request_translation_for_slot(
+                        idx,
+                        obs,
+                        obs_patch.clone(),
+                        now,
+                        effects,
+                    );
                     seen.insert(id);
                 }
             }
@@ -417,6 +551,22 @@ impl SceneEngine {
             .filter(|slot| seen.contains(&slot.id))
             .filter_map(|slot| slot.group_id)
             .collect();
+        let all_blocks_absent = blocks.is_empty();
+        let protected: HashSet<SlotId> = self
+            .slots
+            .iter()
+            .filter(|slot| !seen.contains(&slot.id))
+            .filter(|slot| slot.role != BlockRole::Choice)
+            .filter_map(|slot| {
+                let prev = self.slot_seen_patches.get(&slot.id)?;
+                let curr = self.slot_latest_patches.get(&slot.id)?;
+                let same_or_transform = patch_changed_only_by_luma_transform(prev, curr)
+                    || (all_blocks_absent
+                        && patch_changed_only_by_inverted_luma_transform(prev, curr))
+                    || !has_significant_change(prev, curr, 180, 12, 8);
+                same_or_transform.then_some(slot.id)
+            })
+            .collect();
         let mut evict: HashSet<SlotId> = HashSet::new();
         for (slot, &is_occluded) in self.slots.iter_mut().zip(occluded.iter()) {
             if seen.contains(&slot.id) {
@@ -432,6 +582,10 @@ impl SceneEngine {
             if is_occluded {
                 continue;
             }
+            if protected.contains(&slot.id) {
+                slot.absent_streak = 0;
+                continue;
+            }
             let threshold = if slot.group_id.is_some() {
                 self.config.choice_absence_threshold.max(1)
             } else {
@@ -440,6 +594,8 @@ impl SceneEngine {
             slot.absent_streak = slot.absent_streak.saturating_add(1);
             if slot.absent_streak >= threshold {
                 evict.insert(slot.id);
+            } else {
+                self.last_absent.insert(slot.id);
             }
         }
         let group_ids: HashSet<GroupId> = self
@@ -486,6 +642,10 @@ impl SceneEngine {
                 }
             }
             self.slots.retain(|s| !evict.contains(&s.id));
+            self.slot_seen_patches.retain(|id, _| !evict.contains(id));
+            self.slot_latest_patches
+                .retain(|id, _| !evict.contains(id));
+            self.last_absent.retain(|id| !evict.contains(id));
             if self.trace_enabled {
                 let epoch = self.epoch.0;
                 for (slot_id, group_id, reason) in evicted_trace {
@@ -507,6 +667,21 @@ impl SceneEngine {
         }
     }
 
+    fn should_promote_fragment(&self, id: SlotId) -> bool {
+        let Some(prev) = self.slot_seen_patches.get(&id) else {
+            return false;
+        };
+        let Some(curr) = self.slot_latest_patches.get(&id) else {
+            return false;
+        };
+        if patch_changed_only_by_luma_transform(prev, curr)
+            || patch_changed_only_by_inverted_luma_transform(prev, curr)
+        {
+            return false;
+        }
+        has_significant_change(prev, curr, 180, 12, 8)
+    }
+
     fn is_slot_occluded(&self, rect: Rect) -> bool {
         if self.config.occlusion_mode == OcclusionMode::Off || self.occluding_rects.is_empty() {
             return false;
@@ -521,22 +696,60 @@ impl SceneEngine {
         &mut self,
         idx: usize,
         obs: &ObservedBlock,
+        patch_sig: Option<Vec<u8>>,
         now: Instant,
         effects: &mut Vec<EngineEffect>,
     ) {
-        if let Some(pending) = self.slots[idx].content.pending() {
-            if is_same_source_text(&pending.source.raw_text, &obs.block.combined_text, 0.85) {
+        let slot_id = self.slots[idx].id;
+        let pending_same = self.slots[idx]
+            .content
+            .pending()
+            .map(|pending| {
+                is_same_source_text(&pending.source.raw_text, &obs.block.combined_text, 0.85)
+            })
+            .unwrap_or(false);
+        if pending_same {
+            let old_style = self.slots[idx]
+                .content
+                .displayed()
+                .map(|d| d.style.clone())
+                .or_else(|| self.slots[idx].content.pending().map(|p| p.style.clone()));
+            {
                 let slot = &mut self.slots[idx];
                 slot.role = obs.role;
                 slot.rect = obs.block.rect();
                 slot.absent_streak = 0;
                 slot.last_seen_at = now;
-                let _ = slot.content.update_style(obs.style.clone());
-                return;
+                update_source_rect(&mut slot.content, obs.block.rect());
+                let style_changed = old_style
+                    .as_ref()
+                    .map(|old| !styles_within_deadband(old, &obs.style))
+                    .unwrap_or(true);
+                if style_changed {
+                    let _ = slot.content.update_style(obs.style.clone());
+                }
+                if let Some(ref sig) = patch_sig {
+                    match &mut slot.content {
+                        SlotContent::Empty { pending: Some(p) } => {
+                            Arc::make_mut(&mut p.source).patch_sig = Some(sig.clone());
+                        }
+                        SlotContent::Replacing { incoming, .. } => {
+                            Arc::make_mut(&mut incoming.source).patch_sig = Some(sig.clone());
+                        }
+                        _ => {}
+                    }
+                    if let Some(displayed) = displayed_mut(&mut slot.content) {
+                        Arc::make_mut(&mut displayed.source).patch_sig = Some(sig.clone());
+                    }
+                }
             }
+            if let Some(sig) = patch_sig {
+                self.slot_latest_patches.insert(slot_id, sig.clone());
+                self.slot_seen_patches.insert(slot_id, sig);
+            }
+            return;
         }
         let rev = self.alloc_rev();
-        let slot_id = self.slots[idx].id;
         let fence = Fence {
             epoch: self.epoch,
             slot_id,
@@ -544,7 +757,7 @@ impl SceneEngine {
         };
         let pending = PendingTranslation {
             fence,
-            source: Arc::new(source_identity(obs)),
+            source: Arc::new(source_identity(obs, patch_sig.clone())),
             style: obs.style.clone(),
             requested_at: now,
         };
@@ -556,6 +769,10 @@ impl SceneEngine {
             slot.last_seen_at = now;
             slot.content.begin_replace(pending)
         };
+        if let Some(sig) = patch_sig {
+            self.slot_latest_patches.insert(slot_id, sig.clone());
+            self.slot_seen_patches.insert(slot_id, sig);
+        }
         if let Some(old_fence) = superseded {
             effects.push(EngineEffect::CancelTranslation(old_fence));
         }
@@ -607,17 +824,35 @@ impl SceneEngine {
         fence: Fence,
         translation: String,
         speaker: Option<String>,
+        frame: Option<&Frame>,
         now: Instant,
         effects: &mut Vec<EngineEffect>,
     ) {
         let Some(idx) = self.find_pending_index(fence) else {
             return;
         };
+        if self.last_absent.contains(&fence.slot_id) {
+            let pending_patch = self.slots[idx]
+                .content
+                .pending()
+                .and_then(|pending| pending.source.patch_sig.clone());
+            let latest_patch = self
+                .slot_latest_patches
+                .get(&fence.slot_id)
+                .cloned();
+            if patch_vanished(pending_patch.as_deref(), latest_patch.as_deref()) {
+                let _ = self.slots[idx].content.drop_pending(fence);
+                return;
+            }
+        }
         let trimmed = translation.trim().to_string();
         if trimmed.is_empty() {
             let retry_at = now + self.config.retry_backoff;
             let _ = self.slots[idx].content.fail_replace(fence, retry_at);
             return;
+        }
+        if let Some(frame) = frame {
+            self.refresh_pending_from_live_frame(idx, fence, frame);
         }
         let pending_source = self.slots[idx]
             .content
@@ -666,6 +901,52 @@ impl SceneEngine {
         }
     }
 
+    fn refresh_pending_from_live_frame(&mut self, idx: usize, fence: Fence, frame: &Frame) {
+        let Some(pending) = self.slots[idx].content.pending() else {
+            return;
+        };
+        if pending.fence != fence {
+            return;
+        }
+        let rect = pending.source.rect;
+        let role = pending.source.role;
+        let prev_patch = pending.source.patch_sig.clone();
+        let Some(curr_patch) = region_patch_signature(frame, rect) else {
+            return;
+        };
+        let changed = match prev_patch.as_deref() {
+            Some(prev) => {
+                prev != curr_patch.as_slice()
+                    && (has_significant_change(prev, &curr_patch, 120, 10, 6)
+                        || patch_changed_only_by_luma_transform(prev, &curr_patch)
+                        || patch_changed_only_by_inverted_luma_transform(prev, &curr_patch))
+            }
+            None => true,
+        };
+        if !changed {
+            return;
+        }
+        let mask_mode = MaskMode::from_role(role.as_str());
+        let sampled = sample_text_block_style(frame, rect);
+        let bg_patch = if mask_mode == MaskMode::InkPatch {
+            sample_background_patch(frame, rect).map(Arc::new)
+        } else {
+            None
+        };
+        let style = PresentationStyle {
+            bg_patch,
+            bg_rgba: sampled.as_ref().map(|s| s.bg_rgba),
+            bg_gradient: sampled.as_ref().and_then(|s| s.bg_gradient),
+            text_style: sampled,
+            mask_mode,
+        };
+        let slot_id = self.slots[idx].id;
+        let _ = self.slots[idx].content.update_style(style);
+        update_source_patch(&mut self.slots[idx].content, curr_patch.clone());
+        self.slot_latest_patches.insert(slot_id, curr_patch.clone());
+        self.slot_seen_patches.insert(slot_id, curr_patch);
+    }
+
     fn handle_tick(&mut self, now: Instant, effects: &mut Vec<EngineEffect>) {
         let due: Vec<(usize, Arc<SourceIdentity>)> = self
             .slots
@@ -693,7 +974,7 @@ impl SceneEngine {
                     role,
                     style: default_style_for_role(role),
                 });
-            self.request_translation_for_slot(idx, &obs, now, effects);
+            self.request_translation_for_slot(idx, &obs, source.patch_sig.clone(), now, effects);
         }
     }
 
@@ -760,6 +1041,9 @@ impl SceneEngine {
                 });
             }
         }
+        if items.is_empty() {
+            source_obstacles.clear();
+        }
         let occluding_rects = if self.config.occlusion_mode == OcclusionMode::Off {
             Vec::new()
         } else {
@@ -818,14 +1102,147 @@ fn update_source_rect(content: &mut SlotContent, rect: Rect) {
     }
 }
 
-fn source_identity(obs: &ObservedBlock) -> SourceIdentity {
+fn source_identity(obs: &ObservedBlock, patch_sig: Option<Vec<u8>>) -> SourceIdentity {
     let raw_text = obs.block.combined_text.clone();
     SourceIdentity {
         normalized_text: normalize_source_text(&raw_text),
         raw_text,
         rect: obs.block.rect(),
         role: obs.role,
+        patch_sig,
     }
+}
+
+fn update_source_patch(content: &mut SlotContent, sig: Vec<u8>) {
+    match content {
+        SlotContent::Stable(displayed) => {
+            Arc::make_mut(&mut displayed.source).patch_sig = Some(sig);
+        }
+        SlotContent::Replacing {
+            displayed,
+            incoming,
+        } => {
+            Arc::make_mut(&mut displayed.source).patch_sig = Some(sig.clone());
+            Arc::make_mut(&mut incoming.source).patch_sig = Some(sig);
+        }
+        SlotContent::Empty {
+            pending: Some(pending),
+        } => {
+            Arc::make_mut(&mut pending.source).patch_sig = Some(sig);
+        }
+        SlotContent::Failed { source, .. } => {
+            Arc::make_mut(source).patch_sig = Some(sig);
+        }
+        SlotContent::Empty { pending: None } => {}
+    }
+}
+
+fn patch_vanished(prev: Option<&[u8]>, curr: Option<&[u8]>) -> bool {
+    let (Some(prev), Some(curr)) = (prev, curr) else {
+        return false;
+    };
+    if prev == curr {
+        return false;
+    }
+    if patch_changed_only_by_luma_transform(prev, curr)
+        || patch_changed_only_by_inverted_luma_transform(prev, curr)
+    {
+        return false;
+    }
+    has_significant_change(prev, curr, 180, 12, 8)
+}
+
+fn rects_within_deadband(a: Rect, b: Rect) -> bool {
+    (a.left - b.left).abs() <= 4
+        && (a.top - b.top).abs() <= 4
+        && (a.right - b.right).abs() <= 4
+        && (a.bottom - b.bottom).abs() <= 4
+}
+
+fn color_within(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
+    a[0].abs_diff(b[0]) <= tolerance
+        && a[1].abs_diff(b[1]) <= tolerance
+        && a[2].abs_diff(b[2]) <= tolerance
+}
+
+fn rgba_within(a: [u8; 4], b: [u8; 4], tolerance: u8) -> bool {
+    color_within([a[0], a[1], a[2]], [b[0], b[1], b[2]], tolerance)
+        && a[3].abs_diff(b[3]) <= tolerance
+}
+
+fn option_color_within(
+    a: Option<[u8; 3]>,
+    b: Option<[u8; 3]>,
+    tolerance: u8,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => color_within(a, b, tolerance),
+        _ => false,
+    }
+}
+
+fn option_rgba_within(a: Option<[u8; 4]>, b: Option<[u8; 4]>, tolerance: u8) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => rgba_within(a, b, tolerance),
+        _ => false,
+    }
+}
+
+fn gradient_within(a: &BackgroundGradient, b: &BackgroundGradient, tolerance: u8) -> bool {
+    color_within(a.top_left, b.top_left, tolerance)
+        && color_within(a.top_right, b.top_right, tolerance)
+        && color_within(a.bottom_left, b.bottom_left, tolerance)
+        && color_within(a.bottom_right, b.bottom_right, tolerance)
+}
+
+fn option_gradient_within(
+    a: Option<BackgroundGradient>,
+    b: Option<BackgroundGradient>,
+    tolerance: u8,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => gradient_within(&a, &b, tolerance),
+        _ => false,
+    }
+}
+
+fn option_rect_within(a: Option<Rect>, b: Option<Rect>, tolerance: i32) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            (a.left - b.left).abs() <= tolerance
+                && (a.top - b.top).abs() <= tolerance
+                && (a.right - b.right).abs() <= tolerance
+                && (a.bottom - b.bottom).abs() <= tolerance
+        }
+        _ => false,
+    }
+}
+
+fn text_style_within_deadband(a: &TextBlockStyle, b: &TextBlockStyle) -> bool {
+    rgba_within(a.bg_rgba, b.bg_rgba, 8)
+        && option_gradient_within(a.bg_gradient, b.bg_gradient, 8)
+        && option_color_within(a.fg_rgb, b.fg_rgb, 8)
+        && option_rgba_within(a.outline_rgba, b.outline_rgba, 8)
+        && option_rect_within(a.surface_rect, b.surface_rect, 4)
+        && option_rect_within(a.ink_rect, b.ink_rect, 4)
+        && a.centered_in_surface == b.centered_in_surface
+        && a.busy_background == b.busy_background
+}
+
+fn styles_within_deadband(a: &PresentationStyle, b: &PresentationStyle) -> bool {
+    a.mask_mode == b.mask_mode
+        && a.bg_patch.is_some() == b.bg_patch.is_some()
+        && option_rgba_within(a.bg_rgba, b.bg_rgba, 8)
+        && option_gradient_within(a.bg_gradient, b.bg_gradient, 8)
+        && match (&a.text_style, &b.text_style) {
+            (None, None) => true,
+            (Some(a), Some(b)) => text_style_within_deadband(a, b),
+            _ => false,
+        }
 }
 
 fn block_from_source(source: &SourceIdentity) -> DialogueBlock {

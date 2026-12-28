@@ -31,6 +31,7 @@ pub struct SourceIdentity {
     pub normalized_text: String,
     pub rect: Rect,
     pub role: BlockRole,
+    pub patch_sig: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -181,6 +182,38 @@ impl SlotContent {
             } if pending.fence == fence => {
                 let source = Arc::clone(&pending.source);
                 *self = Self::Failed { source, retry_at };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn cancel_replace(&mut self, fence: Fence) -> bool {
+        match self {
+            Self::Replacing { displayed, incoming } if incoming.fence == fence => {
+                *self = Self::Stable(displayed.clone());
+                true
+            }
+            Self::Empty {
+                pending: Some(pending),
+            } if pending.fence == fence => {
+                *self = Self::Empty { pending: None };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn drop_pending(&mut self, fence: Fence) -> bool {
+        match self {
+            Self::Replacing { displayed, incoming } if incoming.fence == fence => {
+                *self = Self::Stable(displayed.clone());
+                true
+            }
+            Self::Empty {
+                pending: Some(pending),
+            } if pending.fence == fence => {
+                *self = Self::Empty { pending: None };
                 true
             }
             _ => false,

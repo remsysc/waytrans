@@ -337,37 +337,47 @@ pub fn query_hypr_monitors_info() -> Vec<HyprMonitorInfo> {
         .collect()
 }
 
+pub(crate) fn try_parse_hypr_windows_json(bytes: &[u8]) -> Option<Vec<HyprWindowInfo>> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if !value.is_array() {
+        return None;
+    }
+    let clients: Vec<HyprClientRaw> = serde_json::from_slice(bytes).ok()?;
+    Some(
+        clients
+            .into_iter()
+            .map(|c| HyprWindowInfo {
+                address: c.address,
+                x: c.at[0],
+                y: c.at[1],
+                width: c.size[0].max(0) as u32,
+                height: c.size[1].max(0) as u32,
+                monitor_id: c.monitor,
+                workspace_id: c.workspace.and_then(|ws| ws.id),
+                mapped: c.mapped,
+                hidden: c.hidden,
+                floating: c.floating,
+                pinned: c.pinned,
+                focus_history_id: c.focus_history_id.unwrap_or(i32::MAX),
+                fullscreen: c.fullscreen.unwrap_or(0),
+                stable_id: c.stable_id.filter(|s| !s.is_empty()),
+                title: c.title.unwrap_or_default(),
+                class: c.class.unwrap_or_default(),
+                initial_title: c.initial_title.unwrap_or_default(),
+                initial_class: c.initial_class.unwrap_or_default(),
+            })
+            .collect(),
+    )
+}
+
 pub(crate) fn parse_hypr_windows_json(bytes: &[u8]) -> Vec<HyprWindowInfo> {
-    let clients = match serde_json::from_slice::<Vec<HyprClientRaw>>(bytes) {
-        Ok(clients) => clients,
-        Err(err) => {
-            warn!("Failed to parse hyprctl clients JSON: {err}");
-            return Vec::new();
+    match try_parse_hypr_windows_json(bytes) {
+        Some(windows) => windows,
+        None => {
+            warn!("Failed to parse hyprctl clients JSON");
+            Vec::new()
         }
-    };
-    clients
-        .into_iter()
-        .map(|c| HyprWindowInfo {
-            address: c.address,
-            x: c.at[0],
-            y: c.at[1],
-            width: c.size[0].max(0) as u32,
-            height: c.size[1].max(0) as u32,
-            monitor_id: c.monitor,
-            workspace_id: c.workspace.and_then(|ws| ws.id),
-            mapped: c.mapped,
-            hidden: c.hidden,
-            floating: c.floating,
-            pinned: c.pinned,
-            focus_history_id: c.focus_history_id.unwrap_or(i32::MAX),
-            fullscreen: c.fullscreen.unwrap_or(0),
-            stable_id: c.stable_id.filter(|s| !s.is_empty()),
-            title: c.title.unwrap_or_default(),
-            class: c.class.unwrap_or_default(),
-            initial_title: c.initial_title.unwrap_or_default(),
-            initial_class: c.initial_class.unwrap_or_default(),
-        })
-        .collect()
+    }
 }
 
 pub fn compute_hypr_occluding_rects(
@@ -391,11 +401,23 @@ pub fn compute_hypr_occluding_rects(
         if c.address == target.address || !c.mapped || c.hidden || c.width == 0 || c.height == 0 {
             continue;
         }
-        if !c.pinned && c.workspace_id != target.workspace_id {
-            continue;
+        if !c.pinned {
+            let same_workspace = match (c.workspace_id, target.workspace_id) {
+                (Some(client_ws), Some(target_ws)) => client_ws == target_ws,
+                _ => false,
+            };
+            if !same_workspace {
+                continue;
+            }
         }
         let stacked_above = if c.fullscreen > 0 && target.fullscreen == 0 {
             true
+        } else if target.fullscreen > 0
+            && c.floating
+            && !c.pinned
+            && c.focus_history_id > target.focus_history_id
+        {
+            false
         } else if c.floating != target.floating {
             c.floating
         } else {
@@ -1047,6 +1069,20 @@ impl ScreenCapture for WaylandCapture {
             Self::Composited(_) => true,
         }
     }
+
+    fn drain_capture_events(&mut self) -> Vec<CaptureEvent> {
+        match self {
+            Self::ExtCopy(c) => c.drain_events(),
+            Self::Portal(_) | Self::Composited(_) => Vec::new(),
+        }
+    }
+
+    fn frame_sequence(&self) -> Option<u64> {
+        match self {
+            Self::ExtCopy(c) => c.frame_sequence(),
+            Self::Portal(_) | Self::Composited(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1468,6 +1504,163 @@ mod tests {
         assert_eq!(parsed[1].address, "0xpersona4");
         assert_eq!(parsed[1].workspace_id, Some(4));
         assert_eq!((parsed[1].x, parsed[1].y, parsed[1].width, parsed[1].height), (282, 142, 1356, 836));
+    }
+
+    #[test]
+    fn compute_hypr_occluding_rects_ignores_unfocused_floating_window_over_fullscreen() {
+        let mut target = HyprWindowInfo {
+            address: "0xgame".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            monitor_id: 0,
+            workspace_id: Some(1),
+            mapped: true,
+            hidden: false,
+            floating: false,
+            pinned: false,
+            focus_history_id: 1,
+            fullscreen: 1,
+            stable_id: None,
+            title: String::new(),
+            class: String::new(),
+            initial_title: String::new(),
+            initial_class: String::new(),
+        };
+        let mut floating = HyprWindowInfo {
+            address: "0xchat".into(),
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+            monitor_id: 0,
+            workspace_id: Some(1),
+            mapped: true,
+            hidden: false,
+            floating: true,
+            pinned: false,
+            focus_history_id: 5,
+            fullscreen: 0,
+            stable_id: None,
+            title: String::new(),
+            class: String::new(),
+            initial_title: String::new(),
+            initial_class: String::new(),
+        };
+        let clients = vec![target.clone(), floating.clone()];
+        let (rects, _) = compute_hypr_occluding_rects(&clients, "0xgame", (0, 0), (1920, 1080));
+        assert!(rects.is_empty());
+
+        floating.focus_history_id = 0;
+        let focused_clients = vec![target.clone(), floating.clone()];
+        let (rects, _) =
+            compute_hypr_occluding_rects(&focused_clients, "0xgame", (0, 0), (1920, 1080));
+        assert_eq!(
+            rects,
+            vec![Rect {
+                left: 100,
+                top: 100,
+                right: 500,
+                bottom: 400,
+            }]
+        );
+
+        floating.focus_history_id = 5;
+        floating.pinned = true;
+        let pinned_clients = vec![target.clone(), floating.clone()];
+        let (rects, _) =
+            compute_hypr_occluding_rects(&pinned_clients, "0xgame", (0, 0), (1920, 1080));
+        assert_eq!(
+            rects,
+            vec![Rect {
+                left: 100,
+                top: 100,
+                right: 500,
+                bottom: 400,
+            }]
+        );
+
+        target.workspace_id = None;
+        let mut none_window = floating;
+        none_window.pinned = false;
+        none_window.workspace_id = None;
+        none_window.focus_history_id = 0;
+        let (rects, _) = compute_hypr_occluding_rects(
+            &[target, none_window],
+            "0xgame",
+            (0, 0),
+            (1920, 1080),
+        );
+        assert!(rects.is_empty());
+    }
+
+    #[test]
+    fn compute_hypr_occluding_rects_does_not_match_distinct_special_workspaces() {
+        let target = HyprWindowInfo {
+            address: "0xgame".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            monitor_id: 0,
+            workspace_id: Some(-99),
+            mapped: true,
+            hidden: false,
+            floating: false,
+            pinned: false,
+            focus_history_id: 2,
+            fullscreen: 0,
+            stable_id: None,
+            title: String::new(),
+            class: String::new(),
+            initial_title: String::new(),
+            initial_class: String::new(),
+        };
+        let mut overlay = HyprWindowInfo {
+            address: "0xchat".into(),
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 300,
+            monitor_id: 0,
+            workspace_id: Some(-98),
+            mapped: true,
+            hidden: false,
+            floating: true,
+            pinned: false,
+            focus_history_id: 0,
+            fullscreen: 0,
+            stable_id: None,
+            title: String::new(),
+            class: String::new(),
+            initial_title: String::new(),
+            initial_class: String::new(),
+        };
+        let (rects, _) = compute_hypr_occluding_rects(
+            &[target.clone(), overlay.clone()],
+            "0xgame",
+            (0, 0),
+            (1920, 1080),
+        );
+        assert!(rects.is_empty());
+
+        overlay.workspace_id = Some(-99);
+        let (rects, _) = compute_hypr_occluding_rects(
+            &[target, overlay],
+            "0xgame",
+            (0, 0),
+            (1920, 1080),
+        );
+        assert_eq!(
+            rects,
+            vec![Rect {
+                left: 100,
+                top: 100,
+                right: 500,
+                bottom: 400,
+            }]
+        );
     }
 
     #[test]

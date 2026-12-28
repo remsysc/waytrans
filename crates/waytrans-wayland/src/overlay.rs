@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::os::unix::io::{AsFd, FromRawFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -22,7 +22,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
     delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm,
 };
-use tiny_skia::{Color, Pixmap, PremultipliedColorU8};
+use tiny_skia::{Pixmap, PremultipliedColorU8};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_output, wl_shm, wl_shm_pool, wl_surface,
@@ -39,17 +39,28 @@ use waytrans_core::{
 
 pub struct DoubleBufferRing {
     pub in_use: [bool; 2],
+    next_start: usize,
 }
 
 impl DoubleBufferRing {
     pub fn new() -> Self {
-        Self { in_use: [false; 2] }
+        Self {
+            in_use: [false; 2],
+            next_start: 0,
+        }
     }
 
     pub fn acquire(&mut self) -> Option<usize> {
-        for (idx, used) in self.in_use.iter_mut().enumerate() {
-            if !*used {
-                *used = true;
+        self.acquire_available([true, true])
+    }
+
+    pub fn acquire_available(&mut self, available: [bool; 2]) -> Option<usize> {
+        let len = self.in_use.len();
+        for offset in 0..len {
+            let idx = (self.next_start + offset) % len;
+            if !self.in_use[idx] && available.get(idx).copied().unwrap_or(false) {
+                self.in_use[idx] = true;
+                self.next_start = (idx + 1) % len;
                 return Some(idx);
             }
         }
@@ -73,22 +84,87 @@ impl Default for DoubleBufferRing {
     }
 }
 
+pub struct WakeFd {
+    fd: OwnedFd,
+}
+
+impl WakeFd {
+    pub fn new() -> std::io::Result<Self> {
+        let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        Ok(Self { fd })
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    pub fn as_raw_fd(&self) -> i32 {
+        self.fd.as_raw_fd()
+    }
+
+    pub fn wake(&self) {
+        let value: u64 = 1;
+        let _ = unsafe {
+            libc::write(
+                self.as_raw_fd(),
+                &value as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+
+    pub fn drain(&self) {
+        let mut value: u64 = 0;
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.as_raw_fd(),
+                    &mut value as *mut u64 as *mut libc::c_void,
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if n != std::mem::size_of::<u64>() as isize {
+                break;
+            }
+        }
+    }
+}
+
 pub struct LatestMailbox<T> {
     slot: Mutex<Option<T>>,
     wake: Condvar,
+    wake_fd: WakeFd,
 }
 
 impl<T> LatestMailbox<T> {
     pub fn new() -> Self {
-        Self {
+        Self::try_new().expect("eventfd wake creation failed")
+    }
+
+    pub fn try_new() -> std::io::Result<Self> {
+        Ok(Self {
             slot: Mutex::new(None),
             wake: Condvar::new(),
-        }
+            wake_fd: WakeFd::new()?,
+        })
+    }
+
+    pub fn wake_raw_fd(&self) -> i32 {
+        self.wake_fd.as_raw_fd()
+    }
+
+    pub fn drain_wake(&self) {
+        self.wake_fd.drain();
     }
 
     pub fn try_send(&self, value: T) -> bool {
         let mut guard = self.slot.lock().unwrap();
         let replaced = guard.replace(value).is_some();
+        self.wake_fd.wake();
         self.wake.notify_one();
         replaced
     }
@@ -109,6 +185,7 @@ impl<T> LatestMailbox<T> {
     }
 
     pub fn wake(&self) {
+        self.wake_fd.wake();
         self.wake.notify_all();
     }
 }
@@ -301,9 +378,15 @@ struct WaylandApp {
     appearance: OverlayAppearance,
     ring: DoubleBufferRing,
     buffers: [Option<ShmBuffer>; 2],
+    retired_buffers: Vec<(u64, usize, ShmBuffer)>,
     slot_generations: [u64; 2],
     buffer_generation: u64,
     buffer_size: (u32, u32),
+    pixmap: Option<Pixmap>,
+    last_pixmap_dirty: Option<Rect>,
+    slot_dirty_rects: [Option<Rect>; 2],
+    last_committed_plan: Option<RenderPlan>,
+    committed_slots: Arc<Mutex<Vec<usize>>>,
     pacer: FramePacer,
     callback: Option<wl_callback::WlCallback>,
     callback_generation: u64,
@@ -350,6 +433,156 @@ fn clear_pixmap_rect(pixmap: &mut Pixmap, rect: Rect) {
     }
 }
 
+fn union_opt_rect(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(rect), None) | (None, Some(rect)) => Some(rect),
+        (Some(a), Some(b)) => Some(Rect {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        }),
+    }
+}
+
+fn clamp_rect_to_bounds(rect: Rect, width: i32, height: i32) -> Option<Rect> {
+    let left = rect.left.clamp(0, width);
+    let top = rect.top.clamp(0, height);
+    let right = rect.right.clamp(0, width);
+    let bottom = rect.bottom.clamp(0, height);
+    if left < right && top < bottom {
+        Some(Rect {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+fn prepared_item_dirty_bounds(
+    item: &PreparedDraw,
+    width: i32,
+    height: i32,
+) -> Option<Rect> {
+    if item.mask_mode == MaskMode::Ignore {
+        return None;
+    }
+    let margin = 16;
+    let pad_x = 4;
+    let pad_y = 2;
+    let bleed_x = inplace_bleed_x(item.h.max(1));
+    let bleed_y = inplace_bleed_y(item.h.max(1));
+    let mut rect = Rect {
+        left: item.x - bleed_x - pad_x,
+        top: item.y - bleed_y - pad_y,
+        right: item.x + item.w + bleed_x + pad_x,
+        bottom: item.y + item.h + bleed_y + pad_y,
+    };
+    if let Some(patch) = &item.bg_patch {
+        rect = union_opt_rect(Some(rect), Some(patch.rect()))?;
+    }
+    if let Some(style) = &item.text_style {
+        if let Some(surface) = style.surface_rect {
+            rect = union_opt_rect(Some(rect), Some(surface))?;
+        }
+        if let Some(ink) = style.ink_rect {
+            rect = union_opt_rect(Some(rect), Some(ink))?;
+        }
+    }
+    let padded = Rect {
+        left: rect.left - margin,
+        top: rect.top - margin,
+        right: rect.right + margin,
+        bottom: rect.bottom + margin,
+    };
+    clamp_rect_to_bounds(padded, width, height)
+}
+
+fn prepared_items_dirty_rect(items: &[PreparedDraw], width: i32, height: i32) -> Option<Rect> {
+    let mut acc: Option<Rect> = None;
+    for item in items {
+        acc = union_opt_rect(acc, prepared_item_dirty_bounds(item, width, height));
+    }
+    acc
+}
+
+fn blit_rgba_to_bgra_rect(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    rect: Rect,
+) {
+    let x0 = rect.left.clamp(0, width as i32) as usize;
+    let y0 = rect.top.clamp(0, height as i32) as usize;
+    let x1 = rect.right.clamp(0, width as i32) as usize;
+    let y1 = rect.bottom.clamp(0, height as i32) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = width * 4;
+    for y in y0..y1 {
+        let row = y * stride;
+        for x in x0..x1 {
+            let si = row + x * 4;
+            let di = row + x * 4;
+            if si + 3 < src.len() && di + 3 < dst.len() {
+                dst[di] = src[si + 2];
+                dst[di + 1] = src[si + 1];
+                dst[di + 2] = src[si];
+                dst[di + 3] = src[si + 3];
+            }
+        }
+    }
+}
+
+fn plan_content_eq(a: &RenderPlan, b: &RenderPlan) -> bool {
+    a.visible == b.visible
+        && a.items == b.items
+        && a.source_obstacles == b.source_obstacles
+        && a.scan_offset == b.scan_offset
+        && a.occluding_rects == b.occluding_rects
+}
+
+fn restore_plan_if_empty(pacer: &mut FramePacer, plan: RenderPlan) {
+    if pacer.pending_plan().is_none() {
+        pacer.offer(plan);
+    }
+}
+
+fn retire_in_use_buffers<T>(
+    buffers: &mut [Option<T>; 2],
+    in_use: [bool; 2],
+    generation: u64,
+) -> Vec<(u64, usize, T)> {
+    let mut retired = Vec::new();
+    for idx in 0..2 {
+        if let Some(buffer) = buffers[idx].take() {
+            if in_use[idx] {
+                retired.push((generation, idx, buffer));
+            }
+        }
+    }
+    retired
+}
+
+fn take_retired_buffer<T>(
+    retired: &mut Vec<(u64, usize, T)>,
+    generation: u64,
+    idx: usize,
+) -> Option<T> {
+    let pos = retired
+        .iter()
+        .position(|(entry_generation, entry_idx, _)| {
+            *entry_generation == generation && *entry_idx == idx
+        })?;
+    Some(retired.swap_remove(pos).2)
+}
+
 fn record_overlay_commit(trace: Option<&TraceLogger>, plan: &RenderPlan, buffer_slot: usize) {
     if let Some(trace) = trace {
         trace.record(TraceEventKind::OverlayCommit {
@@ -384,12 +617,19 @@ impl WaylandApp {
         if self.width == 0 || self.height == 0 {
             return;
         }
-        self.buffer_generation = self.buffer_generation.wrapping_add(1);
+        let old_generation = self.buffer_generation;
+        let retired =
+            retire_in_use_buffers(&mut self.buffers, self.ring.in_use, old_generation);
+        self.retired_buffers.extend(retired);
+        self.buffer_generation = old_generation.wrapping_add(1);
         let generation = self.buffer_generation;
         self.ring = DoubleBufferRing::new();
-        self.buffers = [None, None];
         self.slot_generations = [0, 0];
         self.buffer_size = (self.width, self.height);
+        self.pixmap = None;
+        self.last_pixmap_dirty = None;
+        self.slot_dirty_rects = [None, None];
+        self.last_committed_plan = None;
         let wl_shm = self.shm.wl_shm().clone();
         for idx in 0..2 {
             if let Some(buffer) = allocate_shm_buffer(
@@ -411,6 +651,9 @@ impl WaylandApp {
     fn on_buffer_release(&mut self, udata: usize) {
         let generation = (udata / 2) as u64;
         let idx = udata % 2;
+        if let Some(buffer) = take_retired_buffer(&mut self.retired_buffers, generation, idx) {
+            drop(buffer);
+        }
         if idx < 2 && self.slot_generations[idx] == generation {
             self.ring.release(idx);
         }
@@ -421,16 +664,32 @@ impl WaylandApp {
             if !self.pacer.can_commit(now) {
                 break;
             }
-            let Some(idx) = self.ring.acquire() else {
+            let available = [self.buffers[0].is_some(), self.buffers[1].is_some()];
+            let Some(idx) = self.ring.acquire_available(available) else {
                 break;
             };
             let Some(plan) = self.pacer.take_pending() else {
                 self.ring.release(idx);
                 break;
             };
-            if !self.draw_plan_into_slot(idx, plan, qh, now) {
+            if self
+                .last_committed_plan
+                .as_ref()
+                .is_some_and(|last| plan_content_eq(last, &plan))
+            {
                 self.ring.release(idx);
-                break;
+                continue;
+            }
+            match self.draw_plan_into_slot(idx, plan, qh, now) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.ring.release(idx);
+                }
+                Err(plan) => {
+                    self.ring.release(idx);
+                    restore_plan_if_empty(&mut self.pacer, plan);
+                    break;
+                }
             }
         }
     }
@@ -441,17 +700,37 @@ impl WaylandApp {
         plan: RenderPlan,
         qh: &QueueHandle<Self>,
         now: Instant,
-    ) -> bool {
+    ) -> std::result::Result<bool, RenderPlan> {
         if !self.configured || self.width == 0 || self.height == 0 {
-            return false;
+            return Err(plan);
         }
-        if self.buffers[idx].is_none() {
-            return false;
-        }
-        let Some(mut pixmap) = Pixmap::new(self.width, self.height) else {
-            return false;
+        let required_len = self.width as usize * self.height as usize * 4;
+        let Some(buffer) = self.buffers[idx].as_ref() else {
+            return Err(plan);
         };
-        pixmap.fill(Color::TRANSPARENT);
+        if buffer.len < required_len {
+            return Err(plan);
+        }
+        if self.layer.is_none() {
+            return Err(plan);
+        }
+        let needs_pixmap = match self.pixmap.as_ref() {
+            Some(pixmap) => pixmap.width() != self.width || pixmap.height() != self.height,
+            None => true,
+        };
+        if needs_pixmap {
+            let Some(pixmap) = Pixmap::new(self.width, self.height) else {
+                return Err(plan);
+            };
+            self.pixmap = Some(pixmap);
+            self.last_pixmap_dirty = None;
+        }
+        if let Some(old_dirty) = self.last_pixmap_dirty {
+            if let Some(pixmap) = self.pixmap.as_mut() {
+                clear_pixmap_rect(pixmap, old_dirty);
+            }
+        }
+        let mut curr_dirty: Option<Rect> = None;
         if plan.visible {
             let mut items = plan.items.clone();
             for item in &mut items {
@@ -472,31 +751,55 @@ impl WaylandApp {
             for item in &mut prepared {
                 force_opaque_prepared(item);
             }
-            render_items_to_pixmap_clipped(
-                &mut pixmap,
-                &mut self.font_system,
-                &mut self.swash_cache,
-                &prepared,
-                &self.appearance,
-                &plan.occluding_rects,
-            );
+            if let Some(pixmap) = self.pixmap.as_mut() {
+                render_items_to_pixmap_clipped(
+                    pixmap,
+                    &mut self.font_system,
+                    &mut self.swash_cache,
+                    &prepared,
+                    &self.appearance,
+                    &plan.occluding_rects,
+                );
+            }
+            curr_dirty = prepared_items_dirty_rect(&prepared, self.width as i32, self.height as i32);
         }
-        let Some(buffer) = self.buffers[idx].as_mut() else {
-            return false;
+        let mut damage = union_opt_rect(self.slot_dirty_rects[idx], curr_dirty);
+        if damage.is_none() {
+            let previous_had_content = self
+                .last_committed_plan
+                .as_ref()
+                .is_some_and(|previous| previous.visible && !previous.items.is_empty());
+            if previous_had_content {
+                damage = Some(Rect {
+                    left: 0,
+                    top: 0,
+                    right: self.width as i32,
+                    bottom: self.height as i32,
+                });
+            }
+        }
+        let Some(damage) = damage else {
+            self.last_pixmap_dirty = curr_dirty;
+            self.slot_dirty_rects[idx] = curr_dirty;
+            self.last_committed_plan = Some(plan);
+            return Ok(false);
         };
-        if buffer.len < self.width as usize * self.height as usize * 4 {
-            return false;
-        }
+        let Some(pixmap) = self.pixmap.as_ref() else {
+            return Err(plan);
+        };
+        let Some(buffer) = self.buffers[idx].as_mut() else {
+            return Err(plan);
+        };
         let dst = unsafe { std::slice::from_raw_parts_mut(buffer.ptr as *mut u8, buffer.len) };
-        let src = pixmap.data();
-        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
-        }
+        blit_rgba_to_bgra_rect(
+            pixmap.data(),
+            dst,
+            self.width as usize,
+            self.height as usize,
+            damage,
+        );
         let Some(layer) = self.layer.as_ref() else {
-            return false;
+            return Err(plan);
         };
         let surf = layer.wl_surface().clone();
         let wl_buffer = self.buffers[idx].as_ref().unwrap().buffer.clone();
@@ -505,16 +808,17 @@ impl WaylandApp {
         self.current_callback_generation = callback_generation;
         self.callback = Some(surf.frame(qh, callback_generation));
         surf.attach(Some(&wl_buffer), 0, 0);
-        let _ = surf.damage_buffer(
-            0,
-            0,
-            self.width as i32,
-            self.height as i32,
-        );
+        let _ = surf.damage_buffer(damage.left, damage.top, damage.width(), damage.height());
         surf.commit();
+        self.last_pixmap_dirty = curr_dirty;
+        self.slot_dirty_rects[idx] = curr_dirty;
         record_overlay_commit(self.trace.as_ref(), &plan, idx);
         self.pacer.mark_committed(now);
-        true
+        self.last_committed_plan = Some(plan);
+        if let Ok(mut slots) = self.committed_slots.lock() {
+            slots.push(idx);
+        }
+        Ok(true)
     }
 }
 
@@ -1605,6 +1909,7 @@ pub struct WaylandLayerOverlay {
     mailbox: Arc<LatestMailbox<RenderPlan>>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    committed_slots: Arc<Mutex<Vec<usize>>>,
 }
 
 impl WaylandLayerOverlay {
@@ -1631,6 +1936,7 @@ impl WaylandLayerOverlay {
         let shm = Shm::bind(&globals, &qh)
             .map_err(|e| WaytransError::Overlay(format!("wl_shm unavailable: {e}")))?;
 
+        let committed_slots = Arc::new(Mutex::new(Vec::new()));
         let mut app = WaylandApp {
             registry_state: RegistryState::new(&globals),
             output_state: OutputState::new(&globals, &qh),
@@ -1647,9 +1953,15 @@ impl WaylandLayerOverlay {
             appearance,
             ring: DoubleBufferRing::new(),
             buffers: [None, None],
+            retired_buffers: Vec::new(),
             slot_generations: [0, 0],
             buffer_generation: 0,
             buffer_size: (0, 0),
+            pixmap: None,
+            last_pixmap_dirty: None,
+            slot_dirty_rects: [None, None],
+            last_committed_plan: None,
+            committed_slots: Arc::clone(&committed_slots),
             pacer: FramePacer::new(),
             callback: None,
             callback_generation: 0,
@@ -1695,18 +2007,23 @@ impl WaylandLayerOverlay {
             }
         }
 
-        let mailbox = Arc::new(LatestMailbox::new());
+        let mailbox = Arc::new(
+            LatestMailbox::try_new()
+                .map_err(|e| WaytransError::Overlay(format!("eventfd wake failed: {e}")))?,
+        );
         let shutdown = Arc::new(AtomicBool::new(false));
         let mailbox_worker = Arc::clone(&mailbox);
         let shutdown_worker = Arc::clone(&shutdown);
         let worker = thread::spawn(move || {
             let qh_worker = event_queue.handle();
+            let wake_raw = mailbox_worker.wake_raw_fd();
             loop {
                 let _ = event_queue.dispatch_pending(&mut app);
                 let _ = conn.flush();
                 if app.exit || shutdown_worker.load(Ordering::SeqCst) {
                     break;
                 }
+                mailbox_worker.drain_wake();
                 if let Some(plan) = mailbox_worker.take() {
                     app.pacer.offer(plan);
                 }
@@ -1716,7 +2033,60 @@ impl WaylandLayerOverlay {
                 if app.exit || shutdown_worker.load(Ordering::SeqCst) {
                     break;
                 }
-                mailbox_worker.wait_for_plan(Duration::from_millis(4));
+                let Some(guard) = conn.prepare_read() else {
+                    continue;
+                };
+                let timeout_ms =
+                    if app.pacer.pending_plan().is_some() && app.pacer.frame_callback_pending() {
+                        let remaining = app
+                            .pacer
+                            .last_commit_at
+                            .map(|last| FramePacer::WATCHDOG.saturating_sub(last.elapsed()))
+                            .unwrap_or(FramePacer::WATCHDOG);
+                        (remaining.as_millis() as i64).max(1)
+                    } else {
+                        -1
+                    };
+                let wayland_fd = guard.connection_fd().as_raw_fd();
+                let mut fds = [
+                    libc::pollfd {
+                        fd: wayland_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_raw,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms as libc::c_int) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    drop(guard);
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if fds[0].revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                    drop(guard);
+                    break;
+                }
+                let wake_ready = fds[1].revents & libc::POLLIN != 0;
+                if fds[0].revents & libc::POLLIN != 0 {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(wayland_client::backend::WaylandError::Io(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                } else {
+                    drop(guard);
+                }
+                if wake_ready {
+                    mailbox_worker.drain_wake();
+                }
             }
         });
 
@@ -1724,7 +2094,22 @@ impl WaylandLayerOverlay {
             mailbox,
             shutdown,
             worker: Some(worker),
+            committed_slots,
         })
+    }
+
+    pub fn commit_count(&self) -> usize {
+        self.committed_slots
+            .lock()
+            .map(|slots| slots.len())
+            .unwrap_or(0)
+    }
+
+    pub fn committed_slots(&self) -> Vec<usize> {
+        self.committed_slots
+            .lock()
+            .map(|slots| slots.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -1754,6 +2139,7 @@ impl Drop for WaylandLayerOverlay {
 mod tests {
     use super::*;
     use std::time::Instant;
+    use tiny_skia::Color;
     use waytrans_core::ContrastMode;
 
     #[test]
@@ -3821,5 +4207,244 @@ mod tests {
         assert!(value["items"][0].get("translation").is_none());
         assert!(value["items"][0].get("raw_text").is_none());
         assert!(value["items"][0].get("source").is_none());
+    }
+
+    #[test]
+    fn wakefd_mailbox_wakes_poll_immediately_on_send_and_shutdown() {
+        let wake = WakeFd::new().expect("wake fd");
+        let mut direct_pfd = libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        wake.wake();
+        assert!(unsafe { libc::poll(&mut direct_pfd, 1, 0) } > 0);
+        wake.drain();
+
+        let mailbox = Arc::new(LatestMailbox::new());
+        let mail_fd = mailbox.wake_raw_fd();
+        let mut pfd = libc::pollfd {
+            fd: mail_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+
+        let start = Instant::now();
+        let sender = {
+            let mailbox = Arc::clone(&mailbox);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(2));
+                mailbox.try_send(RenderPlan::hidden(1, (0, 0), Vec::new()));
+            })
+        };
+        pfd.revents = 0;
+        let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        let send_elapsed = start.elapsed();
+        sender.join().unwrap();
+        assert!(ready > 0);
+        assert_eq!(pfd.revents & libc::POLLIN, libc::POLLIN);
+        assert!(
+            send_elapsed < Duration::from_millis(25),
+            "try_send wake took {:?}",
+            send_elapsed
+        );
+        mailbox.drain_wake();
+        assert_eq!(mailbox.take().expect("sent plan").epoch, 1);
+
+        let start = Instant::now();
+        let waker = {
+            let mailbox = Arc::clone(&mailbox);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(2));
+                mailbox.wake();
+            })
+        };
+        pfd.revents = 0;
+        let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        let wake_elapsed = start.elapsed();
+        waker.join().unwrap();
+        assert!(ready > 0);
+        assert_eq!(pfd.revents & libc::POLLIN, libc::POLLIN);
+        assert!(
+            wake_elapsed < Duration::from_millis(25),
+            "shutdown wake took {:?}",
+            wake_elapsed
+        );
+        mailbox.drain_wake();
+    }
+
+    #[test]
+    fn failed_draw_restores_render_plan_to_pacer() {
+        let mut pacer = FramePacer::new();
+        let plan = RenderPlan::hidden(7, (0, 0), Vec::new());
+        pacer.offer(plan);
+        let taken = pacer.take_pending().expect("taken plan");
+        assert!(pacer.pending_plan().is_none());
+        restore_plan_if_empty(&mut pacer, taken);
+        assert_eq!(pacer.pending_plan().expect("restored plan").epoch, 7);
+
+        let restored = pacer.take_pending().expect("restored plan");
+        pacer.offer(RenderPlan::hidden(8, (0, 0), Vec::new()));
+        restore_plan_if_empty(&mut pacer, restored);
+        assert_eq!(pacer.pending_plan().expect("newer plan").epoch, 8);
+    }
+
+    #[test]
+    fn double_buffer_ring_acquire_available_uses_slot_one_when_slot_zero_unavailable() {
+        let mut ring = DoubleBufferRing::new();
+        assert_eq!(ring.acquire_available([false, true]), Some(1));
+        assert!(ring.in_use(1));
+        assert!(!ring.in_use(0));
+        assert!(ring.acquire_available([false, true]).is_none());
+        ring.release(1);
+        assert_eq!(ring.acquire_available([true, false]), Some(0));
+        assert!(ring.in_use(0));
+        assert!(!ring.in_use(1));
+    }
+
+    #[test]
+    fn retired_buffers_retained_until_matching_generation_release() {
+        let mut buffers = [Some("slot0"), Some("slot1")];
+        let mut retired = retire_in_use_buffers(&mut buffers, [true, false], 4);
+        assert_eq!(buffers, [None, None]);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].0, 4);
+        assert_eq!(retired[0].1, 0);
+        assert_eq!(retired[0].2, "slot0");
+        assert!(take_retired_buffer(&mut retired, 5, 0).is_none());
+        assert_eq!(retired.len(), 1);
+        assert!(take_retired_buffer(&mut retired, 4, 1).is_none());
+        assert_eq!(retired.len(), 1);
+        assert_eq!(take_retired_buffer(&mut retired, 4, 0), Some("slot0"));
+        assert!(retired.is_empty());
+    }
+
+    fn test_prepared_item(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        text: &str,
+        font_size: f32,
+    ) -> PreparedDraw {
+        PreparedDraw {
+            bg_patch: None,
+            x,
+            y,
+            w,
+            h,
+            font_size,
+            text: text.to_string(),
+            mask_mode: MaskMode::OpaqueFill,
+            bg_rgba: Some([255, 0, 255, 255]),
+            bg_gradient: None,
+            text_style: None,
+        }
+    }
+
+    fn reference_full_frame_bgra(
+        width: usize,
+        height: usize,
+        items: &[PreparedDraw],
+        font_system: &mut FontSystem,
+        swash_cache: &mut SwashCache,
+        appearance: &OverlayAppearance,
+    ) -> Vec<u8> {
+        let mut pixmap = Pixmap::new(width as u32, height as u32).expect("pixmap");
+        pixmap.fill(Color::TRANSPARENT);
+        render_items_to_pixmap_clipped(
+            &mut pixmap,
+            font_system,
+            swash_cache,
+            items,
+            appearance,
+            &[],
+        );
+        let src = pixmap.data();
+        let mut dst = vec![0u8; width * height * 4];
+        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+        dst
+    }
+
+    #[test]
+    fn dirty_rect_blit_matches_full_frame_pipeline_across_frames() {
+        let width = 320usize;
+        let height = 180usize;
+        let size = width * height * 4;
+        let appearance = OverlayAppearance::default();
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+
+        let frames: Vec<Vec<PreparedDraw>> = vec![
+            vec![test_prepared_item(20, 30, 140, 40, "Hello", 24.0)],
+            vec![test_prepared_item(90, 50, 140, 40, "Hello", 24.0)],
+            vec![test_prepared_item(90, 50, 80, 28, "Hi", 18.0)],
+            Vec::new(),
+        ];
+
+        let mut pixmap = Pixmap::new(width as u32, height as u32).expect("pixmap");
+        pixmap.fill(Color::TRANSPARENT);
+        let mut last_pixmap_dirty: Option<Rect> = None;
+        let mut slot_dirty: [Option<Rect>; 2] = [None, None];
+        let mut slots: [Vec<u8>; 2] = [vec![0u8; size], vec![0u8; size]];
+
+        for (step, items) in frames.iter().enumerate() {
+            if let Some(old_dirty) = last_pixmap_dirty {
+                clear_pixmap_rect(&mut pixmap, old_dirty);
+            }
+            render_items_to_pixmap_clipped(
+                &mut pixmap,
+                &mut font_system,
+                &mut swash_cache,
+                items,
+                &appearance,
+                &[],
+            );
+            let curr_dirty = prepared_items_dirty_rect(items, width as i32, height as i32);
+            let idx = step % 2;
+            let damage = union_opt_rect(slot_dirty[idx], curr_dirty);
+            if let Some(damage) = damage {
+                blit_rgba_to_bgra_rect(
+                    pixmap.data(),
+                    &mut slots[idx],
+                    width,
+                    height,
+                    damage,
+                );
+            }
+            last_pixmap_dirty = curr_dirty;
+            slot_dirty[idx] = curr_dirty;
+
+            let expected = reference_full_frame_bgra(
+                width,
+                height,
+                items,
+                &mut font_system,
+                &mut swash_cache,
+                &appearance,
+            );
+            assert_eq!(slots[idx], expected, "pixel mismatch at frame {step}");
+        }
+
+        assert!(!frames[0].is_empty());
+    }
+
+    #[test]
+    fn small_subtitle_update_dirty_rect_stays_localized() {
+        let items = vec![test_prepared_item(900, 960, 320, 48, "line", 24.0)];
+        let dirty = prepared_items_dirty_rect(&items, 1920, 1080).expect("dirty rect");
+        assert!(dirty.width() < 400, "width={}", dirty.width());
+        assert!(dirty.height() < 120, "height={}", dirty.height());
+        assert!(
+            dirty.area() < (1920i64 * 1080i64) / 20,
+            "area={}",
+            dirty.area()
+        );
     }
 }

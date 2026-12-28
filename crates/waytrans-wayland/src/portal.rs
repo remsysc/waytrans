@@ -564,18 +564,20 @@ fn negotiate_portal_session_with_token(
             .and_then(|req| req.response())
             .map_err(|e| WaytransError::Capture(format!("Portal Start failed: {e}")))?;
 
+        let stream = streams
+            .streams()
+            .first()
+            .ok_or_else(|| WaytransError::Capture("Portal returned no PipeWire streams".into()))?;
+        let source_type = stream.source_type();
+        validate_portal_source_type(source_type)?;
+
         if let Some(token) = streams.restore_token() {
             if let Err(e) = save_restore_token_to(restore_token_path, token) {
                 warn!("Failed to persist portal restore token: {e}");
             }
         }
 
-        let stream = streams
-            .streams()
-            .first()
-            .ok_or_else(|| WaytransError::Capture("Portal returned no PipeWire streams".into()))?;
         let node_id = stream.pipe_wire_node_id();
-        let source_type = stream.source_type();
         let portal_position = stream.position();
         let portal_size = stream.size();
 
@@ -1003,7 +1005,6 @@ impl PipeWirePortalCapture {
     ) -> Result<Self> {
         let token_path = default_restore_token_path();
         let negotiation = negotiate_portal_session(&token_path)?;
-        validate_portal_source_type(negotiation.source_type)?;
         let scan_rect = (scan_x, scan_y, scan_w, scan_h);
         let mon_rect = (mon_x, mon_y, mon_w, mon_h);
         let shared = Arc::new((Mutex::new(StreamSlot::new(scan_rect, mon_rect)), Condvar::new()));
@@ -1460,6 +1461,39 @@ mod tests {
         assert_eq!(
             seen_tokens,
             vec![Some("revoked-token".to_string()), None]
+        );
+        assert_eq!(load_restore_token_from(&token_path), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_token_non_window_source_is_cleared_and_retried_tokenless() {
+        let dir = std::env::temp_dir().join(format!(
+            "waytrans-portal-stale-source-test-{}",
+            std::process::id()
+        ));
+        let token_path = dir.join("portal_restore_token");
+        let _ = fs::remove_dir_all(&dir);
+        save_restore_token_to(&token_path, "stale-monitor-token").unwrap();
+
+        let mut seen_tokens: Vec<Option<String>> = Vec::new();
+        let result = negotiate_with_token_retry(&token_path, |tok| {
+            seen_tokens.push(tok.map(str::to_string));
+            let source_type = if tok.is_some() {
+                Some(SourceType::MONITOR)
+            } else {
+                Some(SourceType::WINDOW)
+            };
+            validate_portal_source_type(source_type)?;
+            Ok("window-session")
+        })
+        .unwrap();
+
+        assert_eq!(result, "window-session");
+        assert_eq!(
+            seen_tokens,
+            vec![Some("stale-monitor-token".to_string()), None]
         );
         assert_eq!(load_restore_token_from(&token_path), None);
 
