@@ -922,6 +922,7 @@ where
 
         if !self.capture_lost
             && !self.engine.has_pending_absence_confirmation()
+            && self.pending_outside_dirty.is_none()
             && !(self.config.pixel_settle_frames > 0 && self.settle_gate.is_mutating())
         {
             if let (Some(current_seq), Some(last_seq)) =
@@ -1211,6 +1212,7 @@ where
         self.last_frame_sig = Some(img_sig.to_vec());
         self.last_frame_seq = frame_seq;
         self.last_scan_at = Some(now);
+        self.pending_outside_dirty = None;
         self.settle_gate.sync_idle(img_sig.to_vec());
         self.snapshot_slot_patches(frame);
         true

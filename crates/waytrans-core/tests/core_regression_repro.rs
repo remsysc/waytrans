@@ -1205,3 +1205,69 @@ fn animated_3d_background_outside_static_dialogue_does_not_spin_16ms_or_full_ocr
     );
     session.shutdown();
 }
+
+#[test]
+fn pending_outside_dirty_probes_even_when_frame_sequence_stops_advancing() {
+    let t0 = Instant::now();
+    let state = Arc::new(Mutex::new(ScriptState::new(800, 600, [30, 30, 40])));
+    let dialogue_rect = Rect::from_xywh(120, 440, 520, 64);
+    {
+        let mut st = state.lock().unwrap();
+        draw_box(&mut st.frame, dialogue_rect, [20, 28, 64], [240, 240, 248]);
+        st.lines = vec![line("もう出発する感じか？", dialogue_rect)];
+        st.frame_seq = Some(1);
+    }
+    let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150))
+        .with_smart_vn_pipeline(2);
+    let mut session = spawn_script(&state, immediate_worker(), config, t0);
+    let mut now = t0;
+    for _ in 0..40 {
+        let d = session.step_once(now);
+        std::thread::sleep(Duration::from_millis(2));
+        now += d.max(Duration::from_millis(8));
+        if state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "EN:もう出発する感じか？"))
+        {
+            break;
+        }
+    }
+
+    let choice_rect = Rect::from_xywh(40, 20, 260, 44);
+    {
+        let mut st = state.lock().unwrap();
+        draw_box(&mut st.frame, choice_rect, [240, 240, 245], [20, 20, 24]);
+        st.lines.push(line("一緒に行こう", choice_rect));
+        st.frame_seq = Some(2);
+    }
+    now += Duration::from_millis(150);
+    session.step_once(now);
+
+    for _ in 0..20 {
+        now += Duration::from_millis(150);
+        session.step_once(now);
+        std::thread::sleep(Duration::from_millis(2));
+        if state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "EN:一緒に行こう"))
+        {
+            break;
+        }
+    }
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "EN:一緒に行こう")),
+        "new UI outside static dialogue must still probe once settled even if frame_sequence stops advancing"
+    );
+    session.shutdown();
+}
