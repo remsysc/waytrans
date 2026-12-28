@@ -412,12 +412,14 @@ def detect_overlay_wedge(records):
             continue
         if last_committed_state is None and not state[2]:
             continue
-        if plan_index + 1 < len(plan_positions):
-            next_plan_pos = plan_positions[plan_index + 1]
-            boundary_ts = _record_ts(records[next_plan_pos], next_plan_pos)
-        else:
-            next_plan_pos = len(records)
-            boundary_ts = _record_ts(records[-1], len(records) - 1)
+        next_plan_pos = len(records)
+        boundary_ts = _record_ts(records[-1], len(records) - 1)
+        for later_index in range(plan_index + 1, len(plan_positions)):
+            later_pos = plan_positions[later_index]
+            if _visual_state(records[later_pos]) != state:
+                next_plan_pos = later_pos
+                boundary_ts = _record_ts(records[later_pos], later_pos)
+                break
         matched = False
         for commit_pos in commit_positions:
             if commit_pos <= plan_pos:
