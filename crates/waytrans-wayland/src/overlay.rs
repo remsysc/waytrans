@@ -822,6 +822,7 @@ impl WaylandApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_inplace_patch(
     pixmap: &mut Pixmap,
     x: i32,
@@ -832,6 +833,7 @@ fn fill_inplace_patch(
     gradient: Option<BackgroundGradient>,
     alpha: u8,
     rounded_busy: bool,
+    sharp_edges: bool,
 ) {
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
@@ -842,7 +844,13 @@ fn fill_inplace_patch(
     if x0 >= x1 || y0 >= y1 || w <= 0 || h <= 0 {
         return;
     }
-    let feather = if rounded_busy { 4.0f32 } else { 2.0f32 };
+    let feather = if rounded_busy {
+        4.0f32
+    } else if sharp_edges {
+        0.0f32
+    } else {
+        2.0f32
+    };
     let radius = if rounded_busy {
         6.0f32.min((w.min(h) as f32) / 2.0)
     } else {
@@ -1163,11 +1171,13 @@ pub fn render_item_to_pixmap(
                 resolved.bg_gradient,
                 resolved.bg_rgba[3],
                 resolved.busy_background,
+                false,
             );
         }
     } else {
+        let mut is_tight_pill = false;
         let (fx, fy, fw, fh) = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-            let is_tight_pill =
+            is_tight_pill =
                 surf.height() <= (item.h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
             if is_tight_pill {
                 let x0 = item.x.max(surf.left + 2);
@@ -1181,6 +1191,7 @@ pub fn render_item_to_pixmap(
         } else {
             (item.x, item.y, item.w, item.h)
         };
+        let sharp_edges = item.mask_mode == MaskMode::OpaqueFill && is_tight_pill;
         fill_inplace_patch(
             pixmap,
             fx,
@@ -1195,6 +1206,7 @@ pub fn render_item_to_pixmap(
             resolved.bg_gradient,
             resolved.bg_rgba[3],
             resolved.busy_background,
+            sharp_edges,
         );
     }
     let centered = item
@@ -1286,29 +1298,51 @@ pub fn prepare_draw_items(
             } else {
                 None
             };
+            let src_left = item.src_left_mon;
+            let src_top = item.src_top_mon;
+            let src_right = item.src_left_mon + src_w;
+            let src_bottom = item.src_bottom_mon;
             let (eff_left, eff_top, eff_right, eff_bottom) = match tight_ink {
                 Some(ink) if ink.width() >= 4 && ink.height() >= 4 => {
-                    (ink.left, ink.top, ink.right, ink.bottom)
+                    let expand_edge = |delta: i32| if delta > 0 && delta <= 6 { delta } else { 0 };
+                    let u_left = ink.left - expand_edge(ink.left - src_left);
+                    let u_top = ink.top - expand_edge(ink.top - src_top);
+                    let u_right = ink.right + expand_edge(src_right - ink.right);
+                    let u_bottom = ink.bottom + expand_edge(src_bottom - ink.bottom);
+                    if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+                        (
+                            u_left.max(surf.left + 2).min(ink.left),
+                            u_top.max(surf.top + 1).min(ink.top),
+                            u_right.min(surf.right - 2).max(ink.right),
+                            u_bottom.min(surf.bottom - 1).max(ink.bottom),
+                        )
+                    } else {
+                        (u_left, u_top, u_right, u_bottom)
+                    }
                 }
-                _ => (
-                    item.src_left_mon,
-                    item.src_top_mon,
-                    item.src_left_mon + src_w,
-                    item.src_bottom_mon,
-                ),
+                _ => (src_left, src_top, src_right, src_bottom),
             };
             let eff_w = (eff_right - eff_left).max(1);
             let eff_h = (eff_bottom - eff_top).max(1);
 
             let pad_x: i32 = 4;
             let pad_y: i32 = 2;
+            let has_tight_surface = item.text_style.and_then(|s| s.surface_rect).is_some();
             let cover_pad_x = if tight_ink.is_some() {
-                2
+                if has_tight_surface {
+                    inplace_bleed_x(src_h).max(4)
+                } else {
+                    2
+                }
             } else {
                 inplace_bleed_x(src_h)
             };
             let cover_pad_y = if tight_ink.is_some() {
-                2
+                if has_tight_surface {
+                    inplace_bleed_y(src_h).max(4)
+                } else {
+                    2
+                }
             } else {
                 inplace_bleed_y(src_h)
             };
@@ -4445,6 +4479,127 @@ mod tests {
             dirty.area() < (1920i64 * 1080i64) / 20,
             "area={}",
             dirty.area()
+        );
+    }
+
+    #[test]
+    fn opaque_fill_tight_choice_pill_and_talk_prompt_fully_cover_underestimated_bottom_strokes() {
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+
+        let pill1_surf = Rect::from_xywh(680, 320, 280, 42);
+        let pill1_src = Rect::from_xywh(700, 326, 170, 31);
+        let pill1_underestimated_ink = Rect::from_xywh(700, 326, 170, 27);
+
+        let pill2_surf = Rect::from_xywh(680, 370, 280, 42);
+        let pill2_src = Rect::from_xywh(700, 376, 160, 31);
+        let pill2_underestimated_ink = Rect::from_xywh(700, 376, 160, 27);
+
+        let talk_surf = Rect::from_xywh(160, 620, 240, 40);
+        let talk_src = Rect::from_xywh(174, 626, 150, 30);
+        let talk_underestimated_ink = Rect::from_xywh(174, 626, 150, 26);
+
+        let mk_item = |src: Rect, surf: Rect, ink: Rect, bg: [u8; 4], fg: [u8; 3], trans: &str| {
+            OverlayItem {
+                pos_x: src.left,
+                pos_y: src.top,
+                font_size: 20,
+                max_width: src.width(),
+                est_height: src.height(),
+                actual_w: src.width(),
+                trans: trans.to_string(),
+                src_left_mon: src.left,
+                src_w: src.width(),
+                src_top_mon: src.top,
+                src_bottom_mon: src.bottom,
+                bg_patch: None,
+                bg_rgba: Some(bg),
+                bg_gradient: None,
+                text_style: Some(waytrans_core::TextBlockStyle {
+                    bg_rgba: bg,
+                    bg_gradient: None,
+                    fg_rgb: Some(fg),
+                    outline_rgba: None,
+                    surface_rect: Some(surf),
+                    ink_rect: Some(ink),
+                    centered_in_surface: false,
+                    busy_background: false,
+                }),
+                mask_mode: MaskMode::OpaqueFill,
+            }
+        };
+
+        let mut items = vec![
+            mk_item(
+                pill1_src,
+                pill1_surf,
+                pill1_underestimated_ink,
+                [242, 242, 246, 255],
+                [18, 22, 34],
+                "Let's go together.",
+            ),
+            mk_item(
+                pill2_src,
+                pill2_surf,
+                pill2_underestimated_ink,
+                [24, 30, 56, 255],
+                [242, 242, 248],
+                "Let me think about it.",
+            ),
+            mk_item(
+                talk_src,
+                talk_surf,
+                talk_underestimated_ink,
+                [18, 28, 62, 255],
+                [242, 244, 250],
+                "Akihiko Sanada",
+            ),
+        ];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 3);
+
+        let mut pixmap = Pixmap::new(1280, 720).unwrap();
+        for p in &prepared {
+            render_item_to_pixmap(&mut pixmap, &mut font_system, &mut swash_cache, p, &appearance);
+        }
+
+        let data = pixmap.data();
+        for (label, src) in [
+            ("choice_pill_1", pill1_src),
+            ("choice_pill_2", pill2_src),
+            ("talk_prompt", talk_src),
+        ] {
+            let mut exposed = 0usize;
+            for y in src.top..src.bottom {
+                for x in src.left..src.right {
+                    let a = data[((y as usize) * 1280 + (x as usize)) * 4 + 3];
+                    if a < 250 {
+                        exposed += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                exposed, 0,
+                "{label}: {exposed} source glyph pixels in {:?} were not fully opaque under cover patch",
+                src
+            );
+        }
+
+        assert!(
+            prepared[0].y + prepared[0].h <= pill2_surf.top,
+            "choice pill 1 cover bottom {} must not overlap choice pill 2 top {}",
+            prepared[0].y + prepared[0].h,
+            pill2_surf.top
         );
     }
 }
