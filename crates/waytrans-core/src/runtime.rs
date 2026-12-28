@@ -1114,6 +1114,12 @@ where
             .unwrap_or(Role::Dialogue);
         let scene_gen = self.engine.epoch().0;
         let speaker = speaker.filter(|s| !s.trim().is_empty());
+        if role == Role::Speaker
+            && !source.trim().is_empty()
+            && !translation.trim().is_empty()
+        {
+            self.context_store.record_glossary_alias(&source, &translation);
+        }
         self.context_store.observe(vec![TurnRecord {
             scene_gen,
             speaker,
@@ -1538,8 +1544,13 @@ mod worker_tests {
 fn present_speakers_from_classified(classified: &[ClassifiedBlock]) -> Vec<String> {
     let mut speakers = Vec::new();
     for cb in classified {
-        let candidate = if cb.role == BlockRole::Speaker {
-            Some(cb.block.combined_text.trim())
+        let trimmed = cb.block.combined_text.trim();
+        let short_name_candidate = matches!(cb.role, BlockRole::Prompt | BlockRole::Dialogue)
+            && !trimmed.is_empty()
+            && !trimmed.contains('\n')
+            && trimmed.chars().count() <= 12;
+        let candidate = if cb.role == BlockRole::Speaker || short_name_candidate {
+            Some(trimmed)
         } else {
             cb.speaker.as_deref().map(str::trim)
         };

@@ -1126,7 +1126,7 @@ pub fn render_item_to_pixmap(
     item: &PreparedDraw,
     appearance: &OverlayAppearance,
 ) {
-    if item.mask_mode == MaskMode::Ignore {
+    if item.mask_mode == MaskMode::Ignore || item.text.trim().is_empty() {
         return;
     }
     let pad_x = 4.0;
@@ -1291,6 +1291,12 @@ pub fn prepare_draw_items(
         let mut font_px = appearance.scaled_font_px(item.font_size);
         let src_h = (item.src_bottom_mon - item.src_top_mon).max(0);
         let src_w = item.src_w.max(0);
+
+        if item.trans.trim().is_empty() {
+            resolved_fonts.push(font_px);
+            resolved_texts.push(String::new());
+            continue;
+        }
 
         if item.mask_mode != MaskMode::Ignore {
             let tight_ink = if item.mask_mode == MaskMode::OpaqueFill {
@@ -1516,11 +1522,19 @@ pub fn prepare_draw_items(
             };
 
             let mut wrap_w = base_w;
+            let mut keep_single_line = false;
             let (mut wrapped_text, mut measured_h) = fit_at(font_system, font_px, inner_base);
             let is_centered = item
                 .text_style
                 .map(|s| s.centered_in_surface)
                 .unwrap_or(false);
+            let is_narrow_single_line_slot = !item.trans.contains('\n')
+                && item.mask_mode == MaskMode::InkPatch
+                && item.trans.chars().count() <= 24
+                && src_h > 0
+                && src_h <= 44
+                && src_w > 0
+                && src_w <= 220;
             if is_centered {
                 let (_, natural_w, _, lines) =
                     measure_text(font_system, &item.trans, font_px, None, font_name);
@@ -1542,18 +1556,38 @@ pub fn prepare_draw_items(
                 && (item.mask_mode == MaskMode::OpaqueFill || src_h as f32 <= font_px * 2.4)
             {
                 let orig_font_px = font_px;
-                let min_single_line_px = (orig_font_px * 0.72).max(13.0);
+                let single_line_limit = if is_narrow_single_line_slot {
+                    let overhang_cap = ((src_w as f64 * 1.35).round() as i32).max(src_w + 28);
+                    if let Some(s) = surf {
+                        (s.right - 2 - cover_left)
+                            .min(col_limit)
+                            .max(base_w.min(s.right - 2 - cover_left).max(16))
+                    } else {
+                        col_limit.min(overhang_cap).max(base_w)
+                    }
+                } else {
+                    col_limit
+                };
+                let single_line_inner = (single_line_limit - pad_x * 2).max(8);
+                let min_single_line_px = if is_narrow_single_line_slot {
+                    9.5
+                } else {
+                    (orig_font_px * 0.72).max(13.0)
+                };
                 let mut try_px = orig_font_px;
                 loop {
                     let (_, natural_w, natural_h, lines) =
                         measure_text(font_system, &item.trans, try_px, None, font_name);
                     let candidate_h = natural_h as i32 + pad_y * 2;
                     let fits_max_h = max_allowed_h.map(|mh| candidate_h <= mh).unwrap_or(true);
-                    if lines <= 1 && natural_w as i32 <= inner_grow && fits_max_h {
+                    if lines <= 1 && natural_w as i32 <= single_line_inner && fits_max_h {
                         font_px = try_px;
                         wrapped_text = item.trans.clone();
                         measured_h = candidate_h;
-                        wrap_w = (natural_w as i32 + pad_x * 2).max(base_w).min(col_limit);
+                        wrap_w = (natural_w as i32 + pad_x * 2)
+                            .max(base_w)
+                            .min(single_line_limit);
+                        keep_single_line = is_narrow_single_line_slot;
                         break;
                     }
                     if try_px <= min_single_line_px + 0.25 {
@@ -1562,7 +1596,7 @@ pub fn prepare_draw_items(
                     try_px = (try_px * 0.92).max(min_single_line_px);
                 }
             }
-            if base_h > 0 && wrap_w == base_w {
+            if base_h > 0 && wrap_w == base_w && !keep_single_line {
                 while measured_h > base_h && font_px > 14.0 {
                     font_px = (font_px * 0.9).max(14.0);
                     let (wt, mh) = fit_at(font_system, font_px, inner_base);
@@ -1650,45 +1684,60 @@ pub fn prepare_draw_items(
                         .min((surf.bottom - 1 - label_h).max(surf.top + 1));
                 }
             }
-            // Final shaped-glyph fit check: if clamping shrunk render_w or label_h below the
-            // measured text bounds, expand height within the sampled surface first, then
-            // re-wrap and shrink font_px so text ink stays inside cover.
             let final_inner_w = (render_w - pad_x * 2).max(8) as f32;
-            wrapped_text =
-                balanced_wrap_text(font_system, &item.trans, font_px, final_inner_w, font_name);
-            if let Some(max_h) = max_h_in_surf {
-                let (_, _, th, _) = measure_text(
-                    font_system,
-                    &wrapped_text,
-                    font_px,
-                    Some(final_inner_w),
-                    font_name,
-                );
-                let needed_h = th.ceil() as i32 + pad_y * 2;
-                if needed_h > label_h {
-                    label_h = needed_h.min(max_h);
-                    if let Some(surf) = surf {
-                        cover_top = cover_top
-                            .max(surf.top + 1)
-                            .min((surf.bottom - 1 - label_h).max(surf.top + 1));
+            if keep_single_line {
+                wrapped_text = item.trans.clone();
+            } else {
+                wrapped_text =
+                    balanced_wrap_text(font_system, &item.trans, font_px, final_inner_w, font_name);
+                if let Some(max_h) = max_h_in_surf {
+                    let (_, _, th, _) = measure_text(
+                        font_system,
+                        &wrapped_text,
+                        font_px,
+                        Some(final_inner_w),
+                        font_name,
+                    );
+                    let needed_h = th.ceil() as i32 + pad_y * 2;
+                    if needed_h > label_h {
+                        label_h = needed_h.min(max_h);
+                        if let Some(surf) = surf {
+                            cover_top = cover_top
+                                .max(surf.top + 1)
+                                .min((surf.bottom - 1 - label_h).max(surf.top + 1));
+                        }
                     }
                 }
             }
             let final_inner_h = (label_h - pad_y * 2).max(8) as f32;
             loop {
-                let (_, tw, th, _) = measure_text(
+                let (_, tw, th, lines) = measure_text(
                     font_system,
                     &wrapped_text,
                     font_px,
-                    Some(final_inner_w),
+                    if keep_single_line {
+                        None
+                    } else {
+                        Some(final_inner_w)
+                    },
                     font_name,
                 );
-                if (tw <= final_inner_w + 0.5 && th <= final_inner_h + 0.5) || font_px <= 8.0 {
+                let single_line_ok = !keep_single_line || lines <= 1;
+                if (single_line_ok && tw <= final_inner_w + 0.5 && th <= final_inner_h + 0.5)
+                    || font_px <= 8.0
+                {
                     break;
                 }
                 font_px = (font_px * 0.9).max(8.0);
-                wrapped_text =
-                    balanced_wrap_text(font_system, &item.trans, font_px, final_inner_w, font_name);
+                if !keep_single_line {
+                    wrapped_text = balanced_wrap_text(
+                        font_system,
+                        &item.trans,
+                        font_px,
+                        final_inner_w,
+                        font_name,
+                    );
+                }
             }
             item.est_height = label_h;
             item.actual_w = render_w;
@@ -1741,7 +1790,7 @@ pub fn prepare_draw_items(
         .zip(resolved_fonts.into_iter())
         .zip(resolved_texts.into_iter())
     {
-        if item.mask_mode == MaskMode::Ignore {
+        if item.mask_mode == MaskMode::Ignore || text.trim().is_empty() {
             continue;
         }
         prepared.push(PreparedDraw {
@@ -4600,6 +4649,139 @@ mod tests {
             "choice pill 1 cover bottom {} must not overlap choice pill 2 top {}",
             prepared[0].y + prepared[0].h,
             pill2_surf.top
+        );
+    }
+
+    #[test]
+    fn narrow_speaker_nameplate_scales_single_line_without_wrapping_into_talk_label() {
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+
+        let nameplate_surf = Rect::from_xywh(152, 736, 98, 48);
+        let speaker_src = Rect::from_xywh(158, 740, 86, 24);
+        let mut items = vec![OverlayItem {
+            pos_x: speaker_src.left,
+            pos_y: speaker_src.top,
+            font_size: 26,
+            max_width: speaker_src.width(),
+            est_height: speaker_src.height(),
+            actual_w: speaker_src.width(),
+            trans: "Akihiko Sanada".to_string(),
+            src_left_mon: speaker_src.left,
+            src_w: speaker_src.width(),
+            src_top_mon: speaker_src.top,
+            src_bottom_mon: speaker_src.bottom,
+            bg_patch: None,
+            bg_rgba: Some([18, 36, 92, 255]),
+            bg_gradient: None,
+            text_style: Some(waytrans_core::TextBlockStyle {
+                bg_rgba: [18, 36, 92, 255],
+                bg_gradient: None,
+                fg_rgb: Some([245, 248, 255]),
+                outline_rgba: None,
+                surface_rect: Some(nameplate_surf),
+                ink_rect: Some(speaker_src),
+                centered_in_surface: false,
+                busy_background: false,
+            }),
+            mask_mode: MaskMode::from_role("speaker"),
+        }];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1920,
+            1080,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        assert!(
+            !prepared[0].text.contains('\n'),
+            "narrow speaker nameplate must shrink font to stay single-line rather than wrapping into TALK below; got {:?}",
+            prepared[0].text
+        );
+        assert!(
+            prepared[0].h <= speaker_src.height() + 12,
+            "narrow speaker nameplate height {} must stay single-line near src height {} without colliding into TALK space below",
+            prepared[0].h,
+            speaker_src.height()
+        );
+        assert!(
+            prepared[0].x + prepared[0].w <= nameplate_surf.right,
+            "narrow speaker nameplate right {} must not overhang surface right {}",
+            prepared[0].x + prepared[0].w,
+            nameplate_surf.right
+        );
+    }
+
+    #[test]
+    fn empty_or_whitespace_translation_never_paints_blank_opaque_badge() {
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+
+        let badge_src = Rect::from_xywh(40, 960, 260, 34);
+        let mut items = vec![OverlayItem {
+            pos_x: badge_src.left,
+            pos_y: badge_src.top,
+            font_size: 20,
+            max_width: badge_src.width(),
+            est_height: badge_src.height(),
+            actual_w: badge_src.width(),
+            trans: "   ".to_string(),
+            src_left_mon: badge_src.left,
+            src_w: badge_src.width(),
+            src_top_mon: badge_src.top,
+            src_bottom_mon: badge_src.bottom,
+            bg_patch: None,
+            bg_rgba: Some([16, 26, 58, 255]),
+            bg_gradient: None,
+            text_style: None,
+            mask_mode: MaskMode::InkPatch,
+        }];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1920,
+            1080,
+            &mut font_system,
+            &appearance,
+        );
+        assert!(
+            prepared.is_empty(),
+            "whitespace-only translation must never produce a blank PreparedDraw badge; got {} items",
+            prepared.len()
+        );
+
+        let blank_draw = PreparedDraw {
+            x: 40,
+            y: 960,
+            w: 260,
+            h: 34,
+            text: "  ".to_string(),
+            font_size: 20.0,
+            bg_patch: None,
+            bg_rgba: Some([16, 26, 58, 255]),
+            bg_gradient: None,
+            text_style: None,
+            mask_mode: MaskMode::InkPatch,
+        };
+        let mut pixmap = Pixmap::new(340, 1020).unwrap();
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            &blank_draw,
+            &appearance,
+        );
+        let painted = pixmap.data().chunks_exact(4).filter(|px| px[3] > 0).count();
+        assert_eq!(
+            painted, 0,
+            "render_item_to_pixmap must paint 0 pixels for empty/whitespace translations; painted {painted}"
         );
     }
 }

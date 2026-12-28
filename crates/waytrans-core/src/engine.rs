@@ -1013,6 +1013,9 @@ impl SceneEngine {
                 slot.rect.height(),
             ));
             if let Some(displayed) = slot.content.displayed() {
+                if displayed.translation.trim().is_empty() {
+                    continue;
+                }
                 let source = &displayed.source;
                 let style = &displayed.style;
                 let placed = displayed.placed;

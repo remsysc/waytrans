@@ -342,7 +342,7 @@ impl OverlayAppearance {
             let cr = contrast_ratio(bg_rgb, sampled_fg);
             let sampled_outline = text_style.and_then(|s| s.outline_rgba);
             if let Some(out) = sampled_outline {
-                if contrast_ratio(sampled_fg, [out[0], out[1], out[2]]) >= 6.0 {
+                if cr >= 3.0 && contrast_ratio(sampled_fg, [out[0], out[1], out[2]]) >= 6.0 {
                     fg_rgb = sampled_fg;
                     outline_rgba = Some(out);
                 } else if cr >= 4.5 {
@@ -637,5 +637,29 @@ mod tests {
         assert_eq!(loaded.font_scale, Some(1.2));
         assert_eq!(loaded.outline_color.as_deref(), Some("#001122"));
         assert_eq!(loaded.contrast, Some(ContrastMode::High));
+    }
+
+    #[test]
+    fn low_contrast_fg_with_high_contrast_outline_never_renders_invisible_text_on_navy_badge() {
+        let appearance = OverlayAppearance::default();
+        let navy_bg = [18, 28, 62, 255];
+        let style = crate::types::TextBlockStyle {
+            bg_rgba: navy_bg,
+            bg_gradient: None,
+            fg_rgb: Some([22, 32, 68]),
+            outline_rgba: Some([248, 248, 255, 220]),
+            surface_rect: Some(crate::Rect::from_xywh(20, 960, 260, 38)),
+            ink_rect: None,
+            centered_in_surface: false,
+            busy_background: false,
+        };
+        let resolved = appearance.resolve_inplace_style(Some(navy_bg), None, Some(style));
+        let ratio = contrast_ratio([resolved.bg_rgba[0], resolved.bg_rgba[1], resolved.bg_rgba[2]], resolved.fg_rgb);
+        assert!(
+            ratio >= 4.5,
+            "navy badge with low-contrast sampled fg and high-contrast outline must enforce >= 4.5 fg/bg contrast; got ratio={ratio:.2}, fg={:?}, bg={:?}",
+            resolved.fg_rgb,
+            resolved.bg_rgba
+        );
     }
 }
