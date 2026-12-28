@@ -847,7 +847,42 @@ fn run_list_windows() -> i32 {
     }
 }
 
-fn run_doctor() -> i32 {
+fn format_doctor_ocr_line(ocr: &DynamicOcr) -> String {
+    let backend = ocr.backend_name();
+    match ocr.check_available() {
+        Ok(detail) => {
+            if let Some(warning) = ocr.fallback_warning() {
+                let single_line = warning.replace(['\n', '\r'], " ");
+                format!("ocr: WARN ({backend}; {single_line})")
+            } else {
+                format!("ocr: OK ({backend}: {detail})")
+            }
+        }
+        Err(err) => {
+            let detail = err.to_string().replace(['\n', '\r'], " ");
+            format!("ocr: FAIL ({backend}: {detail})")
+        }
+    }
+}
+
+fn format_live_hud_notification(
+    active_scan_w: u32,
+    active_scan_h: u32,
+    engine_desc: &str,
+    ocr_backend_name: &str,
+    capture_backend_name: &str,
+    fallback_warning: Option<&str>,
+) -> String {
+    let mut message = format!(
+        "🎮 Monitoring ({active_scan_w}x{active_scan_h}) [{engine_desc} | ocr:{ocr_backend_name} | {capture_backend_name}].\nPress Super+Alt+L to stop."
+    );
+    if fallback_warning.is_some() {
+        message.push_str("\nNote: neural OCR unavailable; using tesseract fallback.");
+    }
+    message
+}
+
+fn run_doctor(args: &Args) -> i32 {
     let support = probe_wayland_protocols();
     if support.connected {
         let detail = std::env::var("WAYLAND_DISPLAY")
@@ -932,6 +967,13 @@ fn run_doctor() -> i32 {
             println!("{key}: MISSING (not found on PATH)");
         }
     }
+    let ocr = DynamicOcr::new(
+        args.ocr_engine.into(),
+        false,
+        false,
+        args.onnx_model_dir.clone(),
+    );
+    println!("{}", format_doctor_ocr_line(&ocr));
     0
 }
 
@@ -991,6 +1033,9 @@ fn run_live_loop(args: &Args) -> i32 {
         let _ = fs::remove_file(&pid_path);
         return 1;
     }
+    let ocr_backend_name = ocr.backend_name();
+    let ocr_fallback_warning = ocr.fallback_warning().map(str::to_string);
+    info!("Live OCR backend: {ocr_backend_name}");
 
     let appearance = match resolve_overlay_appearance(args) {
         Ok(a) => a,
@@ -1150,8 +1195,13 @@ fn run_live_loop(args: &Args) -> i32 {
 
     notify_fallback(
         "Game HUD Mode Active",
-        &format!(
-            "🎮 Monitoring ({active_scan_w}x{active_scan_h}) [{engine_desc} | {capture_backend_name}].\nPress Super+Alt+L to stop."
+        &format_live_hud_notification(
+            active_scan_w,
+            active_scan_h,
+            &engine_desc,
+            ocr_backend_name,
+            capture_backend_name,
+            ocr_fallback_warning.as_deref(),
         ),
         &format!("waytrans v{}", env!("CARGO_PKG_VERSION")),
     );
@@ -1495,7 +1545,7 @@ fn main() {
         std::process::exit(run_list_windows());
     }
     if args.doctor {
-        std::process::exit(run_doctor());
+        std::process::exit(run_doctor(&args));
     }
     if args.interval < 0.05 {
         eprintln!("error: --interval must be at least 0.05 seconds.");
@@ -1760,5 +1810,33 @@ mod tests {
         assert!(args.setup_models);
         assert_eq!(args.ocr_engine, CliOcrEngine::Onnx);
         assert_eq!(args.onnx_model_dir, Some(PathBuf::from("/tmp/onnx-models")));
+    }
+
+    #[test]
+    fn doctor_and_hud_notification_include_ocr_backend_and_fallback_note() {
+        let missing = PathBuf::from("/nonexistent/waytrans-doctor-test-models");
+        let ocr = DynamicOcr::new(OcrBackendKind::Auto, false, false, Some(missing));
+        assert_eq!(ocr.backend_name(), "tesseract");
+        assert!(ocr.fallback_warning().is_some());
+
+        let doctor_line = format_doctor_ocr_line(&ocr);
+        assert!(
+            doctor_line.starts_with("ocr: ") && doctor_line.contains("tesseract"),
+            "doctor line must report active OCR backend; got: {doctor_line}"
+        );
+
+        let hud = format_live_hud_notification(
+            1920,
+            1080,
+            "OpenAI",
+            ocr.backend_name(),
+            "ext-copy",
+            ocr.fallback_warning(),
+        );
+        assert!(hud.contains("ocr:tesseract"), "HUD notification must name OCR backend: {hud}");
+        assert!(
+            hud.contains("tesseract fallback"),
+            "HUD notification must note neural fallback when active: {hud}"
+        );
     }
 }

@@ -524,21 +524,75 @@ pub(crate) struct OrtRuntimeInfo {
 
 static ORT_INIT: OnceLock<OrtRuntimeInfo> = OnceLock::new();
 
-fn candidate_ort_libraries() -> Vec<String> {
+fn candidate_ort_libraries() -> Vec<(bool, String)> {
     let mut out = Vec::new();
     for env_key in ["WAYTRANS_ORT_DYLIB_PATH", "ORT_DYLIB_PATH"] {
         if let Ok(val) = std::env::var(env_key) {
-            if !val.trim().is_empty() {
-                out.push(val);
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                out.push((true, trimmed.to_string()));
             }
         }
     }
-    out.push("libonnxruntime.so.1".to_string());
-    out.push("libonnxruntime.so".to_string());
-    out.push("/usr/lib/libonnxruntime.so.1".to_string());
-    out.push("/usr/lib/libonnxruntime.so".to_string());
-    out.push("/usr/local/lib/libonnxruntime.so".to_string());
+    for path in [
+        "libonnxruntime.so.1",
+        "libonnxruntime.so",
+        "/usr/lib/libonnxruntime.so.1",
+        "/usr/lib/libonnxruntime.so",
+        "/usr/local/lib/libonnxruntime.so",
+    ] {
+        out.push((false, path.to_string()));
+    }
     out
+}
+
+fn format_missing_ort_runtime_error(detail: &str) -> String {
+    format!(
+        "ONNX Runtime shared library not found ({detail}). Install `onnxruntime-cpu` (Arch/CachyOS: `sudo pacman -S onnxruntime-cpu`) or onnxruntime (libonnxruntime.so / onnxruntime.dll), or set ORT_DYLIB_PATH to use neural OCR (`--ocr-engine meiki` or `--ocr-engine onnx`)."
+    )
+}
+
+fn probe_ort_candidates(candidates: &[(bool, String)]) -> Result<(String, String)> {
+    let mut explicit_err: Option<String> = None;
+    let mut last_err = String::new();
+    for (is_explicit, candidate) in candidates {
+        let probe = match unsafe { Library::new(candidate) } {
+            Ok(lib) => unsafe {
+                match lib
+                    .get::<unsafe extern "C" fn() -> *const OrtApiBase>(b"OrtGetApiBase\0")
+                {
+                    Ok(get_base) => {
+                        let base_ptr = get_base();
+                        if base_ptr.is_null() {
+                            Err(format!("{candidate}: OrtGetApiBase returned null"))
+                        } else {
+                            let ver_ptr = ((*base_ptr).get_version_string)();
+                            let version = if ver_ptr.is_null() {
+                                "unknown".to_string()
+                            } else {
+                                CStr::from_ptr(ver_ptr).to_string_lossy().into_owned()
+                            };
+                            Ok(version)
+                        }
+                    }
+                    Err(e) => Err(format!("{candidate}: missing OrtGetApiBase ({e})")),
+                }
+            },
+            Err(e) => Err(format!("{candidate}: {e}")),
+        };
+        match probe {
+            Ok(version) => return Ok((candidate.clone(), version)),
+            Err(err) => {
+                if *is_explicit && explicit_err.is_none() {
+                    explicit_err = Some(err.clone());
+                }
+                last_err = err;
+            }
+        }
+    }
+
+    let detail = explicit_err.unwrap_or(last_err);
+    Err(WaytransError::Ocr(format_missing_ort_runtime_error(&detail)))
 }
 
 pub(crate) fn ensure_ort_runtime() -> Result<&'static OrtRuntimeInfo> {
@@ -546,61 +600,28 @@ pub(crate) fn ensure_ort_runtime() -> Result<&'static OrtRuntimeInfo> {
         return Ok(info);
     }
 
-    let mut last_err = String::new();
-    for candidate in candidate_ort_libraries() {
-        let version = match unsafe { Library::new(&candidate) } {
-            Ok(lib) => unsafe {
-                let get_base = match lib
-                    .get::<unsafe extern "C" fn() -> *const OrtApiBase>(b"OrtGetApiBase\0")
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        last_err = format!("{candidate}: missing OrtGetApiBase ({e})");
-                        continue;
-                    }
-                };
-                let base_ptr = get_base();
-                if base_ptr.is_null() {
-                    last_err = format!("{candidate}: OrtGetApiBase returned null");
-                    continue;
-                }
-                let ver_ptr = ((*base_ptr).get_version_string)();
-                if ver_ptr.is_null() {
-                    "unknown".to_string()
-                } else {
-                    CStr::from_ptr(ver_ptr).to_string_lossy().into_owned()
-                }
-            },
-            Err(e) => {
-                last_err = e.to_string();
-                continue;
-            }
-        };
+    let candidates = candidate_ort_libraries();
+    let (candidate, version) = probe_ort_candidates(&candidates)?;
 
-        let env = ort::init_from(&candidate)
-            .map_err(|e| {
-                WaytransError::Ocr(format!(
-                    "Failed initializing ONNX Runtime from {candidate}: {e}"
-                ))
-            })?
-            .with_name("waytrans-ocr")
-            .build()
-            .map_err(|e| {
-                WaytransError::Ocr(format!(
-                    "Failed building ONNX Runtime environment from {candidate}: {e}"
-                ))
-            })?;
+    let env = ort::init_from(&candidate)
+        .map_err(|e| {
+            WaytransError::Ocr(format!(
+                "Failed initializing ONNX Runtime from {candidate}: {e}"
+            ))
+        })?
+        .with_name("waytrans-ocr")
+        .build()
+        .map_err(|e| {
+            WaytransError::Ocr(format!(
+                "Failed building ONNX Runtime environment from {candidate}: {e}"
+            ))
+        })?;
 
-        return Ok(ORT_INIT.get_or_init(|| OrtRuntimeInfo {
-            dylib_path: candidate,
-            version,
-            env,
-        }));
-    }
-
-    Err(WaytransError::Ocr(format!(
-        "ONNX Runtime shared library not found ({last_err}). Install onnxruntime (libonnxruntime.so / onnxruntime.dll) or set ORT_DYLIB_PATH to use `--ocr-engine onnx`."
-    )))
+    Ok(ORT_INIT.get_or_init(|| OrtRuntimeInfo {
+        dylib_path: candidate,
+        version,
+        env,
+    }))
 }
 
 pub(crate) fn default_intra_threads() -> usize {
@@ -797,5 +818,28 @@ mod tests {
         }
         let preserved = trim_leading_cursor_for_rec(&fu_frame, rect);
         assert_eq!(preserved, rect);
+    }
+
+    #[test]
+    fn missing_ort_runtime_error_mentions_onnxruntime_cpu_and_ort_dylib_path() {
+        let candidates = vec![
+            (true, "/nonexistent/custom-ort.so".to_string()),
+            (false, "/nonexistent/default-ort.so".to_string()),
+        ];
+        let err = probe_ort_candidates(&candidates)
+            .expect_err("nonexistent ORT candidates must fail")
+            .to_string();
+        assert!(
+            err.contains("onnxruntime-cpu") && err.contains("sudo pacman -S onnxruntime-cpu"),
+            "error must include Arch/CachyOS onnxruntime-cpu hint; got: {err}"
+        );
+        assert!(
+            err.contains("ORT_DYLIB_PATH"),
+            "error must include ORT_DYLIB_PATH hint; got: {err}"
+        );
+        assert!(
+            err.contains("/nonexistent/custom-ort.so"),
+            "error must preserve explicit ORT_DYLIB_PATH candidate failure; got: {err}"
+        );
     }
 }
