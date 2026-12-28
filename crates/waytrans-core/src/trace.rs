@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::path::Path;
-use std::sync::Mutex;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -82,8 +83,67 @@ pub struct TraceRecord {
     pub event: TraceEventKind,
 }
 
+#[derive(Clone)]
 pub struct TraceLogger {
-    writer: Mutex<BufWriter<File>>,
+    writer: Arc<Mutex<File>>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl FileIdentity {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity;
+
+#[cfg(not(unix))]
+impl FileIdentity {
+    fn from_metadata(_metadata: &std::fs::Metadata) -> Self {
+        Self
+    }
+}
+
+type SharedTraceFiles = HashMap<PathBuf, (FileIdentity, Arc<Mutex<File>>)>;
+
+fn shared_trace_files() -> &'static Mutex<SharedTraceFiles> {
+    static TRACE_FILES: OnceLock<Mutex<SharedTraceFiles>> = OnceLock::new();
+    TRACE_FILES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn open_trace_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+fn open_shared_trace_file(path: &Path) -> std::io::Result<TraceLogger> {
+    let file = open_trace_file(path)?;
+    let identity = FileIdentity::from_metadata(&file.metadata()?);
+    let mut registry = shared_trace_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_identity, writer)) = registry.get(path) {
+        if *cached_identity == identity {
+            return Ok(TraceLogger {
+                writer: Arc::clone(writer),
+            });
+        }
+    }
+    let writer = Arc::new(Mutex::new(file));
+    registry.insert(path.to_path_buf(), (identity, Arc::clone(&writer)));
+    Ok(TraceLogger { writer })
 }
 
 impl TraceLogger {
@@ -93,7 +153,7 @@ impl TraceLogger {
         if path.is_empty() {
             return None;
         }
-        match Self::open(path) {
+        match open_shared_trace_file(Path::new(path)) {
             Ok(logger) => Some(logger),
             Err(err) => {
                 tracing::warn!("Failed to open trace file {path}: {err}");
@@ -103,12 +163,9 @@ impl TraceLogger {
     }
 
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let file = open_trace_file(path.as_ref())?;
         Ok(Self {
-            writer: Mutex::new(BufWriter::new(file)),
+            writer: Arc::new(Mutex::new(file)),
         })
     }
 
@@ -121,7 +178,6 @@ impl TraceLogger {
             line.push('\n');
             if let Ok(mut writer) = self.writer.lock() {
                 let _ = writer.write_all(line.as_bytes());
-                let _ = writer.flush();
             }
         }
     }
@@ -313,6 +369,64 @@ mod tests {
         for line in raw.lines() {
             let _parsed: TraceRecord = serde_json::from_str(line).unwrap();
         }
+    }
+
+    #[test]
+    fn trace_logger_shared_handles_write_torn_free_jsonl_across_threads() {
+        let path = temp_trace_path();
+        let logger = TraceLogger::open(&path).unwrap();
+        let thread_count = 8usize;
+        let records_per_thread = 250usize;
+        let rect = Rect::from_xywh(10, 20, 300, 60);
+        let mut handles = Vec::new();
+        for thread_id in 0..thread_count {
+            let logger = logger.clone();
+            handles.push(std::thread::spawn(move || {
+                for seq in 0..records_per_thread {
+                    logger.record(TraceEventKind::OverlayCommit {
+                        epoch: (thread_id as u64) + 1,
+                        visible: true,
+                        buffer_slot: seq,
+                        occluding_count: thread_id,
+                        items: vec![TraceItemSummary {
+                            rect,
+                            translation_hash: hash_text(&format!(
+                                "thread-{thread_id}-record-{seq}"
+                            )),
+                        }],
+                    });
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        drop(logger);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), thread_count * records_per_thread);
+        let mut seen = std::collections::HashSet::new();
+        for line in lines {
+            let record: TraceRecord = serde_json::from_str(line).unwrap();
+            match record.event {
+                TraceEventKind::OverlayCommit {
+                    epoch,
+                    buffer_slot,
+                    items,
+                    ..
+                } => {
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(
+                        items[0].translation_hash,
+                        hash_text(&format!("thread-{}-record-{}", epoch - 1, buffer_slot))
+                    );
+                    assert!(seen.insert((epoch, buffer_slot)));
+                }
+                other => panic!("unexpected trace event: {other:?}"),
+            }
+        }
+        assert_eq!(seen.len(), thread_count * records_per_thread);
     }
 
     #[test]

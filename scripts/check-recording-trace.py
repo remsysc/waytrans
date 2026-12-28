@@ -105,36 +105,108 @@ def _extract_items(raw_items):
     return items
 
 
+def _chronological_records(records):
+    if not any(
+        isinstance(record, dict) and _as_int(record.get("ts_ms")) is not None
+        for record in records
+    ):
+        return list(records)
+    indexed = list(enumerate(records))
+
+    def sort_key(pair):
+        index, record = pair
+        ts = _as_int(record.get("ts_ms")) if isinstance(record, dict) else None
+        if ts is None:
+            return (1, 0, index)
+        return (0, ts, index)
+
+    return [record for _, record in sorted(indexed, key=sort_key)]
+
+
+def _record_ts(record, index):
+    if not isinstance(record, dict):
+        return index
+    ts = _as_int(record.get("ts_ms"))
+    return ts if ts is not None else index
+
+
+def _rect_tuple(rect):
+    if not isinstance(rect, dict):
+        return ()
+    values = tuple(
+        _as_int(rect.get(key)) for key in ("left", "top", "right", "bottom")
+    )
+    return tuple(value if value is not None else 0 for value in values)
+
+
+def _visual_state(record):
+    epoch = _as_int(record.get("epoch"))
+    visible = bool(record.get("visible", False))
+    if not visible:
+        return (epoch, False, ())
+    items = _extract_items(record.get("items"))
+    normalized = tuple(
+        sorted(
+            (_rect_tuple(rect), translation_hash)
+            for rect, translation_hash in items
+        )
+    )
+    return (epoch, True, normalized)
+
+
 def detect_blinks(records, blink_window_ms=1500):
-    has_overlay = any(rec.get("kind") == "overlay_commit" for rec in records)
+    records = _chronological_records(records)
+    has_overlay = any(
+        isinstance(rec, dict) and rec.get("kind") == "overlay_commit"
+        for rec in records
+    )
     frame_kind = "overlay_commit" if has_overlay else "plan_emitted"
-    plan_flags = {}
+    plans_by_epoch = {}
+    for index, rec in enumerate(records):
+        if not isinstance(rec, dict) or rec.get("kind") != "plan_emitted":
+            continue
+        epoch = _as_int(rec.get("epoch"))
+        if epoch is None:
+            continue
+        plans_by_epoch.setdefault(epoch, []).append(
+            {
+                "index": index,
+                "ts": _record_ts(rec, index),
+                "visible": bool(rec.get("visible", False)),
+                "paused": bool(rec.get("paused", False)),
+                "hidden": bool(rec.get("hidden_for_occlusion", False)),
+            }
+        )
+
+    def plan_flags_for_commit(epoch, index, ts, visible):
+        candidates = plans_by_epoch.get(epoch, [])
+        preceding = [plan for plan in candidates if plan["ts"] <= ts]
+        if not preceding:
+            preceding = [plan for plan in candidates if plan["index"] < index]
+        if not preceding:
+            return False, False
+        matching = [plan for plan in preceding if plan["visible"] == visible]
+        chosen = matching[-1] if matching else preceding[-1]
+        return chosen["paused"], chosen["hidden"]
+
     state_by_epoch = {}
     events = []
     for index, rec in enumerate(records):
         if not isinstance(rec, dict):
             continue
         kind = rec.get("kind")
-        if kind == "plan_emitted":
-            epoch = _as_int(rec.get("epoch"))
-            plan_flags[epoch] = (
-                bool(rec.get("paused", False)),
-                bool(rec.get("hidden_for_occlusion", False)),
-            )
         if kind != frame_kind:
             continue
         epoch = _as_int(rec.get("epoch"))
         if epoch is None:
             continue
-        ts = _as_int(rec.get("ts_ms"))
-        if ts is None:
-            ts = index
+        ts = _record_ts(rec, index)
         visible = bool(rec.get("visible", False))
         if frame_kind == "plan_emitted":
             paused = bool(rec.get("paused", False))
             hidden = bool(rec.get("hidden_for_occlusion", False))
         else:
-            paused, hidden = plan_flags.get(epoch, (False, False))
+            paused, hidden = plan_flags_for_commit(epoch, index, ts, visible)
         items = _extract_items(rec.get("items"))
         state = state_by_epoch.setdefault(
             epoch, {"last_items": [], "pending": []}
@@ -165,12 +237,14 @@ def detect_blinks(records, blink_window_ms=1500):
                         "elapsed_ms": ts - pending["start_ts"],
                         "reason": (
                             "visible_false_between"
-                            if not visible
+                            if pending.get("via_visible_false", False)
                             else "translation_disappeared_then_returned"
                         ),
                     }
                 )
             else:
+                if not visible:
+                    pending["via_visible_false"] = True
                 still_pending.append(pending)
         for last_rect, last_hash in state["last_items"]:
             present = any(
@@ -187,7 +261,12 @@ def detect_blinks(records, blink_window_ms=1500):
             if duplicate:
                 continue
             still_pending.append(
-                {"hash": last_hash, "rect": last_rect, "start_ts": ts}
+                {
+                    "hash": last_hash,
+                    "rect": last_rect,
+                    "start_ts": ts,
+                    "via_visible_false": not visible,
+                }
             )
         state["pending"] = still_pending
         state["last_items"] = current
@@ -195,6 +274,7 @@ def detect_blinks(records, blink_window_ms=1500):
 
 
 def detect_fragments(records):
+    records = _chronological_records(records)
     events = []
     fragment_observations = []
     for index, rec in enumerate(records):
@@ -285,6 +365,104 @@ def detect_fragments(records):
                 )
                 break
     return events
+
+
+def detect_overlay_wedge(records):
+    records = _chronological_records(records)
+    plan_positions = []
+    commit_positions = []
+    for index, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            continue
+        kind = rec.get("kind")
+        if kind == "plan_emitted":
+            plan_positions.append(index)
+        elif kind == "overlay_commit":
+            commit_positions.append(index)
+    if not plan_positions or not commit_positions:
+        return []
+    errors = []
+    last_plan_state = _visual_state(records[plan_positions[-1]])
+    last_commit_state = _visual_state(records[commit_positions[-1]])
+    if last_plan_state != last_commit_state:
+        errors.append(
+            {
+                "type": "overlay_wedged",
+                "reason": "final_state_mismatch",
+                "plan_record": plan_positions[-1],
+                "commit_record": commit_positions[-1],
+                "plan_epoch": last_plan_state[0],
+                "commit_epoch": last_commit_state[0],
+            }
+        )
+    commit_idx = 0
+    last_committed_state = None
+    for plan_index, plan_pos in enumerate(plan_positions):
+        while (
+            commit_idx < len(commit_positions)
+            and commit_positions[commit_idx] < plan_pos
+        ):
+            last_committed_state = _visual_state(
+                records[commit_positions[commit_idx]]
+            )
+            commit_idx += 1
+        rec = records[plan_pos]
+        state = _visual_state(rec)
+        if state == last_committed_state:
+            continue
+        if plan_index + 1 < len(plan_positions):
+            next_plan_pos = plan_positions[plan_index + 1]
+            boundary_ts = _record_ts(records[next_plan_pos], next_plan_pos)
+        else:
+            next_plan_pos = len(records)
+            boundary_ts = _record_ts(records[-1], len(records) - 1)
+        matched = False
+        for commit_pos in commit_positions:
+            if commit_pos <= plan_pos:
+                continue
+            if commit_pos >= next_plan_pos:
+                break
+            if _visual_state(records[commit_pos]) == state:
+                matched = True
+                break
+        if not matched:
+            elapsed = boundary_ts - _record_ts(rec, plan_pos)
+            if elapsed >= 150:
+                errors.append(
+                    {
+                        "type": "overlay_wedged",
+                        "reason": "uncommitted_plan_window",
+                        "record": plan_pos,
+                        "epoch": state[0],
+                        "elapsed_ms": elapsed,
+                    }
+                )
+    since_commit_states = []
+    gap_flagged = False
+    for index, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            continue
+        kind = rec.get("kind")
+        if kind == "overlay_commit":
+            since_commit_states = []
+            gap_flagged = False
+            continue
+        if kind != "plan_emitted":
+            continue
+        state = _visual_state(rec)
+        distinct_pair = bool(since_commit_states) and since_commit_states[-1] != state
+        since_commit_states.append(state)
+        if distinct_pair and not gap_flagged:
+            errors.append(
+                {
+                    "type": "overlay_wedged",
+                    "reason": "consecutive_distinct_plans_without_commit",
+                    "record": index,
+                    "epoch": state[0],
+                }
+            )
+            gap_flagged = True
+    return errors
 
 
 def _parse_fraction(value):
@@ -472,7 +650,21 @@ def check_video(video_path, records):
             for ts in chosen:
                 relative_s = max(0.0, (ts - base_ts) / 1000.0)
                 if duration_s is not None and duration_s > 0:
-                    relative_s = relative_s % duration_s
+                    if relative_s > duration_s + 1.0:
+                        errors.append(
+                            {
+                                "type": "trace_video_duration_mismatch",
+                                "t_s": round(relative_s, 3),
+                                "duration_s": round(duration_s, 3),
+                                "message": (
+                                    f"trace timestamp {relative_s:.3f}s exceeds "
+                                    f"video duration {duration_s:.3f}s"
+                                ),
+                            }
+                        )
+                        continue
+                    if duration_s < relative_s <= duration_s + 1.0:
+                        relative_s = max(0.0, duration_s - 0.034)
                 sample = _sample_commit_frame_diff(ffmpeg, path, relative_s, duration_s)
                 if sample is not None:
                     samples.append({"t_s": round(relative_s, 3), **sample})
@@ -481,22 +673,49 @@ def check_video(video_path, records):
                 mean_diff = sum(s["mean_abs_diff"] for s in samples) / len(samples)
                 info["mean_commit_frame_diff"] = round(mean_diff, 3)
                 info["commit_frames_stable"] = all(s["stable"] for s in samples)
+                if info["commit_frames_stable"] is False:
+                    errors.append(
+                        {
+                            "type": "commit_frame_unstable",
+                            "message": "sampled commit frames changed beyond the stability threshold",
+                            "unstable_samples": [
+                                sample for sample in samples if not sample["stable"]
+                            ],
+                        }
+                    )
     return info, errors
 
 
-def check_records(records, blink_window_ms=1500, video_path=None):
-    blink_events = detect_blinks(records, blink_window_ms)
-    fragment_events = detect_fragments(records)
+def check_records(
+    records, blink_window_ms=1500, video_path=None, min_overlay_commits=0
+):
+    ordered_records = _chronological_records(records)
+    blink_events = detect_blinks(ordered_records, blink_window_ms)
+    fragment_events = detect_fragments(ordered_records)
     leak_errors = []
-    for index, rec in enumerate(records, 1):
+    for index, rec in enumerate(ordered_records, 1):
         _scan_raw_text(rec, "", leak_errors, index)
+    overlay_commit_count = sum(
+        1
+        for rec in ordered_records
+        if isinstance(rec, dict) and rec.get("kind") == "overlay_commit"
+    )
+    if overlay_commit_count < min_overlay_commits:
+        leak_errors.append(
+            {
+                "type": "insufficient_overlay_commits",
+                "count": overlay_commit_count,
+                "minimum": min_overlay_commits,
+            }
+        )
+    leak_errors.extend(detect_overlay_wedge(ordered_records))
     video_info = None
     if video_path is not None:
-        video_info, video_errors = check_video(video_path, records)
+        video_info, video_errors = check_video(video_path, ordered_records)
         leak_errors.extend(video_errors)
     return {
         "ok": not blink_events and not fragment_events and not leak_errors,
-        "record_count": len(records),
+        "record_count": len(ordered_records),
         "blink_events": blink_events,
         "fragment_events": fragment_events,
         "leak_errors": leak_errors,
@@ -504,9 +723,11 @@ def check_records(records, blink_window_ms=1500, video_path=None):
     }
 
 
-def run_checker(trace_path, video_path=None, blink_window_ms=1500):
+def run_checker(
+    trace_path, video_path=None, blink_window_ms=1500, min_overlay_commits=0
+):
     records, parse_errors = load_trace(trace_path)
-    result = check_records(records, blink_window_ms, video_path)
+    result = check_records(records, blink_window_ms, video_path, min_overlay_commits)
     if parse_errors:
         result["leak_errors"] = parse_errors + result["leak_errors"]
         result["ok"] = (
@@ -570,10 +791,18 @@ def main(argv=None):
         help="Maximum disappearance-to-reappearance window in milliseconds.",
     )
     parser.add_argument(
+        "--min-overlay-commits",
+        type=int,
+        default=0,
+        help="Minimum number of overlay_commit records required.",
+    )
+    parser.add_argument(
         "--json", action="store_true", dest="json_output", help="Print JSON summary."
     )
     args = parser.parse_args(argv)
-    result = run_checker(args.trace, args.video, args.blink_window_ms)
+    result = run_checker(
+        args.trace, args.video, args.blink_window_ms, args.min_overlay_commits
+    )
     if args.json_output:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:

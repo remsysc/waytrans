@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check-recording-trace.py"
@@ -175,6 +176,10 @@ class RecordingTraceCheckerTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertGreaterEqual(len(result["blink_events"]), 1)
         self.assertEqual(result["blink_events"][0]["translation_hash"], d1)
+        self.assertEqual(
+            result["blink_events"][0]["reason"],
+            "translation_disappeared_then_returned",
+        )
         with tempfile.TemporaryDirectory() as tmp:
             path = write_trace(tmp, records)
             out = io.StringIO()
@@ -194,6 +199,10 @@ class RecordingTraceCheckerTests(unittest.TestCase):
         result = checker.check_records(records)
         self.assertFalse(result["ok"])
         self.assertGreaterEqual(len(result["blink_events"]), 1)
+        self.assertEqual(
+            result["blink_events"][0]["reason"],
+            "visible_false_between",
+        )
 
     def test_synthetic_fragment_parent_evicted_fails(self):
         box = rect(100, 400, 140, 60)
@@ -369,6 +378,300 @@ class RecordingTraceCheckerTests(unittest.TestCase):
             self.assertTrue(
                 any(err["type"] == "video_missing" for err in result["leak_errors"])
             )
+
+    def test_wedged_overlay_alternating_plans_with_two_commits_fails(self):
+        box = rect(100, 400, 300, 60)
+        d1 = h("wedged-dialogue")
+        records = [
+            plan_emitted(0, 1, [item(d1, box)]),
+            overlay_commit(0, 1, [item(d1, box)]),
+            plan_emitted(16, 1, []),
+            overlay_commit(16, 1, []),
+        ]
+        for index in range(2, 10):
+            ts = index * 16
+            items = [item(d1, box)] if index % 2 == 0 else []
+            records.append(plan_emitted(ts, 1, items))
+        self.assertEqual(
+            sum(1 for rec in records if rec["kind"] == "plan_emitted"), 10
+        )
+        self.assertEqual(
+            sum(1 for rec in records if rec["kind"] == "overlay_commit"), 2
+        )
+        self.assertEqual(records[-1]["items"], [])
+        result = checker.check_records(records)
+        self.assertFalse(result["ok"])
+        self.assertTrue(
+            any(err.get("type") == "overlay_wedged" for err in result["leak_errors"]),
+            result,
+        )
+
+    def test_wedged_overlay_final_state_mismatch_fails(self):
+        box = rect(100, 400, 300, 60)
+        d1 = h("wedged-final")
+        records = [
+            plan_emitted(0, 1, [item(d1, box)]),
+            overlay_commit(0, 1, [item(d1, box)]),
+            plan_emitted(300, 1, []),
+        ]
+        result = checker.check_records(records)
+        self.assertFalse(result["ok"])
+        self.assertTrue(
+            any(err.get("type") == "overlay_wedged" for err in result["leak_errors"]),
+            result,
+        )
+
+    def test_min_overlay_commits_parameter_and_cli(self):
+        box = rect(100, 400, 300, 60)
+        d1 = h("min-commits")
+        two_commits = []
+        two_commits.extend(frame(0, 1, [item(d1, box)]))
+        two_commits.extend(frame(16, 1, [item(d1, box)]))
+        self.assertTrue(checker.check_records(two_commits)["ok"])
+        self.assertTrue(checker.check_records(two_commits, min_overlay_commits=2)["ok"])
+        failed = checker.check_records(two_commits, min_overlay_commits=10)
+        self.assertFalse(failed["ok"])
+        self.assertTrue(
+            any(
+                err.get("type") == "insufficient_overlay_commits"
+                for err in failed["leak_errors"]
+            ),
+            failed,
+        )
+        ten_commits = clean_trace()
+        passed = checker.check_records(ten_commits, min_overlay_commits=10)
+        self.assertTrue(passed["ok"], passed)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_trace(tmp, two_commits)
+            self.assertFalse(
+                checker.run_checker(path, None, 1500, 10)["ok"]
+            )
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = checker.main(
+                    [
+                        "--trace",
+                        str(path),
+                        "--json",
+                        "--min-overlay-commits",
+                        "10",
+                    ]
+                )
+            self.assertEqual(code, 1, out.getvalue())
+            parsed = json.loads(out.getvalue())
+            self.assertTrue(
+                any(
+                    err.get("type") == "insufficient_overlay_commits"
+                    for err in parsed["leak_errors"]
+                ),
+                parsed,
+            )
+
+    def test_interleaved_paused_plan_does_not_suppress_unpaused_blink(self):
+        box = rect(100, 400, 300, 60)
+        d1 = h("interleaved-blink")
+        records = [
+            plan_emitted(0, 1, [item(d1, box)]),
+            overlay_commit(0, 1, [item(d1, box)]),
+            plan_emitted(16, 1, []),
+            plan_emitted(200, 1, [item(d1, box)], visible=False, paused=True),
+            overlay_commit(16, 1, []),
+            plan_emitted(32, 1, [item(d1, box)]),
+            overlay_commit(32, 1, [item(d1, box)]),
+            overlay_commit(200, 1, [], visible=False),
+        ]
+        result = checker.check_records(records)
+        self.assertFalse(result["ok"])
+        self.assertTrue(
+            any(
+                event["epoch"] == 1
+                and event["translation_hash"] == d1
+                and event["reason"] == "translation_disappeared_then_returned"
+                for event in result["blink_events"]
+            ),
+            result,
+        )
+
+    def test_blink_uses_visible_matching_plan_at_commit_timestamp(self):
+        box = rect(100, 400, 300, 60)
+        d1 = h("same-ts-blink")
+        records = [
+            plan_emitted(0, 1, [item(d1, box)]),
+            overlay_commit(0, 1, [item(d1, box)]),
+            plan_emitted(16, 1, []),
+            plan_emitted(16, 1, [], visible=False, paused=True),
+            overlay_commit(16, 1, []),
+            plan_emitted(32, 1, [item(d1, box)]),
+            overlay_commit(32, 1, [item(d1, box)]),
+        ]
+        result = checker.check_records(records)
+        self.assertEqual(len(result["blink_events"]), 1, result)
+        self.assertEqual(result["blink_events"][0]["translation_hash"], d1)
+        self.assertEqual(
+            result["blink_events"][0]["reason"],
+            "translation_disappeared_then_returned",
+        )
+
+    def test_out_of_order_ts_ms_records_sort_cleanly(self):
+        records = clean_trace()
+        groups = {}
+        order = []
+        for record in records:
+            ts = record["ts_ms"]
+            if ts not in groups:
+                groups[ts] = []
+                order.append(ts)
+            groups[ts].append(record)
+        reordered = []
+        for ts in reversed(order):
+            reordered.extend(groups[ts])
+        result = checker.check_records(reordered)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["blink_events"], [])
+        self.assertEqual(result["fragment_events"], [])
+        self.assertEqual(result["leak_errors"], [])
+
+    def test_video_commit_frame_unstable_fails(self):
+        records = clean_trace()
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "clip.mp4"
+            video.write_bytes(b"fake")
+            with mock.patch.object(
+                checker.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+            ), mock.patch.object(
+                checker,
+                "_sample_commit_frame_diff",
+                return_value={
+                    "before_s": 0.0,
+                    "after_s": 0.066,
+                    "mean_abs_diff": 12.0,
+                    "stable": False,
+                },
+            ):
+                result = checker.check_records(records, video_path=video)
+        self.assertFalse(result["ok"])
+        self.assertTrue(
+            any(
+                err.get("type") == "commit_frame_unstable"
+                for err in result["leak_errors"]
+            ),
+            result,
+        )
+
+    def test_video_timestamp_exceeding_duration_is_mismatch_not_wrapped(self):
+        box = rect(100, 400, 300, 60)
+        d1 = h("video-duration")
+        records = [
+            plan_emitted(0, 1, [item(d1, box)]),
+            overlay_commit(0, 1, [item(d1, box)]),
+            plan_emitted(5500, 1, [item(d1, box)]),
+            overlay_commit(5500, 1, [item(d1, box)]),
+        ]
+        calls = []
+
+        def fake_sample(ffmpeg, path, center_s, duration_s):
+            calls.append((center_s, duration_s))
+            return {
+                "before_s": round(max(0.0, center_s - 0.033), 3),
+                "after_s": round(center_s + 0.033, 3),
+                "mean_abs_diff": 0.0,
+                "stable": True,
+            }
+
+        probe = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "streams": [
+                        {
+                            "avg_frame_rate": "60/1",
+                            "r_frame_rate": "60/1",
+                            "width": 1280,
+                            "height": 720,
+                            "nb_frames": "60",
+                            "duration": "1.0",
+                        }
+                    ],
+                    "format": {"duration": "1.0"},
+                }
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "clip.mp4"
+            video.write_bytes(b"fake")
+            with mock.patch.object(
+                checker.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+            ), mock.patch.object(
+                checker.subprocess, "run", return_value=probe
+            ), mock.patch.object(
+                checker, "_sample_commit_frame_diff", side_effect=fake_sample
+            ):
+                result = checker.check_records(records, video_path=video)
+        self.assertFalse(result["ok"])
+        self.assertTrue(
+            any(
+                err.get("type") == "trace_video_duration_mismatch"
+                for err in result["leak_errors"]
+            ),
+            result,
+        )
+        self.assertEqual([call[0] for call in calls], [0.0])
+
+    def test_video_timestamp_near_duration_is_clamped(self):
+        box = rect(100, 400, 300, 60)
+        d1 = h("video-clamp")
+        records = [
+            plan_emitted(0, 1, [item(d1, box)]),
+            overlay_commit(0, 1, [item(d1, box)]),
+            plan_emitted(1500, 1, [item(d1, box)]),
+            overlay_commit(1500, 1, [item(d1, box)]),
+        ]
+        calls = []
+
+        def fake_sample(ffmpeg, path, center_s, duration_s):
+            calls.append((center_s, duration_s))
+            return {
+                "before_s": round(max(0.0, center_s - 0.033), 3),
+                "after_s": round(center_s + 0.033, 3),
+                "mean_abs_diff": 0.0,
+                "stable": True,
+            }
+
+        probe = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "streams": [
+                        {
+                            "avg_frame_rate": "60/1",
+                            "r_frame_rate": "60/1",
+                            "width": 1280,
+                            "height": 720,
+                            "nb_frames": "60",
+                            "duration": "1.0",
+                        }
+                    ],
+                    "format": {"duration": "1.0"},
+                }
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "clip.mp4"
+            video.write_bytes(b"fake")
+            with mock.patch.object(
+                checker.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+            ), mock.patch.object(
+                checker.subprocess, "run", return_value=probe
+            ), mock.patch.object(
+                checker, "_sample_commit_frame_diff", side_effect=fake_sample
+            ):
+                result = checker.check_records(records, video_path=video)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([call[0] for call in calls], [0.0, 0.966])
 
     def test_real_scene_engine_trace_from_rust_parses_cleanly(self):
         cargo = shutil.which("cargo")
