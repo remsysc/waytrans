@@ -1036,3 +1036,172 @@ fn live_session_is_not_idle_while_retrying_failed_slot() {
     assert!(!session.is_idle());
     session.shutdown();
 }
+
+#[test]
+fn pending_translation_wait_does_not_recapture_static_frames_at_8ms() {
+    let t0 = Instant::now();
+    let state = Arc::new(Mutex::new(ScriptState::new(800, 600, [30, 30, 40])));
+    let rect = Rect::from_xywh(120, 440, 460, 48);
+    {
+        let mut st = state.lock().unwrap();
+        draw_box(&mut st.frame, rect, [24, 30, 68], [240, 240, 248]);
+        st.lines = vec![line("テスト台詞です。", rect)];
+        st.frame_seq = Some(1);
+    }
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let worker = TranslationWorker::spawn_with_fn(move |req| {
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2));
+        Ok(TranslationOutput {
+            translation: format!("EN:{}", req.block.combined_text),
+            speaker: None,
+        })
+    });
+    let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150))
+        .with_smart_vn_pipeline(2);
+    let mut session = spawn_script(&state, worker, config, t0);
+    let mut now = t0;
+    let first_delay = session.step_once(now);
+    assert!(first_delay <= Duration::from_millis(8));
+    assert_eq!(state.lock().unwrap().capture_calls, 1);
+
+    let end = t0 + Duration::from_millis(300);
+    let mut steps = 0usize;
+    while now < end {
+        now += first_delay;
+        {
+            let mut st = state.lock().unwrap();
+            st.frame_seq = st.frame_seq.map(|s| s + 1);
+        }
+        let d = session.step_once(now);
+        assert!(d <= Duration::from_millis(8));
+        steps += 1;
+    }
+    let capture_calls = state.lock().unwrap().capture_calls;
+    let _ = release_tx.send(());
+    assert!(
+        steps >= 30,
+        "expected fast 8ms drain ticks while pending; got {steps}"
+    );
+    assert!(
+        capture_calls <= 4,
+        "pending translation wait must not spin capture at 125 Hz; got {capture_calls} captures in 300ms"
+    );
+    session.shutdown();
+}
+
+#[test]
+fn animated_3d_background_outside_static_dialogue_does_not_spin_16ms_or_full_ocr() {
+    let t0 = Instant::now();
+    let state = Arc::new(Mutex::new(ScriptState::new(800, 600, [30, 30, 40])));
+    let dialogue_rect = Rect::from_xywh(120, 440, 520, 64);
+    {
+        let mut st = state.lock().unwrap();
+        draw_box(&mut st.frame, dialogue_rect, [20, 28, 64], [240, 240, 248]);
+        st.lines = vec![line("もう出発する感じか？", dialogue_rect)];
+        st.frame_seq = Some(1);
+    }
+    let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150))
+        .with_smart_vn_pipeline(2);
+    let mut session = spawn_script(&state, immediate_worker(), config, t0);
+    let mut now = t0;
+    for _ in 0..40 {
+        let d = session.step_once(now);
+        std::thread::sleep(Duration::from_millis(2));
+        now += d.max(Duration::from_millis(8));
+        if state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "EN:もう出発する感じか？"))
+        {
+            break;
+        }
+    }
+    assert!(state
+        .lock()
+        .unwrap()
+        .renders
+        .last()
+        .is_some_and(|r| r.iter().any(|t| t == "EN:もう出発する感じか？")));
+
+    {
+        let mut st = state.lock().unwrap();
+        st.capture_calls = 0;
+        st.ocr_calls = 0;
+    }
+
+    let sim_start = now;
+    let sim_end = sim_start + Duration::from_millis(1000);
+    let mut tick = 0u8;
+    let mut sub_base_delays = 0usize;
+    while now < sim_end {
+        tick = tick.wrapping_add(1);
+        {
+            let mut st = state.lock().unwrap();
+            let v = if tick % 2 == 0 { 40 } else { 190 };
+            fill_rect(&mut st.frame, Rect::from_xywh(20, 20, 480, 240), [v, 80, 255 - v]);
+            st.frame_seq = st.frame_seq.map(|s| s + 1);
+        }
+        let d = session.step_once(now);
+        if d < Duration::from_millis(150) {
+            sub_base_delays += 1;
+        }
+        now += d;
+    }
+
+    let (capture_calls, ocr_calls) = {
+        let st = state.lock().unwrap();
+        (st.capture_calls, st.ocr_calls)
+    };
+    assert_eq!(
+        sub_base_delays, 0,
+        "background-only 3D animation must not drop polling delay below base_interval (150ms)"
+    );
+    assert!(
+        capture_calls <= 8,
+        "background-only 3D animation must stay near base_interval cadence; got {capture_calls} captures in 1s"
+    );
+    assert!(
+        ocr_calls <= 2,
+        "background-only 3D animation must suppress repeated full-frame OCR; got {ocr_calls} OCR calls in 1s"
+    );
+
+    let choice_rect = Rect::from_xywh(160, 120, 260, 44);
+    {
+        let mut st = state.lock().unwrap();
+        draw_box(&mut st.frame, choice_rect, [240, 240, 245], [20, 20, 24]);
+        st.lines.push(line("一緒に行こう", choice_rect));
+        st.frame_seq = st.frame_seq.map(|s| s + 1);
+    }
+    now += Duration::from_millis(150);
+    session.step_once(now);
+    for _ in 0..20 {
+        now += Duration::from_millis(150);
+        session.step_once(now);
+        std::thread::sleep(Duration::from_millis(2));
+        if state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "EN:一緒に行こう"))
+        {
+            break;
+        }
+    }
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "EN:一緒に行こう")),
+        "new UI appearing outside static dialogue ROI must still be detected and translated"
+    );
+    session.shutdown();
+}

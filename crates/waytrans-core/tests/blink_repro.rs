@@ -747,7 +747,7 @@ fn stale_async_translation_is_rejected_when_source_text_vanishes_in_flight() {
     for v in [44u8, 88u8] {
         state.lock().unwrap().shimmer_rects =
             vec![(Rect::from_xywh(1050, 40, 160, 100), [v, v, v])];
-        now += Duration::from_millis(40);
+        now += Duration::from_millis(150);
         session.step_once(now);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1734,7 +1734,7 @@ fn stale_async_choice_translation_is_rejected_when_menu_fades_out() {
     for v in [60u8, 120u8] {
         state.lock().unwrap().shimmer_rects =
             vec![(Rect::from_xywh(1050, 40, 160, 100), [v, v, v])];
-        now += Duration::from_millis(40);
+        now += Duration::from_millis(150);
         session.step_once(now);
         std::thread::sleep(Duration::from_millis(5));
     }
