@@ -719,3 +719,240 @@ fn dimmed_dialogue_box_stays_intact_while_choice_menu_is_ocr_visible() {
     drop(st);
     session.shutdown();
 }
+
+#[test]
+fn dimmed_two_line_dialogue_same_relation_never_shrinks_cover_rect_under_choice_group() {
+    use waytrans_core::diff::sample_background_patch;
+
+    let now = Instant::now();
+    let mut engine = SceneEngine::new(engine_config());
+    let full_rect = Rect::from_xywh(220, 260, 560, 84);
+    let line1_rect = Rect::from_xywh(220, 260, 520, 38);
+
+    let mut bright = Frame::new(1166, 422, vec![40u8; 1166 * 422 * 3]);
+    for y in full_rect.top as u32..full_rect.bottom as u32 {
+        for x in full_rect.left as u32..full_rect.right as u32 {
+            let idx = ((y * 1166 + x) * 3) as usize;
+            bright.rgb[idx..idx + 3].copy_from_slice(&[24, 34, 86]);
+        }
+    }
+    let mut full_obs = observed(
+        dialogue_block("…つか、もう出発する感じ？\nうん", full_rect),
+        BlockRole::Dialogue,
+    );
+    full_obs.style.bg_patch = sample_background_patch(&bright, full_rect).map(Arc::new);
+
+    let effects = engine.step_with_frame(
+        ocr_event(&engine, vec![full_obs]),
+        Some(&bright),
+        now,
+    );
+    let fences = request_fences(&effects);
+    assert_eq!(fences.len(), 1);
+    engine.step_with_frame(
+        EngineEvent::TranslationCompleted {
+            fence: fences[0],
+            translation: "So we're heading out already? Yeah.".to_string(),
+            speaker: None,
+        },
+        Some(&bright),
+        now,
+    );
+
+    let dimmed = Frame::new(
+        1166,
+        422,
+        bright
+            .rgb
+            .iter()
+            .map(|&b| ((b as f32) * 0.55).round() as u8)
+            .collect(),
+    );
+    let mut shrunk_obs = observed(
+        dialogue_block("…つか、もう出発する感じ？", line1_rect),
+        BlockRole::Dialogue,
+    );
+    shrunk_obs.style.bg_rgba = Some([13, 19, 47, 238]);
+    shrunk_obs.style.bg_patch = sample_background_patch(&dimmed, line1_rect).map(Arc::new);
+    let choice1 = observed(
+        dialogue_block("一緒に行こう", Rect::from_xywh(680, 120, 220, 36)),
+        BlockRole::Choice,
+    );
+    let choice2 = observed(
+        dialogue_block("考えさせて", Rect::from_xywh(680, 170, 220, 36)),
+        BlockRole::Choice,
+    );
+
+    assert_eq!(
+        classify_observation(&shrunk_obs, engine.slots()),
+        ObservationRelation::Same(engine.slots()[0].id)
+    );
+    let effects = engine.step_with_frame(
+        ocr_event(&engine, vec![shrunk_obs, choice1, choice2]),
+        Some(&dimmed),
+        now + Duration::from_millis(200),
+    );
+    let dialogue_slot = &engine.slots()[0];
+    assert_eq!(
+        dialogue_slot.rect, full_rect,
+        "Same relation under dimmed choice menu must never shrink slot.rect"
+    );
+    let displayed = dialogue_slot.content.displayed().unwrap();
+    assert_eq!(
+        displayed.source.rect, full_rect,
+        "displayed source rect must stay full 2-line rect so line 2 stays covered"
+    );
+    if let Some(patch) = displayed.style.bg_patch.as_ref() {
+        assert!(
+            patch.top + patch.height as i32 >= full_rect.bottom,
+            "bg_patch bottom {} must still cover full 2-line bottom {}",
+            patch.top + patch.height as i32,
+            full_rect.bottom
+        );
+    }
+    if let Some(plan) = effects.iter().find_map(|e| match e {
+        EngineEffect::Present(p) => Some(p),
+        _ => None,
+    }) {
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.trans == "So we're heading out already? Yeah.")
+            .expect("dialogue item present in plan");
+        assert!(
+            item.src_bottom_mon >= full_rect.bottom,
+            "plan item src_bottom_mon {} shrunk below line 2 bottom {}",
+            item.src_bottom_mon,
+            full_rect.bottom
+        );
+    }
+}
+
+#[test]
+fn dimmed_two_line_dialogue_line1_with_ocr_glitch_under_choices_never_replaces_or_shrinks() {
+    let now = Instant::now();
+    let mut engine = SceneEngine::new(engine_config());
+    let full_rect = Rect::from_xywh(220, 260, 560, 84);
+    let line1_rect = Rect::from_xywh(220, 260, 520, 38);
+
+    let full_obs = observed(
+        dialogue_block("…つか、もう出発する感じ？\nんじゃ、オレの力が必要だな！", full_rect),
+        BlockRole::Dialogue,
+    );
+    let effects = engine.step(ocr_event(&engine, vec![full_obs]), now);
+    let fences = request_fences(&effects);
+    assert_eq!(fences.len(), 1);
+    engine.step(
+        EngineEvent::TranslationCompleted {
+            fence: fences[0],
+            translation: "So we're heading out already? Then you'll need my power!".to_string(),
+            speaker: None,
+        },
+        now,
+    );
+
+    let glitched_line1 = observed(
+        dialogue_block("…つか、もう出発する感し？", line1_rect),
+        BlockRole::Dialogue,
+    );
+    let choice1 = observed(
+        dialogue_block("一緒に行こう", Rect::from_xywh(680, 120, 220, 36)),
+        BlockRole::Choice,
+    );
+    let choice2 = observed(
+        dialogue_block("考えさせて", Rect::from_xywh(680, 170, 220, 36)),
+        BlockRole::Choice,
+    );
+    assert_eq!(
+        classify_observation(&glitched_line1, engine.slots()),
+        ObservationRelation::FragmentOf(engine.slots()[0].id),
+        "dimmed line 1 with 1-char OCR glitch inside 2-line slot must classify as FragmentOf"
+    );
+
+    let effects = engine.step(
+        ocr_event(&engine, vec![glitched_line1, choice1, choice2]),
+        now + Duration::from_millis(200),
+    );
+    let dialogue_requests: Vec<_> = effects
+        .iter()
+        .filter(|e| matches!(e, EngineEffect::RequestTranslation(req) if req.role == BlockRole::Dialogue))
+        .collect();
+    assert!(
+        dialogue_requests.is_empty(),
+        "dimmed line-1 fragment must not trigger a replacement translation"
+    );
+    assert_eq!(engine.slots()[0].rect, full_rect);
+    assert_eq!(
+        engine.slots()[0].content.displayed().unwrap().translation,
+        "So we're heading out already? Then you'll need my power!"
+    );
+}
+
+#[test]
+fn dimmed_two_line_fragment_over_animated_3d_bg_under_choices_never_promotes_or_shrinks() {
+    let now = Instant::now();
+    let mut engine = SceneEngine::new(engine_config());
+    let full_rect = Rect::from_xywh(220, 260, 560, 84);
+    let line1_rect = Rect::from_xywh(220, 260, 520, 38);
+
+    let frame1 = Frame::new(1166, 422, vec![48u8; 1166 * 422 * 3]);
+    let full_obs = observed(
+        dialogue_block("…つか、もう出発する感じ？\nんじゃ、オレの力が必要だな！", full_rect),
+        BlockRole::Dialogue,
+    );
+    let effects = engine.step_with_frame(
+        ocr_event(&engine, vec![full_obs]),
+        Some(&frame1),
+        now,
+    );
+    let fences = request_fences(&effects);
+    engine.step_with_frame(
+        EngineEvent::TranslationCompleted {
+            fence: fences[0],
+            translation: "So we're heading out already? Then you'll need my power!".to_string(),
+            speaker: None,
+        },
+        Some(&frame1),
+        now,
+    );
+
+    let mut frame2 = Frame::new(1166, 422, vec![28u8; 1166 * 422 * 3]);
+    for y in full_rect.top as u32..full_rect.bottom as u32 {
+        for x in full_rect.left as u32..full_rect.right as u32 {
+            let idx = ((y * 1166 + x) * 3) as usize;
+            let wave = if (x / 12 + y / 12) % 2 == 0 { 18 } else { 95 };
+            frame2.rgb[idx..idx + 3].copy_from_slice(&[wave, 26, 60]);
+        }
+    }
+    let line1_obs = observed(
+        dialogue_block("…つか、もう出発する感じ？", line1_rect),
+        BlockRole::Dialogue,
+    );
+    let choice1 = observed(
+        dialogue_block("一緒に行こう", Rect::from_xywh(680, 120, 220, 36)),
+        BlockRole::Choice,
+    );
+    let choice2 = observed(
+        dialogue_block("考えさせて", Rect::from_xywh(680, 170, 220, 36)),
+        BlockRole::Choice,
+    );
+
+    let effects = engine.step_with_frame(
+        ocr_event(&engine, vec![line1_obs, choice1, choice2]),
+        Some(&frame2),
+        now + Duration::from_millis(200),
+    );
+    let dialogue_requests: Vec<_> = effects
+        .iter()
+        .filter(|e| matches!(e, EngineEffect::RequestTranslation(req) if req.role == BlockRole::Dialogue))
+        .collect();
+    assert!(
+        dialogue_requests.is_empty(),
+        "dimmed 2-line fragment under active choice menu must not promote to 1-line replacement on translucent 3D background motion"
+    );
+    assert_eq!(engine.slots()[0].rect, full_rect);
+    assert_eq!(
+        engine.slots()[0].content.displayed().unwrap().source.rect,
+        full_rect
+    );
+}
