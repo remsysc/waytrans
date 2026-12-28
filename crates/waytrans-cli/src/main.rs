@@ -1254,6 +1254,7 @@ fn run_live_loop(args: &Args) -> i32 {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
+            session.trigger_manual_scan();
             let deadline = Instant::now() + Duration::from_secs(10);
             while running.load(Ordering::SeqCst) && Instant::now() < deadline {
                 let next_delay = session.step_once(Instant::now());

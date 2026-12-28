@@ -673,6 +673,29 @@ class RecordingTraceCheckerTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual([call[0] for call in calls], [0.0, 0.966])
 
+    def test_rapid_batch_plan_coalescing_followed_by_commit_passes(self):
+        box_a = rect(100, 100, 120, 40)
+        box_b = rect(100, 300, 140, 40)
+        box_c = rect(100, 400, 400, 60)
+        h1 = h("batch-1")
+        h2 = h("batch-2")
+        h3 = h("batch-3")
+        records = [
+            plan_emitted(100, 1, [item(h1, box_a)]),
+            plan_emitted(100, 1, [item(h1, box_a), item(h2, box_b)]),
+            plan_emitted(101, 1, [item(h1, box_a), item(h2, box_b), item(h3, box_c)]),
+            overlay_commit(160, 1, [item(h1, box_a)], buffer_slot=0),
+            overlay_commit(
+                220,
+                1,
+                [item(h1, box_a), item(h2, box_b), item(h3, box_c)],
+                buffer_slot=1,
+            ),
+        ]
+        result = checker.check_records(records)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["leak_errors"], [])
+
     def test_real_scene_engine_trace_from_rust_parses_cleanly(self):
         cargo = shutil.which("cargo")
         if not cargo:

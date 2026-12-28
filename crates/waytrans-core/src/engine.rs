@@ -1041,6 +1041,9 @@ impl SceneEngine {
                 });
             }
         }
+        if items.is_empty() {
+            source_obstacles.clear();
+        }
         let occluding_rects = if self.config.occlusion_mode == OcclusionMode::Off {
             Vec::new()
         } else {

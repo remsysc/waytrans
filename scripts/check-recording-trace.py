@@ -410,6 +410,8 @@ def detect_overlay_wedge(records):
         state = _visual_state(rec)
         if state == last_committed_state:
             continue
+        if last_committed_state is None and not state[2]:
+            continue
         if plan_index + 1 < len(plan_positions):
             next_plan_pos = plan_positions[plan_index + 1]
             boundary_ts = _record_ts(records[next_plan_pos], next_plan_pos)
@@ -437,22 +439,14 @@ def detect_overlay_wedge(records):
                         "elapsed_ms": elapsed,
                     }
                 )
-    since_commit_states = []
-    gap_flagged = False
-    for index, rec in enumerate(records):
-        if not isinstance(rec, dict):
-            continue
-        kind = rec.get("kind")
-        if kind == "overlay_commit":
-            since_commit_states = []
-            gap_flagged = False
-            continue
-        if kind != "plan_emitted":
+    last_commit_pos = commit_positions[-1]
+    trailing_states = []
+    for index in range(last_commit_pos + 1, len(records)):
+        rec = records[index]
+        if not isinstance(rec, dict) or rec.get("kind") != "plan_emitted":
             continue
         state = _visual_state(rec)
-        distinct_pair = bool(since_commit_states) and since_commit_states[-1] != state
-        since_commit_states.append(state)
-        if distinct_pair and not gap_flagged:
+        if trailing_states and trailing_states[-1] != state:
             errors.append(
                 {
                     "type": "overlay_wedged",
@@ -461,7 +455,8 @@ def detect_overlay_wedge(records):
                     "epoch": state[0],
                 }
             )
-            gap_flagged = True
+            break
+        trailing_states.append(state)
     return errors
 
 
