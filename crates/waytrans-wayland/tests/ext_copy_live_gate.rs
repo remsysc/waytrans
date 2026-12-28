@@ -88,6 +88,7 @@ fn ext_copy_excludes_magenta_layer_overlay_across_100_frames() {
         if i % 10 == 0 {
             let show_magenta = (i / 10) % 2 == 0;
             if show_magenta {
+                let probe_label = format!("MAGENTA PROBE {}", i / 20 + 1);
                 let items = vec![OverlayItem::from_placed_block(
                     PlacedOverlayBlock {
                         bg_patch: None,
@@ -96,7 +97,7 @@ fn ext_copy_excludes_magenta_layer_overlay_across_100_frames() {
                         font_size: 28,
                         max_width: box_w,
                         est_height: box_h,
-                        trans: "MAGENTA PROBE",
+                        trans: &probe_label,
                         src_rect,
                         bg_rgba: Some([255, 0, 255, 255]),
                         bg_gradient: None,
@@ -124,18 +125,48 @@ fn ext_copy_excludes_magenta_layer_overlay_across_100_frames() {
         captured_frames += 1;
     }
 
+    let mut waited_ms = 0usize;
+    while overlay.commit_count() < 10 && waited_ms < 2000 {
+        std::thread::sleep(Duration::from_millis(10));
+        waited_ms += 10;
+    }
+    let commit_count = overlay.commit_count();
+    let committed_slots = overlay.committed_slots();
     overlay.shutdown();
     println!(
-        "ext_copy_live_gate: window={} ({}) size={}x{} baseline_magenta={} frames={} max_magenta_delta={}",
+        "ext_copy_live_gate: window={} ({}) size={}x{} baseline_magenta={} frames={} max_magenta_delta={} commits={} slots={:?}",
         chosen.identifier,
         chosen.app_id,
         baseline.width,
         baseline.height,
         baseline_magenta,
         captured_frames,
-        max_magenta_delta
+        max_magenta_delta,
+        commit_count,
+        committed_slots
     );
     assert_eq!(captured_frames, 100);
+    assert_eq!(
+        commit_count, 10,
+        "expected all 10 overlay presents to commit, slots={:?}",
+        committed_slots
+    );
+    assert_eq!(committed_slots.len(), 10);
+    assert!(
+        committed_slots.iter().all(|&slot| slot < 2),
+        "invalid buffer slot in {:?}",
+        committed_slots
+    );
+    assert!(
+        committed_slots.contains(&0) && committed_slots.contains(&1),
+        "both buffer slots should be used, got {:?}",
+        committed_slots
+    );
+    assert!(
+        committed_slots.windows(2).all(|pair| pair[0] != pair[1]),
+        "buffer slots should alternate, got {:?}",
+        committed_slots
+    );
     assert_eq!(
         max_magenta_delta, 0,
         "ext-copy captured overlay magenta pixels!"
