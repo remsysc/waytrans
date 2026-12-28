@@ -18,6 +18,8 @@ jobs:
       - name: Verify live recording evidence for capture/OCR/overlay PRs
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -25,4 +27,8 @@ jobs:
           git diff --name-only "$BASE_SHA...$HEAD_SHA" > /tmp/changed_files.txt
           python3 scripts/check-live-recording-gate.py \
             --body-file /tmp/pr_body.md \
-            --files-file /tmp/changed_files.txt
+            --files-file /tmp/changed_files.txt \
+            --pr-title "$PR_TITLE" \
+            --head-ref "$HEAD_REF" \
+            --base-ref "$BASE_SHA" \
+            --repo-root .

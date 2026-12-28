@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,6 +20,8 @@ SENSITIVE_FILES = {
     "crates/waytrans-core/src/preprocess.rs",
 }
 
+FIX_SUBJECT_RE = re.compile(r"^fix(?:\([^)]*\))?!?:", re.IGNORECASE)
+PREMISE_AUDIT_RE = re.compile(r"Premise audit:\s*(\S.{15,})", re.IGNORECASE)
 RECORDING_URL_RE = re.compile(
     r"(https?://github\.com/user-attachments/assets/[A-Za-z0-9-]+|"
     r"https?://\S+\.(?:mp4|webm|mov|mkv|gif)(?:\?\S*)?|"
@@ -46,13 +49,106 @@ def requires_live_recording(changed_files: list[str]) -> list[str]:
     return matched
 
 
-def validate_pr_body(pr_body: str, changed_files: list[str]) -> tuple[bool, str]:
+def is_fix_pr(pr_title: str, head_ref: str) -> bool:
+    if FIX_SUBJECT_RE.match(pr_title.strip()):
+        return True
+    ref = head_ref.strip().lower()
+    return ref.startswith("fix/") or "/fix-" in ref or ref.startswith("fix-")
+
+
+def recent_fix_commits_for_files(
+    repo_root: Path,
+    base_ref: str,
+    files: list[str],
+    limit: int = 10,
+) -> list[tuple[str, str]]:
+    if not base_ref or not files:
+        return []
+    command = [
+        "git",
+        "-C",
+        str(repo_root),
+        "log",
+        "--no-merges",
+        "-n",
+        str(limit),
+        "--format=%h%x1f%s",
+        base_ref,
+        "--",
+        *files,
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    fix_commits: list[tuple[str, str]] = []
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        sha, separator, subject = line.partition("\x1f")
+        if not separator:
+            continue
+        if FIX_SUBJECT_RE.match(subject.strip()):
+            fix_commits.append((sha.strip(), subject.strip()))
+    return fix_commits
+
+
+def _matched_sample(matched: list[str]) -> str:
+    sample = ", ".join(matched[:5])
+    if len(matched) > 5:
+        sample += f" (+{len(matched) - 5} more)"
+    return sample
+
+
+def _recent_fix_summary(recent_fixes: list[tuple[str, str]], limit: int = 4) -> str:
+    lines = []
+    for sha, subject in recent_fixes[:limit]:
+        lines.append(f"  - {sha} {subject}")
+    if len(recent_fixes) > limit:
+        lines.append(f"  - (+{len(recent_fixes) - limit} more)")
+    return "\n".join(lines)
+
+
+def validate_pr_body(
+    pr_body: str,
+    changed_files: list[str],
+    pr_title: str = "",
+    head_ref: str = "",
+    recent_fix_commits: list[tuple[str, str]] | None = None,
+) -> tuple[bool, str]:
     matched = requires_live_recording(changed_files)
     if not matched:
         return True, "No live capture, OCR, or overlay files changed; live recording gate skipped."
 
+    recent_fixes = list(recent_fix_commits or [])
+    fix_pr = is_fix_pr(pr_title, head_ref)
+    sample = _matched_sample(matched)
+
+    if fix_pr and len(recent_fixes) >= 2 and not PREMISE_AUDIT_RE.search(pr_body):
+        return (
+            False,
+            f"PR touches live UI/capture/OCR paths ({sample}) and follows "
+            f"{len(recent_fixes)} recent fix commit(s):\n"
+            + _recent_fix_summary(recent_fixes)
+            + "\nError: stop patching the same assumption and add "
+            "'Premise audit: <shared premise tested and why this fixes the root cause>' "
+            "to the PR body.",
+        )
+
     na_match = NA_REASON_RE.search(pr_body)
     if na_match:
+        if fix_pr and len(recent_fixes) >= 1:
+            return (
+                False,
+                f"PR touches live UI/capture/OCR paths ({sample}) and follows "
+                f"{len(recent_fixes)} recent fix commit(s):\n"
+                + _recent_fix_summary(recent_fixes)
+                + "\nError: consecutive 'Live recording N/A' waivers on bug fixes "
+                "touching live capture/OCR/overlay files are blocked. Attach a live "
+                "screen recording URL plus a checked '- [x] ... recording ...' box.",
+            )
         return True, f"Live recording explicitly waived ({na_match.group(1).strip()})."
 
     has_url = bool(RECORDING_URL_RE.search(pr_body))
@@ -67,9 +163,6 @@ def validate_pr_body(pr_body: str, changed_files: list[str]) -> tuple[bool, str]
         missing.append("a checked '- [x] ... recording ...' verification box")
 
     if missing:
-        sample = ", ".join(matched[:5])
-        if len(matched) > 5:
-            sample += f" (+{len(matched) - 5} more)"
         return (
             False,
             f"PR touches live UI/capture/OCR paths ({sample}) but is missing "
@@ -97,6 +190,10 @@ def main() -> None:
         required=True,
         help="Path to a newline-delimited list of changed repository file paths.",
     )
+    parser.add_argument("--pr-title", default="", help="Pull request title.")
+    parser.add_argument("--head-ref", default="", help="Pull request head branch name.")
+    parser.add_argument("--base-ref", default="", help="Base git ref used to inspect recent fix commits.")
+    parser.add_argument("--repo-root", type=Path, default=None, help="Repository root for git history lookup.")
     args = parser.parse_args()
 
     body = args.body_file.read_text(encoding="utf-8") if args.body_file.is_file() else ""
@@ -105,7 +202,22 @@ def main() -> None:
         if args.files_file.is_file()
         else []
     )
-    ok, message = validate_pr_body(body, files)
+    matched = requires_live_recording(files)
+    recent_fixes: list[tuple[str, str]] | None = None
+    if args.base_ref and matched:
+        recent_fixes = recent_fix_commits_for_files(
+            args.repo_root or Path.cwd(),
+            args.base_ref,
+            matched,
+            limit=10,
+        )
+    ok, message = validate_pr_body(
+        body,
+        files,
+        pr_title=args.pr_title,
+        head_ref=args.head_ref,
+        recent_fix_commits=recent_fixes,
+    )
     stream = sys.stdout if ok else sys.stderr
     print(message, file=stream)
     sys.exit(0 if ok else 1)
