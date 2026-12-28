@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -569,6 +569,9 @@ struct CaptureState {
     constraints: Option<CaptureConstraints>,
     constraints_dirty: bool,
     awaiting_constraints_update: bool,
+    constraints_wait_since: Option<Instant>,
+    buffer_constraint_failures: u32,
+    buffer_damaged_initial: bool,
     session_stopped: bool,
     target_closed: bool,
     list_finished: bool,
@@ -594,6 +597,9 @@ impl CaptureState {
             constraints: None,
             constraints_dirty: false,
             awaiting_constraints_update: false,
+            constraints_wait_since: None,
+            buffer_constraint_failures: 0,
+            buffer_damaged_initial: false,
             session_stopped: false,
             target_closed: false,
             list_finished: false,
@@ -766,8 +772,10 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CaptureState {
                         if state.constraints.as_ref() != Some(&next) {
                             state.constraints = Some(next);
                             state.constraints_dirty = true;
+                            state.buffer_constraint_failures = 0;
                         }
                         state.awaiting_constraints_update = false;
+                        state.constraints_wait_since = None;
                     }
                 }
             }
@@ -990,13 +998,13 @@ fn decode_pixel(data: &[u8], offset: usize, format: wl_shm::Format) -> Result<[u
             if offset + 2 >= data.len() {
                 return Err(capture_error("Truncated shm capture pixel"));
             }
-            Ok([data[offset], data[offset + 1], data[offset + 2]])
+            Ok([data[offset + 2], data[offset + 1], data[offset]])
         }
         wl_shm::Format::Bgr888 => {
             if offset + 2 >= data.len() {
                 return Err(capture_error("Truncated shm capture pixel"));
             }
-            Ok([data[offset + 2], data[offset + 1], data[offset]])
+            Ok([data[offset], data[offset + 1], data[offset + 2]])
         }
         other => Err(capture_error(format!(
             "Unsupported wl_shm capture format: {other:?}"
@@ -1013,6 +1021,30 @@ pub fn convert_shm_to_rgb24(
     transform: wl_output::Transform,
     region: RegionSpec,
     target_size: Option<(u32, u32)>,
+) -> Result<Frame> {
+    convert_shm_to_rgb24_impl(
+        data,
+        stride,
+        width,
+        height,
+        format,
+        transform,
+        region,
+        target_size,
+        true,
+    )
+}
+
+fn convert_shm_to_rgb24_impl(
+    data: &[u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    format: wl_shm::Format,
+    transform: wl_output::Transform,
+    region: RegionSpec,
+    target_size: Option<(u32, u32)>,
+    use_fast_path: bool,
 ) -> Result<Frame> {
     if width == 0 || height == 0 {
         return Err(capture_error("Capture frame has zero dimensions"));
@@ -1042,7 +1074,55 @@ pub fn convert_shm_to_rgb24(
         Some((tw, th)) if tw > 0 && th > 0 => (tw, th),
         _ => (crop_w, crop_h),
     };
-    let mut rgb = vec![0u8; (out_w as usize) * (out_h as usize) * 3];
+    let capacity = (out_w as usize) * (out_h as usize) * 3;
+    if use_fast_path
+        && matches!(transform, wl_output::Transform::Normal)
+        && out_w == crop_w
+        && out_h == crop_h
+    {
+        let mut rgb = Vec::with_capacity(capacity);
+        match format {
+            wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888 => {
+                for y in crop_y..crop_y + crop_h {
+                    let row_start = (y as usize) * stride + (crop_x as usize) * 4;
+                    let row_end = row_start + (crop_w as usize) * 4;
+                    for px in data[row_start..row_end].chunks_exact(4) {
+                        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                    }
+                }
+            }
+            wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888 => {
+                for y in crop_y..crop_y + crop_h {
+                    let row_start = (y as usize) * stride + (crop_x as usize) * 4;
+                    let row_end = row_start + (crop_w as usize) * 4;
+                    for px in data[row_start..row_end].chunks_exact(4) {
+                        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+                    }
+                }
+            }
+            wl_shm::Format::Rgb888 => {
+                for y in crop_y..crop_y + crop_h {
+                    let row_start = (y as usize) * stride + (crop_x as usize) * 3;
+                    let row_end = row_start + (crop_w as usize) * 3;
+                    for px in data[row_start..row_end].chunks_exact(3) {
+                        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                    }
+                }
+            }
+            wl_shm::Format::Bgr888 => {
+                for y in crop_y..crop_y + crop_h {
+                    let row_start = (y as usize) * stride + (crop_x as usize) * 3;
+                    let row_end = row_start + (crop_w as usize) * 3;
+                    for px in data[row_start..row_end].chunks_exact(3) {
+                        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Ok(Frame::new(out_w, out_h, rgb));
+    }
+    let mut rgb = vec![0u8; capacity];
     let mut dst = 0usize;
     for oy in 0..out_h {
         let sy = crop_y + ((oy as u64 * crop_h as u64) / out_h as u64) as u32;
@@ -1070,6 +1150,17 @@ struct MailboxState {
 struct ExtMailbox {
     state: Mutex<MailboxState>,
     ready: Condvar,
+    fresh_requested: AtomicBool,
+    wake_fd: Option<OwnedFd>,
+}
+
+fn create_wake_fd() -> Option<OwnedFd> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        None
+    } else {
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
 }
 
 impl ExtMailbox {
@@ -1082,7 +1173,50 @@ impl ExtMailbox {
                 error: None,
             }),
             ready: Condvar::new(),
+            fresh_requested: AtomicBool::new(false),
+            wake_fd: create_wake_fd(),
         }
+    }
+
+    fn request_fresh_capture(&self) {
+        self.fresh_requested.store(true, Ordering::Release);
+        if let Some(fd) = self.wake_fd.as_ref() {
+            let value: u64 = 1;
+            unsafe {
+                let _ = libc::write(
+                    fd.as_raw_fd(),
+                    &value as *const u64 as *const libc::c_void,
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+    }
+
+    fn take_fresh_request(&self) -> bool {
+        if let Some(fd) = self.wake_fd.as_ref() {
+            let mut value: u64 = 0;
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        fd.as_raw_fd(),
+                        &mut value as *mut u64 as *mut libc::c_void,
+                        std::mem::size_of::<u64>(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+        self.fresh_requested.swap(false, Ordering::AcqRel)
+    }
+
+    fn wake_fd(&self) -> Option<RawFd> {
+        self.wake_fd.as_ref().map(|fd| fd.as_raw_fd())
+    }
+
+    fn latest_seq(&self) -> u64 {
+        self.state.lock().unwrap().latest_seq
     }
 
     fn publish_frame(&self, frame: Frame) {
@@ -1136,6 +1270,7 @@ impl ExtMailbox {
 
     fn capture_fresh_wait(&self, timeout: Duration) -> Result<Frame> {
         let start_seq = self.state.lock().unwrap().latest_seq;
+        self.request_fresh_capture();
         let deadline = Instant::now() + timeout;
         let mut guard = self.state.lock().unwrap();
         loop {
@@ -1181,6 +1316,10 @@ fn window_target_size(
     Some((w.max(1), h.max(1)))
 }
 
+const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(33);
+const CONSTRAINTS_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_BUFFER_CONSTRAINT_FAILURES: u32 = 5;
+
 fn worker_loop(
     conn: Connection,
     mut queue: EventQueue<CaptureState>,
@@ -1192,6 +1331,8 @@ fn worker_loop(
     stop: Arc<AtomicBool>,
 ) {
     let qh = queue.handle();
+    let mut last_capture_at: Option<Instant> = None;
+    let mut fresh_pending = false;
     while !stop.load(Ordering::Relaxed) {
         if let Err(err) = queue.dispatch_pending(&mut state) {
             mailbox.publish_error(format!("Wayland dispatch failed: {err}"));
@@ -1208,6 +1349,23 @@ fn worker_loop(
         if state.list_finished {
             mailbox.publish_lost("Compositor closed the toplevel list");
             break;
+        }
+        if placement.lock().unwrap().closed {
+            mailbox.publish_lost("Captured window was closed");
+            break;
+        }
+        if mailbox.take_fresh_request() {
+            fresh_pending = true;
+        }
+        if state.awaiting_constraints_update {
+            let timed_out = state
+                .constraints_wait_since
+                .map(|since| since.elapsed() >= CONSTRAINTS_WAIT_TIMEOUT)
+                .unwrap_or(false);
+            if timed_out {
+                state.awaiting_constraints_update = false;
+                state.constraints_wait_since = None;
+            }
         }
 
         if state.constraints_dirty {
@@ -1250,7 +1408,10 @@ fn worker_loop(
                     constraints.height,
                     format,
                 ) {
-                    Ok(buffer) => state.buffer = Some(buffer),
+                    Ok(buffer) => {
+                        state.buffer = Some(buffer);
+                        state.buffer_damaged_initial = true;
+                    }
                     Err(err) => {
                         mailbox.publish_error(err.to_string());
                         break;
@@ -1286,7 +1447,10 @@ fn worker_loop(
                     region,
                     target,
                 ) {
-                    Ok(frame) => mailbox.publish_frame(frame),
+                    Ok(frame) => {
+                        state.buffer_constraint_failures = 0;
+                        mailbox.publish_frame(frame);
+                    }
                     Err(err) => {
                         mailbox.publish_error(err.to_string());
                         if let Some(frame) = state.frame.take() {
@@ -1319,6 +1483,14 @@ fn worker_loop(
             state.frame_transform = wl_output::Transform::Normal;
             match reason {
                 FrameFailure::BufferConstraints => {
+                    state.buffer_constraint_failures =
+                        state.buffer_constraint_failures.saturating_add(1);
+                    if state.buffer_constraint_failures >= MAX_BUFFER_CONSTRAINT_FAILURES {
+                        mailbox.publish_error(
+                            "ext-copy capture failed repeatedly due to buffer constraints",
+                        );
+                        break;
+                    }
                     let buffer_matches_current = match (state.buffer.as_ref(), state.constraints.as_ref()) {
                         (Some(buffer), Some(constraints)) => {
                             buffer.width == constraints.width
@@ -1329,8 +1501,11 @@ fn worker_loop(
                     };
                     if buffer_matches_current {
                         state.awaiting_constraints_update = true;
+                        state.constraints_wait_since = Some(Instant::now());
                     } else {
                         state.constraints_dirty = true;
+                        state.awaiting_constraints_update = false;
+                        state.constraints_wait_since = None;
                     }
                 }
                 FrameFailure::Stopped => {
@@ -1343,6 +1518,7 @@ fn worker_loop(
             }
         }
 
+        let now = Instant::now();
         if state.frame.is_none() && !state.session_stopped && !state.awaiting_constraints_update {
             let can_capture = match (
                 state.buffer.as_ref(),
@@ -1356,39 +1532,79 @@ fn worker_loop(
                 }
                 _ => false,
             };
-            if can_capture {
+            let pacing_ready = last_capture_at
+                .map(|last| now.duration_since(last) >= MIN_CAPTURE_INTERVAL)
+                .unwrap_or(true);
+            if can_capture && (fresh_pending || pacing_ready) {
                 let session = state.session.as_ref().unwrap();
                 let buffer = state.buffer.as_ref().unwrap();
                 let frame = session.create_frame(&qh, ());
                 frame.attach_buffer(&buffer.buffer);
-                frame.damage_buffer(
-                    0,
-                    0,
-                    buffer.width as i32,
-                    buffer.height as i32,
-                );
+                if state.buffer_damaged_initial {
+                    frame.damage_buffer(
+                        0,
+                        0,
+                        buffer.width as i32,
+                        buffer.height as i32,
+                    );
+                    state.buffer_damaged_initial = false;
+                }
                 frame.capture();
                 state.frame = Some(frame);
                 state.frame_ready = false;
                 state.frame_failed = None;
                 state.frame_transform = wl_output::Transform::Normal;
+                last_capture_at = Some(now);
+                fresh_pending = false;
             }
         }
 
         let _ = conn.flush();
+        let mut poll_timeout_ms = 8i32;
+        if state.frame.is_none()
+            && state.buffer.is_some()
+            && !state.awaiting_constraints_update
+            && !fresh_pending
+        {
+            if let Some(last) = last_capture_at {
+                let remaining = MIN_CAPTURE_INTERVAL.saturating_sub(last.elapsed());
+                poll_timeout_ms = remaining.as_millis().max(1).min(33) as i32;
+            } else {
+                poll_timeout_ms = 1;
+            }
+        }
+        let mut connection_lost = false;
         if let Some(guard) = conn.prepare_read() {
             let fd = guard.connection_fd().as_raw_fd();
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 8) };
+            let wake_fd = mailbox.wake_fd();
+            let mut pfds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_fd.unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds = if wake_fd.is_some() { 2 } else { 1 };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_timeout_ms) };
             if rc > 0 {
-                let _ = guard.read();
+                let conn_events = pfds[0].revents;
+                if conn_events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    connection_lost = true;
+                } else if conn_events & libc::POLLIN != 0 {
+                    let _ = guard.read();
+                }
             }
         } else {
             thread::sleep(Duration::from_millis(1));
+        }
+        if connection_lost {
+            mailbox.publish_lost("Wayland connection closed");
+            break;
         }
     }
 
@@ -1726,6 +1942,14 @@ impl ScreenCapture for ExtToplevelCapture {
             true
         }
     }
+
+    fn drain_capture_events(&mut self) -> Vec<CaptureEvent> {
+        self.mailbox.drain_events()
+    }
+
+    fn frame_sequence(&self) -> Option<u64> {
+        Some(self.mailbox.latest_seq())
+    }
 }
 
 impl ExtToplevelCapture {
@@ -1750,6 +1974,34 @@ impl Drop for ExtToplevelCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_tracks_sequence_and_drains_lost_events() {
+        let mailbox = ExtMailbox::new();
+        assert_eq!(mailbox.latest_seq(), 0);
+        mailbox.publish_frame(Frame::new(1, 1, vec![0, 0, 0]));
+        assert_eq!(mailbox.latest_seq(), 1);
+        mailbox.request_fresh_capture();
+        assert!(mailbox.take_fresh_request());
+        assert!(!mailbox.take_fresh_request());
+        mailbox.publish_event(CaptureEvent::Resized {
+            width: 4,
+            height: 3,
+        });
+        mailbox.publish_lost("Captured window was closed");
+        let events = mailbox.drain_events();
+        assert_eq!(
+            events,
+            vec![
+                CaptureEvent::Resized {
+                    width: 4,
+                    height: 3,
+                },
+                CaptureEvent::Lost("Captured window was closed".into()),
+            ]
+        );
+        assert!(mailbox.capture_wait(Duration::from_millis(1)).is_err());
+    }
 
     #[test]
     fn probe_reports_ext_copy_capability_and_missing_list() {
@@ -1791,8 +2043,8 @@ mod tests {
             (wl_shm::Format::Xrgb8888, &[30, 20, 10, 0]),
             (wl_shm::Format::Abgr8888, &[10, 20, 30, 255]),
             (wl_shm::Format::Xbgr8888, &[10, 20, 30, 0]),
-            (wl_shm::Format::Rgb888, &[10, 20, 30]),
-            (wl_shm::Format::Bgr888, &[30, 20, 10]),
+            (wl_shm::Format::Rgb888, &[30, 20, 10]),
+            (wl_shm::Format::Bgr888, &[10, 20, 30]),
         ];
         for (format, bytes) in cases {
             let frame = convert_shm_to_rgb24(
@@ -1810,6 +2062,34 @@ mod tests {
             assert_eq!(frame.height, 1);
             assert_eq!(frame.rgb, vec![10, 20, 30], "format {format:?}");
         }
+    }
+
+    #[test]
+    fn decodes_rgb888_and_bgr888_byte_order() {
+        let rgb888 = convert_shm_to_rgb24(
+            &[30, 20, 10],
+            3,
+            1,
+            1,
+            wl_shm::Format::Rgb888,
+            wl_output::Transform::Normal,
+            RegionSpec::full(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rgb888.rgb, vec![10, 20, 30]);
+        let bgr888 = convert_shm_to_rgb24(
+            &[10, 20, 30],
+            3,
+            1,
+            1,
+            wl_shm::Format::Bgr888,
+            wl_output::Transform::Normal,
+            RegionSpec::full(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(bgr888.rgb, vec![10, 20, 30]);
     }
 
     #[test]
@@ -1991,6 +2271,70 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, WaytransError::Capture(_)));
+    }
+
+    #[test]
+    fn fast_path_matches_general_path_for_supported_formats() {
+        let formats = [
+            (wl_shm::Format::Argb8888, 4usize),
+            (wl_shm::Format::Xrgb8888, 4usize),
+            (wl_shm::Format::Abgr8888, 4usize),
+            (wl_shm::Format::Xbgr8888, 4usize),
+            (wl_shm::Format::Rgb888, 3usize),
+            (wl_shm::Format::Bgr888, 3usize),
+        ];
+        let regions = [
+            RegionSpec::full(),
+            RegionSpec {
+                left: 0.2,
+                top: 0.25,
+                right: 0.8,
+                bottom: 1.0,
+            },
+        ];
+        for (format, bpp) in formats {
+            let width = 5u32;
+            let height = 4u32;
+            let stride = width as usize * bpp + 2;
+            let mut data = vec![0u8; stride * height as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    let offset = y as usize * stride + x as usize * bpp;
+                    for byte in 0..bpp {
+                        data[offset + byte] = (x * 31 + y * 17 + byte as u32 * 13) as u8;
+                    }
+                }
+            }
+            for region in regions {
+                let fast = convert_shm_to_rgb24_impl(
+                    &data,
+                    stride,
+                    width,
+                    height,
+                    format,
+                    wl_output::Transform::Normal,
+                    region,
+                    None,
+                    true,
+                )
+                .unwrap();
+                let general = convert_shm_to_rgb24_impl(
+                    &data,
+                    stride,
+                    width,
+                    height,
+                    format,
+                    wl_output::Transform::Normal,
+                    region,
+                    None,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(fast.width, general.width);
+                assert_eq!(fast.height, general.height);
+                assert_eq!(fast.rgb, general.rgb, "format {format:?} region {region:?}");
+            }
+        }
     }
 
     #[test]

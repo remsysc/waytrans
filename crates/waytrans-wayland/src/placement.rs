@@ -12,8 +12,8 @@ use serde::Deserialize;
 use waytrans_core::{Rect, RegionSpec};
 
 use crate::capture::{
-    compute_hypr_occluding_rects, parse_hypr_windows_json, query_hypr_monitors_info, which_exists,
-    HyprMonitorInfo, HyprWindowInfo,
+    compute_hypr_occluding_rects, query_hypr_monitors_info, try_parse_hypr_windows_json,
+    which_exists, HyprMonitorInfo, HyprWindowInfo,
 };
 
 fn hypr_runtime_dir() -> Option<PathBuf> {
@@ -154,6 +154,12 @@ pub enum HyprSocket2Event {
     Fullscreen { active: bool },
     Workspace,
     ActiveWindow,
+    ActiveSpecial,
+    FocusedMon,
+    ToggleGroup,
+    MoveIntoGroup,
+    MoveOutOfGroup,
+    ChangeGroupActive,
     ChangeFloatingMode { address: String },
     Pin { address: String },
     MonitorAdded { name: String },
@@ -207,6 +213,12 @@ pub fn parse_hypr_socket2_line(line: &str) -> Option<HyprSocket2Event> {
         }),
         "workspace" | "workspacev2" => Some(HyprSocket2Event::Workspace),
         "activewindow" | "activewindowv2" => Some(HyprSocket2Event::ActiveWindow),
+        "activespecial" | "activespecialv2" => Some(HyprSocket2Event::ActiveSpecial),
+        "focusedmon" | "focusedmonv2" => Some(HyprSocket2Event::FocusedMon),
+        "togglegroup" => Some(HyprSocket2Event::ToggleGroup),
+        "moveintogroup" => Some(HyprSocket2Event::MoveIntoGroup),
+        "moveoutofgroup" => Some(HyprSocket2Event::MoveOutOfGroup),
+        "changegroupactive" => Some(HyprSocket2Event::ChangeGroupActive),
         "changefloatingmode" => Some(HyprSocket2Event::ChangeFloatingMode {
             address: event_address(payload),
         }),
@@ -232,11 +244,18 @@ pub fn find_hypr_window_by_stable_id<'a>(
         .find(|client| client.stable_id.as_deref() == Some(identifier))
 }
 
-fn refresh_hypr_placement(identifier: &str, shared: &Arc<Mutex<HyprPlacementState>>) {
-    let clients = hypr_query_clients_bytes()
-        .map(|bytes| parse_hypr_windows_json(&bytes))
-        .unwrap_or_default();
-    let monitors = query_hypr_monitors_info();
+fn apply_hypr_placement_update(
+    identifier: &str,
+    shared: &Arc<Mutex<HyprPlacementState>>,
+    clients_bytes: Option<&[u8]>,
+    monitors: Vec<HyprMonitorInfo>,
+) {
+    let Some(bytes) = clients_bytes else {
+        return;
+    };
+    let Some(clients) = try_parse_hypr_windows_json(bytes) else {
+        return;
+    };
     let mut state = shared.lock().unwrap();
     state.clients = clients.clone();
     state.monitors = monitors.clone();
@@ -268,6 +287,12 @@ fn refresh_hypr_placement(identifier: &str, shared: &Arc<Mutex<HyprPlacementStat
         state.target_focused = false;
         state.closed = true;
     }
+}
+
+fn refresh_hypr_placement(identifier: &str, shared: &Arc<Mutex<HyprPlacementState>>) {
+    let clients_bytes = hypr_query_clients_bytes();
+    let monitors = query_hypr_monitors_info();
+    apply_hypr_placement_update(identifier, shared, clients_bytes.as_deref(), monitors);
 }
 
 pub struct HyprPlacementTracker {
@@ -410,11 +435,6 @@ pub fn select_target_toplevel<'a>(
         }
         return Err(message);
     }
-    for preferred in preferred_identifiers {
-        if let Some(entry) = entries.iter().find(|e| e.identifier == *preferred) {
-            return Ok(entry);
-        }
-    }
     if let Some(active) = active_identifier {
         if let Some(entry) = entries.iter().find(|e| e.identifier == active) {
             return Ok(entry);
@@ -422,6 +442,11 @@ pub fn select_target_toplevel<'a>(
     }
     if let Some(entry) = entries.iter().find(|e| e.focused) {
         return Ok(entry);
+    }
+    for preferred in preferred_identifiers {
+        if let Some(entry) = entries.iter().find(|e| e.identifier == *preferred) {
+            return Ok(entry);
+        }
     }
     if let Some(entry) = entries.iter().find(|e| {
         !e.identifier.is_empty() || !e.app_id.is_empty() || !e.title.is_empty()
@@ -621,6 +646,38 @@ mod tests {
             Some(HyprSocket2Event::ActiveWindow)
         );
         assert_eq!(
+            parse_hypr_socket2_line("activespecial>>special:special,DP-1"),
+            Some(HyprSocket2Event::ActiveSpecial)
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("activespecialv2>>special:special,DP-1"),
+            Some(HyprSocket2Event::ActiveSpecial)
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("focusedmon>>DP-1,2"),
+            Some(HyprSocket2Event::FocusedMon)
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("focusedmonv2>>DP-1,2"),
+            Some(HyprSocket2Event::FocusedMon)
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("togglegroup>>"),
+            Some(HyprSocket2Event::ToggleGroup)
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("moveintogroup>>55a1"),
+            Some(HyprSocket2Event::MoveIntoGroup)
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("moveoutofgroup>>55a1"),
+            Some(HyprSocket2Event::MoveOutOfGroup)
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("changegroupactive>>55a1"),
+            Some(HyprSocket2Event::ChangeGroupActive)
+        );
+        assert_eq!(
             parse_hypr_socket2_line("changefloatingmode>>55a1,1"),
             Some(HyprSocket2Event::ChangeFloatingMode {
                 address: "55a1".into()
@@ -646,6 +703,63 @@ mod tests {
         );
         assert_eq!(parse_hypr_socket2_line("ignored>>value"), None);
         assert_eq!(parse_hypr_socket2_line(""), None);
+    }
+
+    #[test]
+    fn placement_refresh_preserves_state_on_transient_ipc_failure() {
+        let shared = Arc::new(Mutex::new(HyprPlacementState {
+            window_rect: Some((10, 20, 300, 400)),
+            monitor_rect: Some((0, 0, 1920, 1080)),
+            occluding_rects: vec![Rect::from_xywh(1, 1, 10, 10)],
+            target_focused: false,
+            closed: false,
+            ..HyprPlacementState::default()
+        }));
+
+        apply_hypr_placement_update("stable-1", &shared, None, vec![monitor()]);
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(state.window_rect, Some((10, 20, 300, 400)));
+            assert!(!state.closed);
+            assert_eq!(state.occluding_rects, vec![Rect::from_xywh(1, 1, 10, 10)]);
+        }
+
+        apply_hypr_placement_update(
+            "stable-1",
+            &shared,
+            Some(b"not-valid-json"),
+            vec![monitor()],
+        );
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(state.window_rect, Some((10, 20, 300, 400)));
+            assert!(!state.closed);
+            assert_eq!(state.occluding_rects, vec![Rect::from_xywh(1, 1, 10, 10)]);
+        }
+
+        apply_hypr_placement_update(
+            "stable-1",
+            &shared,
+            Some(br#"[{"address":"0xdead","at":[5,6],"size":[100,100],"monitor":0,"workspace":{"id":1},"mapped":true,"hidden":false,"stableId":"other"}]"#),
+            vec![monitor()],
+        );
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(state.window_rect, None);
+            assert!(state.closed);
+        }
+
+        apply_hypr_placement_update(
+            "stable-1",
+            &shared,
+            Some(br#"[{"address":"0xbeef","at":[12,34],"size":[640,480],"monitor":0,"workspace":{"id":1},"mapped":true,"hidden":false,"stableId":"stable-1"}]"#),
+            vec![monitor()],
+        );
+        {
+            let state = shared.lock().unwrap();
+            assert_eq!(state.window_rect, Some((12, 34, 640, 480)));
+            assert!(!state.closed);
+        }
     }
 
     #[test]
@@ -679,7 +793,7 @@ mod tests {
             &["missing".into(), "id-profile".into()],
         )
         .unwrap();
-        assert_eq!(preferred.identifier, "id-profile");
+        assert_eq!(preferred.identifier, "id-focused");
 
         let active = select_target_toplevel(&entries, None, Some("id-game"), &[]).unwrap();
         assert_eq!(active.identifier, "id-game");
@@ -699,6 +813,57 @@ mod tests {
         assert!(err.contains("id-game"));
         assert!(err.contains("Persona 4 Golden"));
         assert!(select_target_toplevel(&[], None, None, &[]).is_err());
+    }
+
+    #[test]
+    fn select_target_toplevel_prefers_active_focus_over_profile_fallback() {
+        let entries = vec![
+            entry("id-focused", "game_a", "Active Window", true),
+            entry("id-profile", "game_b", "Profiled Window", false),
+        ];
+        let selected = select_target_toplevel(
+            &entries,
+            None,
+            Some("id-focused"),
+            &["id-profile".into()],
+        )
+        .unwrap();
+        assert_eq!(selected.identifier, "id-focused");
+
+        let focus_flag = select_target_toplevel(
+            &entries,
+            None,
+            Some("missing"),
+            &["id-profile".into()],
+        )
+        .unwrap();
+        assert_eq!(focus_flag.identifier, "id-focused");
+
+        let active_over_focused = vec![
+            entry("id-other", "game_a", "Focused Flag", true),
+            entry("id-active", "game_b", "Active Stable", false),
+        ];
+        let selected_active = select_target_toplevel(
+            &active_over_focused,
+            None,
+            Some("id-active"),
+            &["id-other".into()],
+        )
+        .unwrap();
+        assert_eq!(selected_active.identifier, "id-active");
+
+        let no_focus = vec![
+            entry("id-first", "game_a", "First Window", false),
+            entry("id-profile", "game_b", "Profiled Window", false),
+        ];
+        let fallback = select_target_toplevel(
+            &no_focus,
+            None,
+            Some("missing"),
+            &["missing".into(), "id-profile".into()],
+        )
+        .unwrap();
+        assert_eq!(fallback.identifier, "id-profile");
     }
 
     #[test]

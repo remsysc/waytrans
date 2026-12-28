@@ -490,6 +490,12 @@ pub trait ScreenCapture: Send {
     fn target_window_focused(&self) -> bool {
         true
     }
+    fn drain_capture_events(&mut self) -> Vec<CaptureEvent> {
+        Vec::new()
+    }
+    fn frame_sequence(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
