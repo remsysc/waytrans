@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -10,7 +10,8 @@ use crate::context::{
     ContextPack, ContextStore, Role, TurnRecord, DEFAULT_CONTEXT_BUDGET_CHARS,
 };
 use crate::diff::{
-    compute_image_signature, has_significant_change, sample_background_patch,
+    compute_image_signature, has_significant_change, patch_changed_only_by_inverted_luma_transform,
+    patch_changed_only_by_luma_transform, region_patch_signature, sample_background_patch,
     sample_text_block_style,
 };
 use crate::engine::{
@@ -19,12 +20,13 @@ use crate::engine::{
 use crate::layout::compute_smart_placement;
 use crate::ocr::read_blocks_from_frame;
 use crate::scene::{
-    Epoch, Fence, ObservedBlock, PresentationStyle, SlotContent,
+    Epoch, Fence, ObservedBlock, PresentationStyle, SlotContent, SlotId,
 };
+use crate::settle::{has_change_outside_rects, PixelSettleGate, SettleDecision};
 use crate::trace::{TraceEventKind, TraceLogger};
 use crate::types::{
-    boxes_overlap, DialogueBlock, Frame, MaskMode, OcclusionMode, OcrEngine, OverlayPresenter,
-    Rect, ScreenCapture,
+    boxes_overlap, BackgroundPatch, DialogueBlock, Frame, MaskMode, OcclusionMode, OcrEngine,
+    OverlayPresenter, Rect, ScreenCapture, TextBlockStyle,
 };
 use crate::vn_layout::{
     classify_block_roles, BlockRole, ClassifiedBlock, StaticHudFilter, VnLayoutProfile,
@@ -48,6 +50,26 @@ pub struct TranslationJob {
 }
 
 #[derive(Debug, Clone)]
+pub struct BatchSlotTarget {
+    pub fence: Fence,
+    pub block: DialogueBlock,
+    pub role: BlockRole,
+    pub target_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranslationBatchJob {
+    pub context_blocks: Vec<DialogueBlock>,
+    pub classified_blocks: Vec<ClassifiedBlock>,
+    pub context_pack: Option<Arc<ContextPack>>,
+    pub viewport_height: i32,
+    pub source_lang: String,
+    pub target_lang: String,
+    pub proved_speaker_slot: bool,
+    pub targets: Vec<BatchSlotTarget>,
+}
+
+#[derive(Debug, Clone)]
 pub struct TranslationOutput {
     pub translation: String,
     pub speaker: Option<String>,
@@ -64,11 +86,69 @@ pub struct TranslationResult {
 type TranslateFn =
     Arc<dyn Fn(&TranslationJob) -> std::result::Result<TranslationOutput, String> + Send + Sync>;
 
+type BatchTranslateFn = Arc<
+    dyn Fn(&TranslationBatchJob) -> std::result::Result<Vec<TranslationOutput>, String>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+enum WorkerMode {
+    PerTarget(TranslateFn),
+    PerBatch(BatchTranslateFn),
+}
+
 struct WorkerQueue {
-    jobs: VecDeque<TranslationJob>,
+    jobs: VecDeque<TranslationBatchJob>,
     cancelled_fences: HashSet<Fence>,
     cancelled_epochs: HashSet<Epoch>,
+    active_fences: HashSet<Fence>,
+    active_epochs: HashSet<Epoch>,
     shutdown: bool,
+}
+
+impl WorkerQueue {
+    fn fence_cancelled(&self, fence: Fence) -> bool {
+        self.cancelled_fences.contains(&fence) || self.cancelled_epochs.contains(&fence.epoch)
+    }
+
+    fn activate(&mut self, fences: &[Fence]) {
+        for fence in fences {
+            self.active_fences.insert(*fence);
+            self.active_epochs.insert(fence.epoch);
+        }
+    }
+
+    fn deactivate(&mut self, fences: &[Fence]) {
+        for fence in fences {
+            self.active_fences.remove(fence);
+            if !self
+                .active_fences
+                .iter()
+                .any(|active| active.epoch == fence.epoch)
+            {
+                self.active_epochs.remove(&fence.epoch);
+            }
+        }
+        self.prune_cancelled();
+    }
+
+    fn prune_cancelled(&mut self) {
+        let queued_fences: HashSet<Fence> = self
+            .jobs
+            .iter()
+            .flat_map(|job| job.targets.iter().map(|target| target.fence))
+            .collect();
+        let queued_epochs: HashSet<Epoch> = self
+            .jobs
+            .iter()
+            .flat_map(|job| job.targets.iter().map(|target| target.fence.epoch))
+            .collect();
+        self.cancelled_fences
+            .retain(|fence| self.active_fences.contains(fence) || queued_fences.contains(fence));
+        self.cancelled_epochs
+            .retain(|epoch| self.active_epochs.contains(epoch) || queued_epochs.contains(epoch));
+    }
 }
 
 pub struct TranslationWorker {
@@ -77,71 +157,252 @@ pub struct TranslationWorker {
     handles: Vec<JoinHandle<()>>,
 }
 
+fn completed_result(fence: Fence, output: TranslationOutput) -> TranslationResult {
+    if output.translation.trim().is_empty() {
+        TranslationResult {
+            fence,
+            translation: None,
+            speaker: None,
+            error: Some("empty translation".to_string()),
+        }
+    } else {
+        TranslationResult {
+            fence,
+            translation: Some(output.translation),
+            speaker: output.speaker,
+            error: None,
+        }
+    }
+}
+
+fn error_results(fences: &[Fence], error: String) -> Vec<TranslationResult> {
+    fences
+        .iter()
+        .map(|fence| TranslationResult {
+            fence: *fence,
+            translation: None,
+            speaker: None,
+            error: Some(error.clone()),
+        })
+        .collect()
+}
+
+fn send_results(
+    shared: &Arc<(Mutex<WorkerQueue>, Condvar)>,
+    tx: &mpsc::Sender<TranslationResult>,
+    active_fences: &[Fence],
+    results: Vec<TranslationResult>,
+) -> bool {
+    let (lock, _) = &**shared;
+    let mut queue = lock.lock().unwrap();
+    let mut failed = false;
+    for result in results {
+        if queue.fence_cancelled(result.fence) {
+            continue;
+        }
+        if tx.send(result).is_err() {
+            failed = true;
+            break;
+        }
+    }
+    queue.deactivate(active_fences);
+    failed
+}
+
+fn worker_loop(
+    shared: Arc<(Mutex<WorkerQueue>, Condvar)>,
+    tx: mpsc::Sender<TranslationResult>,
+    mode: WorkerMode,
+) {
+    match mode {
+        WorkerMode::PerTarget(func) => loop {
+            let (batch, target) = {
+                let (lock, cvar) = &*shared;
+                let mut queue = lock.lock().unwrap();
+                loop {
+                    let mut picked = None;
+                    while let Some(mut job) = queue.jobs.pop_front() {
+                        job.targets
+                            .retain(|target| !queue.fence_cancelled(target.fence));
+                        if job.targets.is_empty() {
+                            continue;
+                        }
+                        let target = job.targets.remove(0);
+                        if !job.targets.is_empty() {
+                            queue.jobs.push_front(job.clone());
+                            cvar.notify_one();
+                        }
+                        queue.activate(&[target.fence]);
+                        picked = Some((job, target));
+                        break;
+                    }
+                    if let Some(picked) = picked {
+                        break picked;
+                    }
+                    if queue.shutdown {
+                        return;
+                    }
+                    queue = cvar.wait(queue).unwrap();
+                }
+            };
+            let job = TranslationJob {
+                fence: target.fence,
+                block: target.block,
+                role: target.role,
+                context_blocks: batch.context_blocks,
+                classified_blocks: batch.classified_blocks,
+                context_pack: batch.context_pack,
+                viewport_height: batch.viewport_height,
+                source_lang: batch.source_lang,
+                target_lang: batch.target_lang,
+                proved_speaker_slot: batch.proved_speaker_slot,
+            };
+            let result = match func(&job) {
+                Ok(output) => completed_result(job.fence, output),
+                Err(error) => TranslationResult {
+                    fence: job.fence,
+                    translation: None,
+                    speaker: None,
+                    error: Some(error),
+                },
+            };
+            if send_results(&shared, &tx, &[job.fence], vec![result]) {
+                return;
+            }
+        },
+        WorkerMode::PerBatch(func) => loop {
+            let (batch, fences) = {
+                let (lock, cvar) = &*shared;
+                let mut queue = lock.lock().unwrap();
+                loop {
+                    let mut picked = None;
+                    while let Some(mut job) = queue.jobs.pop_front() {
+                        job.targets
+                            .retain(|target| !queue.fence_cancelled(target.fence));
+                        if job.targets.is_empty() {
+                            continue;
+                        }
+                        let fences: Vec<Fence> = job.targets.iter().map(|t| t.fence).collect();
+                        queue.activate(&fences);
+                        picked = Some((job, fences));
+                        break;
+                    }
+                    if let Some(picked) = picked {
+                        break picked;
+                    }
+                    if queue.shutdown {
+                        return;
+                    }
+                    queue = cvar.wait(queue).unwrap();
+                }
+            };
+            let results = match func(&batch) {
+                Ok(outputs) => batch
+                    .targets
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, target)| match outputs.get(idx) {
+                        Some(output) => completed_result(target.fence, output.clone()),
+                        None => TranslationResult {
+                            fence: target.fence,
+                            translation: None,
+                            speaker: None,
+                            error: Some("missing batch output".to_string()),
+                        },
+                    })
+                    .collect(),
+                Err(error) => error_results(&fences, error),
+            };
+            if send_results(&shared, &tx, &fences, results) {
+                return;
+            }
+        },
+    }
+}
+
 impl TranslationWorker {
     pub fn spawn(translator: Arc<crate::translator::TranslatorService>) -> Self {
-        Self::spawn_with_fn(move |job| {
-            let mut context_blocks = job.context_blocks.clone();
-            let target_idx = context_blocks
-                .iter()
-                .position(|b| {
-                    b.combined_text == job.block.combined_text
-                        && b.top == job.block.top
-                        && b.left == job.block.left
-                })
-                .or_else(|| {
-                    context_blocks
-                        .iter()
-                        .position(|b| b.combined_text == job.block.combined_text)
-                })
-                .unwrap_or_else(|| {
-                    context_blocks.push(job.block.clone());
-                    context_blocks.len() - 1
-                });
-            let classified_opt = if job.classified_blocks.len() == context_blocks.len() {
-                Some(job.classified_blocks.as_slice())
+        Self::spawn_batch_with_fn(move |batch| {
+            let mut context_blocks = batch.context_blocks.clone();
+            let mut indices = Vec::with_capacity(batch.targets.len());
+            for target in &batch.targets {
+                let idx = context_blocks
+                    .iter()
+                    .position(|b| {
+                        b.combined_text == target.block.combined_text
+                            && b.top == target.block.top
+                            && b.left == target.block.left
+                    })
+                    .or_else(|| {
+                        context_blocks
+                            .iter()
+                            .position(|b| b.combined_text == target.block.combined_text)
+                    })
+                    .unwrap_or_else(|| {
+                        context_blocks.push(target.block.clone());
+                        context_blocks.len() - 1
+                    });
+                indices.push(idx);
+            }
+            let classified_opt = if batch.classified_blocks.len() == context_blocks.len() {
+                Some(batch.classified_blocks.as_slice())
             } else {
                 None
             };
             let translations = translator.translate_contextual_blocks_with_context_and_slots(
                 &context_blocks,
                 classified_opt,
-                job.context_pack.as_deref(),
-                job.viewport_height,
-                &job.source_lang,
-                &job.target_lang,
-                job.proved_speaker_slot,
+                batch.context_pack.as_deref(),
+                batch.viewport_height,
+                &batch.source_lang,
+                &batch.target_lang,
+                batch.proved_speaker_slot,
             );
-            let translation = translations
-                .get(target_idx)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            if translation.is_empty() {
-                return Err("empty translation".to_string());
-            }
             if !translations.iter().any(|t| t.trim().is_empty()) {
                 translator.save_persistent_cache();
             }
-            let speaker = if job.classified_blocks.len() == context_blocks.len() {
-                job.classified_blocks
-                    .get(target_idx)
-                    .and_then(|cb| {
-                        cb.speaker.clone().or_else(|| {
-                            if cb.role == BlockRole::Speaker {
-                                Some(cb.block.combined_text.trim().to_string())
-                            } else {
-                                None
-                            }
+            let mut outputs = Vec::with_capacity(batch.targets.len());
+            for (idx_pos, target) in batch.targets.iter().enumerate() {
+                let idx = indices[idx_pos];
+                let translation = translations
+                    .get(idx)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let speaker = if batch.classified_blocks.len() == context_blocks.len() {
+                    batch
+                        .classified_blocks
+                        .get(idx)
+                        .and_then(|cb| {
+                            cb.speaker.clone().or_else(|| {
+                                if cb.role == BlockRole::Speaker {
+                                    Some(cb.block.combined_text.trim().to_string())
+                                } else {
+                                    None
+                                }
+                            })
                         })
-                    })
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
-            };
-            Ok(TranslationOutput {
-                translation,
-                speaker,
-            })
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                let _ = target;
+                outputs.push(TranslationOutput {
+                    translation,
+                    speaker,
+                });
+            }
+            Ok(outputs)
         })
+    }
+
+    pub fn spawn_batch_with_fn<F>(batch_fn: F) -> Self
+    where
+        F: Fn(&TranslationBatchJob) -> std::result::Result<Vec<TranslationOutput>, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::spawn_mode(WorkerMode::PerBatch(Arc::new(batch_fn)))
     }
 
     pub fn spawn_with_fn<F>(translate_fn: F) -> Self
@@ -151,82 +412,28 @@ impl TranslationWorker {
             + Sync
             + 'static,
     {
+        Self::spawn_mode(WorkerMode::PerTarget(Arc::new(translate_fn)))
+    }
+
+    fn spawn_mode(mode: WorkerMode) -> Self {
         let shared = Arc::new((
             Mutex::new(WorkerQueue {
                 jobs: VecDeque::new(),
                 cancelled_fences: HashSet::new(),
                 cancelled_epochs: HashSet::new(),
+                active_fences: HashSet::new(),
+                active_epochs: HashSet::new(),
                 shutdown: false,
             }),
             Condvar::new(),
         ));
-        let func: TranslateFn = Arc::new(translate_fn);
         let (response_tx, response_rx) = mpsc::channel();
         let mut handles = Vec::with_capacity(TRANSLATION_WORKER_THREADS);
         for _ in 0..TRANSLATION_WORKER_THREADS {
             let thread_shared = Arc::clone(&shared);
             let tx = response_tx.clone();
-            let func = Arc::clone(&func);
-            let handle = thread::spawn(move || loop {
-                let job = {
-                    let (lock, cvar) = &*thread_shared;
-                    let mut guard = lock.lock().unwrap();
-                    loop {
-                        let mut picked = None;
-                        while let Some(job) = guard.jobs.pop_front() {
-                            if guard.cancelled_fences.contains(&job.fence)
-                                || guard.cancelled_epochs.contains(&job.fence.epoch)
-                            {
-                                continue;
-                            }
-                            picked = Some(job);
-                            break;
-                        }
-                        if let Some(job) = picked {
-                            break job;
-                        }
-                        if guard.shutdown {
-                            return;
-                        }
-                        guard = cvar.wait(guard).unwrap();
-                    }
-                };
-                let cancelled = {
-                    let (lock, _) = &*thread_shared;
-                    let guard = lock.lock().unwrap();
-                    guard.cancelled_fences.contains(&job.fence)
-                        || guard.cancelled_epochs.contains(&job.fence.epoch)
-                };
-                if cancelled {
-                    continue;
-                }
-                let result = match func(&job) {
-                    Ok(output) => TranslationResult {
-                        fence: job.fence,
-                        translation: Some(output.translation),
-                        speaker: output.speaker,
-                        error: None,
-                    },
-                    Err(error) => TranslationResult {
-                        fence: job.fence,
-                        translation: None,
-                        speaker: None,
-                        error: Some(error),
-                    },
-                };
-                let cancelled = {
-                    let (lock, _) = &*thread_shared;
-                    let guard = lock.lock().unwrap();
-                    guard.cancelled_fences.contains(&result.fence)
-                        || guard.cancelled_epochs.contains(&result.fence.epoch)
-                };
-                if cancelled {
-                    continue;
-                }
-                if tx.send(result).is_err() {
-                    return;
-                }
-            });
+            let thread_mode = mode.clone();
+            let handle = thread::spawn(move || worker_loop(thread_shared, tx, thread_mode));
             handles.push(handle);
         }
         Self {
@@ -237,22 +444,65 @@ impl TranslationWorker {
     }
 
     pub fn submit(&self, job: TranslationJob) {
+        let mut context_blocks = job.context_blocks;
+        let target_idx = context_blocks
+            .iter()
+            .position(|b| {
+                b.combined_text == job.block.combined_text
+                    && b.top == job.block.top
+                    && b.left == job.block.left
+            })
+            .or_else(|| {
+                context_blocks
+                    .iter()
+                    .position(|b| b.combined_text == job.block.combined_text)
+            })
+            .unwrap_or_else(|| {
+                context_blocks.push(job.block.clone());
+                context_blocks.len() - 1
+            });
+        self.submit_batch(TranslationBatchJob {
+            context_blocks,
+            classified_blocks: job.classified_blocks,
+            context_pack: job.context_pack,
+            viewport_height: job.viewport_height,
+            source_lang: job.source_lang,
+            target_lang: job.target_lang,
+            proved_speaker_slot: job.proved_speaker_slot,
+            targets: vec![BatchSlotTarget {
+                fence: job.fence,
+                block: job.block,
+                role: job.role,
+                target_idx,
+            }],
+        });
+    }
+
+    pub fn submit_batch(&self, mut batch: TranslationBatchJob) {
         let (lock, cvar) = &*self.shared;
         let mut queue = lock.lock().unwrap();
-        let fence = job.fence;
-        let epoch = job.fence.epoch;
-        if queue.cancelled_fences.contains(&fence) || queue.cancelled_epochs.contains(&epoch) {
+        if queue.shutdown {
             return;
         }
-        queue.jobs.push_back(job);
-        cvar.notify_one();
+        batch
+            .targets
+            .retain(|target| !queue.fence_cancelled(target.fence));
+        if batch.targets.is_empty() {
+            return;
+        }
+        queue.jobs.push_back(batch);
+        cvar.notify_all();
     }
 
     pub fn cancel_fence(&self, fence: Fence) {
         let (lock, cvar) = &*self.shared;
         let mut queue = lock.lock().unwrap();
         queue.cancelled_fences.insert(fence);
-        queue.jobs.retain(|job| job.fence != fence);
+        for job in &mut queue.jobs {
+            job.targets.retain(|target| target.fence != fence);
+        }
+        queue.jobs.retain(|job| !job.targets.is_empty());
+        queue.prune_cancelled();
         cvar.notify_all();
     }
 
@@ -260,7 +510,12 @@ impl TranslationWorker {
         let (lock, cvar) = &*self.shared;
         let mut queue = lock.lock().unwrap();
         queue.cancelled_epochs.insert(epoch);
-        queue.jobs.retain(|job| job.fence.epoch != epoch);
+        for job in &mut queue.jobs {
+            job.targets
+                .retain(|target| target.fence.epoch != epoch);
+        }
+        queue.jobs.retain(|job| !job.targets.is_empty());
+        queue.prune_cancelled();
         cvar.notify_all();
     }
 
@@ -364,6 +619,13 @@ pub struct LiveSession<C, O, P> {
     scan_offset: (i32, i32),
     last_occluding_rects: Vec<Rect>,
     last_frame_sig: Option<Vec<u8>>,
+    last_frame_seq: Option<u64>,
+    last_scan_at: Option<Instant>,
+    settle_gate: PixelSettleGate,
+    capture_lost: bool,
+    consecutive_capture_errors: u32,
+    absence_followups: u32,
+    last_slot_patches: HashMap<SlotId, Vec<u8>>,
     paused: bool,
     trace: Option<TraceLogger>,
 }
@@ -424,6 +686,8 @@ where
             .and_then(|key| VnLayoutProfile::load_from_path(&VnLayoutProfile::default_path(key)).ok())
             .map(|p| VnLayoutTracker::from_profile(p, 12))
             .unwrap_or_default();
+        let settle_frames = config.pixel_settle_frames.max(1);
+        let settle_gate = PixelSettleGate::new(settle_frames, 12, 8, 24);
         Self {
             capture,
             ocr,
@@ -442,6 +706,13 @@ where
             scan_offset,
             last_occluding_rects: Vec::new(),
             last_frame_sig: None,
+            last_frame_seq: None,
+            last_scan_at: None,
+            settle_gate,
+            capture_lost: false,
+            consecutive_capture_errors: 0,
+            absence_followups: 0,
+            last_slot_patches: HashMap::new(),
             paused: false,
             trace,
         }
@@ -465,12 +736,28 @@ where
         self.paused
     }
 
+    pub fn is_capture_lost(&self) -> bool {
+        self.capture_lost
+    }
+
+    pub fn trigger_manual_scan(&mut self) {
+        self.reset_scan_state();
+    }
+
     pub fn is_idle(&self) -> bool {
-        !self
+        let pending = self
             .engine
             .slots()
             .iter()
-            .any(|slot| slot.content.pending().is_some())
+            .any(|slot| slot.content.pending().is_some());
+        let failed = self
+            .engine
+            .slots()
+            .iter()
+            .any(|slot| matches!(slot.content, SlotContent::Failed { .. }));
+        let settling =
+            self.config.pixel_settle_frames > 0 && self.settle_gate.is_mutating();
+        !pending && !failed && !settling
     }
 
     pub fn set_paused(&mut self, paused: bool) -> bool {
@@ -478,51 +765,142 @@ where
             return false;
         }
         self.paused = paused;
+        self.reset_scan_state();
         let effects = self.step_engine(EngineEvent::PausedChanged { paused }, Instant::now());
         self.apply_effects(effects);
         true
+    }
+
+    fn reset_scan_state(&mut self) {
+        self.last_frame_sig = None;
+        self.last_frame_seq = None;
+        self.last_scan_at = None;
+        self.settle_gate.reset();
+        self.absence_followups = 0;
+        self.last_slot_patches.clear();
     }
 
     pub fn step_once(&mut self, now: Instant) -> Duration {
         if self.paused {
             return Duration::from_millis(100);
         }
+
+        let events = self.capture.drain_capture_events();
+        let mut saw_lost = false;
+        let mut saw_resized = false;
+        for event in events {
+            match event {
+                crate::types::CaptureEvent::Lost(reason) => {
+                    warn!("Capture lost: {reason}");
+                    saw_lost = true;
+                }
+                crate::types::CaptureEvent::Resized { .. } => {
+                    saw_resized = true;
+                }
+            }
+        }
+        if saw_lost {
+            self.reset_scan_state();
+            self.capture_lost = true;
+            self.consecutive_capture_errors = 0;
+            let effects = self.step_engine(EngineEvent::CaptureLost, now);
+            self.apply_effects(effects);
+            return Duration::from_millis(250);
+        }
+        if saw_resized {
+            self.reset_scan_state();
+        }
+
         self.drain_translations(now);
         self.sync_geometry(now);
         self.sync_occlusion(now);
 
+        if !self.capture_lost
+            && !self.engine.has_pending_absence_confirmation()
+            && !(self.config.pixel_settle_frames > 0 && self.settle_gate.is_mutating())
+        {
+            if let (Some(current_seq), Some(last_seq)) =
+                (self.capture.frame_sequence(), self.last_frame_seq)
+            {
+                if current_seq == last_seq {
+                    let effects = self.step_engine(EngineEvent::Tick, now);
+                    self.apply_effects(effects);
+                    return self.next_delay();
+                }
+            }
+        }
+
         let frame = match self.capture.capture() {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                self.capture_lost = false;
+                self.consecutive_capture_errors = 0;
+                frame
+            }
             Err(err) => {
                 warn!("Capture failed: {err}");
+                self.consecutive_capture_errors =
+                    self.consecutive_capture_errors.saturating_add(1);
                 let effects = self.step_engine(EngineEvent::Tick, now);
                 self.apply_effects(effects);
                 return self.next_delay();
             }
         };
-        let img_sig = compute_image_signature(&frame, &[]);
-        let frame_changed = self
-            .last_frame_sig
-            .as_ref()
-            .map(|prev| has_significant_change(prev, &img_sig, 450, 12, 8))
-            .unwrap_or(true);
-        if frame_changed {
-            self.last_frame_sig = Some(img_sig);
-            let masks = self.ocr_masks();
-            match self.read_observed_blocks(&frame, &masks) {
-                Ok(blocks) => {
-                    let event = EngineEvent::OcrObserved {
-                        epoch: self.engine.epoch(),
-                        blocks,
-                        viewport_w: frame.width as i32,
-                        viewport_h: frame.height as i32,
-                    };
-                    let effects = self.step_engine(event, now);
-                    self.apply_effects(effects);
+
+        let masks = self.ocr_masks();
+        let img_sig = compute_image_signature(&frame, &masks);
+        let frame_seq = self.capture.frame_sequence();
+
+        let style_bypass = self.config.pixel_settle_frames > 0
+            && self.is_style_only_bypass(&frame, &img_sig);
+        let mut scan_now = false;
+        let mut scan_due_to_absence = false;
+        if style_bypass {
+            scan_now = true;
+        } else if self.config.pixel_settle_frames > 0 {
+            match self
+                .settle_gate
+                .observe(img_sig.clone(), frame.width, frame.height)
+            {
+                SettleDecision::RunOcr { .. } => {
+                    scan_now = true;
                 }
-                Err(err) => {
-                    warn!("OCR failed: {err}");
+                SettleDecision::Mutating { .. } => {
+                    self.last_frame_sig = Some(img_sig.clone());
                 }
+                SettleDecision::Idle => {
+                    self.last_frame_sig = Some(img_sig.clone());
+                    if self.absence_scan_due(now) {
+                        scan_now = true;
+                        scan_due_to_absence = true;
+                    }
+                }
+            }
+        } else {
+            let changed = match self.last_frame_sig.as_ref() {
+                Some(prev) => has_significant_change(prev, &img_sig, 450, 12, 8),
+                None => true,
+            };
+            if changed {
+                scan_now = true;
+            } else if self.absence_scan_due(now) {
+                scan_now = true;
+                scan_due_to_absence = true;
+            }
+        }
+
+        if scan_now {
+            if scan_due_to_absence {
+                self.absence_followups = self.absence_followups.saturating_add(1);
+            } else {
+                self.absence_followups = 0;
+            }
+            if self.scan_frame(&frame, &masks, &img_sig, frame_seq, now) {
+                if !self.engine.has_pending_absence_confirmation() {
+                    self.absence_followups = 0;
+                }
+            } else {
+                let effects = self.step_engine(EngineEvent::Tick, now);
+                self.apply_effects(effects);
             }
         } else {
             let effects = self.step_engine(EngineEvent::Tick, now);
@@ -531,8 +909,141 @@ where
         self.next_delay()
     }
 
+    fn absence_scan_due(&self, now: Instant) -> bool {
+        if !self.engine.has_pending_absence_confirmation() {
+            return false;
+        }
+        if self.engine.slots().is_empty() {
+            return false;
+        }
+        let max_followups = self
+            .engine
+            .config()
+            .absence_threshold
+            .max(self.engine.config().choice_absence_threshold)
+            .max(1);
+        if self.absence_followups >= max_followups {
+            return false;
+        }
+        if self.config.pixel_settle_frames > 0 && self.settle_gate.is_mutating() {
+            return false;
+        }
+        match self.last_scan_at {
+            Some(last) => {
+                now.checked_duration_since(last).unwrap_or(Duration::ZERO)
+                    >= self.config.base_interval
+            }
+            None => true,
+        }
+    }
+
+    fn is_style_only_bypass(&self, frame: &Frame, img_sig: &[u8]) -> bool {
+        let displayed: Vec<_> = self
+            .engine
+            .slots()
+            .iter()
+            .filter(|slot| slot.content.displayed().is_some())
+            .collect();
+        if displayed.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        let mut excluded = Vec::with_capacity(displayed.len());
+        for slot in &displayed {
+            let rect = slot.rect;
+            excluded.push(Rect {
+                left: (rect.left - 96).max(0),
+                top: (rect.top - 32).max(0),
+                right: (rect.right + 96).min(frame.width as i32),
+                bottom: (rect.bottom + 32).min(frame.height as i32),
+            });
+            if let Some(prev) = self.last_slot_patches.get(&slot.id) {
+                if let Some(curr) = region_patch_signature(frame, rect) {
+                    if has_significant_change(prev, &curr, 180, 12, 8) {
+                        any_changed = true;
+                    }
+                }
+            }
+        }
+        if !any_changed {
+            return false;
+        }
+        let Some(prev_img) = self.last_frame_sig.as_ref() else {
+            return false;
+        };
+        let outside_changed = has_change_outside_rects(
+            prev_img,
+            img_sig,
+            frame.width,
+            frame.height,
+            &excluded,
+            12,
+            8,
+        );
+        if !outside_changed {
+            return true;
+        }
+        patch_changed_only_by_luma_transform(prev_img, img_sig)
+            || patch_changed_only_by_inverted_luma_transform(prev_img, img_sig)
+    }
+
+    fn scan_frame(
+        &mut self,
+        frame: &Frame,
+        masks: &[Rect],
+        img_sig: &[u8],
+        frame_seq: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let blocks = match self.read_observed_blocks(frame, masks) {
+            Ok(blocks) => blocks,
+            Err(err) => {
+                warn!("OCR failed: {err}");
+                self.settle_gate.reset();
+                return false;
+            }
+        };
+        let event = EngineEvent::OcrObserved {
+            epoch: self.engine.epoch(),
+            blocks,
+            viewport_w: frame.width as i32,
+            viewport_h: frame.height as i32,
+        };
+        let effects = self.step_engine_with_frame(event, Some(frame), now);
+        self.apply_effects(effects);
+        self.last_frame_sig = Some(img_sig.to_vec());
+        self.last_frame_seq = frame_seq;
+        self.last_scan_at = Some(now);
+        self.settle_gate.sync_idle(img_sig.to_vec());
+        self.snapshot_slot_patches(frame);
+        true
+    }
+
+    fn snapshot_slot_patches(&mut self, frame: &Frame) {
+        let mut next = HashMap::new();
+        for slot in self.engine.slots() {
+            if let Some(sig) = region_patch_signature(frame, slot.rect) {
+                next.insert(slot.id, sig);
+            }
+        }
+        self.last_slot_patches = next;
+    }
+
     fn drain_translations(&mut self, now: Instant) {
         let results = self.worker.drain();
+        if results.is_empty() {
+            return;
+        }
+        let has_pending = self
+            .engine
+            .slots()
+            .iter()
+            .any(|slot| slot.content.pending().is_some());
+        let live_frame = if has_pending {
+            self.capture.capture().ok()
+        } else {
+            None
+        };
         for result in results {
             let event = if let Some(reason) = result.error {
                 EngineEvent::TranslationFailed {
@@ -546,13 +1057,22 @@ where
                     speaker: result.speaker,
                 }
             };
-            let effects = self.step_engine(event, now);
+            let effects = self.step_engine_with_frame(event, live_frame.as_ref(), now);
             self.apply_effects(effects);
         }
     }
 
     fn step_engine(&mut self, event: EngineEvent, now: Instant) -> Vec<EngineEffect> {
-        let effects = self.engine.step(event, now);
+        self.step_engine_with_frame(event, None, now)
+    }
+
+    fn step_engine_with_frame(
+        &mut self,
+        event: EngineEvent,
+        frame: Option<&Frame>,
+        now: Instant,
+    ) -> Vec<EngineEffect> {
+        let effects = self.engine.step_with_frame(event, frame, now);
         self.flush_trace();
         effects
     }
@@ -569,11 +1089,46 @@ where
         }
     }
 
+    fn record_turn(
+        &mut self,
+        speaker: Option<String>,
+        source: String,
+        translation: String,
+    ) {
+        let role = self
+            .engine
+            .slots()
+            .iter()
+            .find(|slot| {
+                slot.content
+                    .displayed()
+                    .map(|d| d.source.raw_text == source)
+                    .unwrap_or(false)
+                    || slot
+                        .content
+                        .pending()
+                        .map(|p| p.source.raw_text == source)
+                        .unwrap_or(false)
+            })
+            .map(|slot| Role::from_role_str(slot.role.as_str()))
+            .unwrap_or(Role::Dialogue);
+        let scene_gen = self.engine.epoch().0;
+        let speaker = speaker.filter(|s| !s.trim().is_empty());
+        self.context_store.observe(vec![TurnRecord {
+            scene_gen,
+            speaker,
+            role,
+            source,
+            translation,
+        }]);
+    }
+
     fn apply_effects(&mut self, effects: Vec<EngineEffect>) {
+        let mut requests = Vec::new();
         for effect in effects {
             match effect {
                 EngineEffect::RequestTranslation(req) => {
-                    self.submit_request(req);
+                    requests.push(req);
                 }
                 EngineEffect::CancelTranslation(fence) => {
                     self.worker.cancel_fence(fence);
@@ -589,57 +1144,77 @@ where
                     source,
                     translation,
                 } => {
-                    let role = self
-                        .engine
-                        .slots()
-                        .iter()
-                        .find(|slot| {
-                            slot.content
-                                .displayed()
-                                .map(|d| d.source.raw_text == source)
-                                .unwrap_or(false)
-                                || slot
-                                    .content
-                                    .pending()
-                                    .map(|p| p.source.raw_text == source)
-                                    .unwrap_or(false)
-                        })
-                        .map(|slot| Role::from_role_str(slot.role.as_str()))
-                        .unwrap_or(Role::Dialogue);
-                    let scene_gen = self.engine.epoch().0;
-                    let speaker = speaker.filter(|s| !s.trim().is_empty());
-                    self.context_store.observe(vec![TurnRecord {
-                        scene_gen,
-                        speaker,
-                        role,
-                        source,
-                        translation,
-                    }]);
+                    self.record_turn(speaker, source, translation);
                 }
             }
         }
-    }
-
-    fn submit_request(&mut self, req: SlotTranslationRequest) {
-        let present_speakers = present_speakers_from_classified(&req.classified_blocks);
-        let context_pack = self.context_store.assemble(
-            &present_speakers,
-            req.fence.epoch.0,
-            DEFAULT_CONTEXT_BUDGET_CHARS,
-        );
-        let job = TranslationJob {
-            fence: req.fence,
-            block: req.block,
-            role: req.role,
-            context_blocks: req.context_blocks,
-            classified_blocks: req.classified_blocks,
-            context_pack: Some(context_pack),
-            viewport_height: req.viewport_height,
-            source_lang: self.config.source_lang.clone(),
-            target_lang: self.config.target_lang.clone(),
-            proved_speaker_slot: self.vn_layout.has_proved_speaker_slot(),
-        };
-        self.worker.submit(job);
+        if requests.is_empty() {
+            return;
+        }
+        let mut groups: Vec<Vec<SlotTranslationRequest>> = Vec::new();
+        for req in requests {
+            if let Some(group) = groups.iter_mut().find(|group| {
+                let first = &group[0];
+                first.fence.epoch == req.fence.epoch
+                    && first.viewport_height == req.viewport_height
+                    && first.context_blocks == req.context_blocks
+                    && first.classified_blocks == req.classified_blocks
+            }) {
+                group.push(req);
+            } else {
+                groups.push(vec![req]);
+            }
+        }
+        for group in groups {
+            let present_speakers: Vec<String> =
+                present_speakers_from_classified(&group[0].classified_blocks);
+            let epoch = group[0].fence.epoch;
+            let context_pack = self.context_store.assemble(
+                &present_speakers,
+                epoch.0,
+                DEFAULT_CONTEXT_BUDGET_CHARS,
+            );
+            let context_blocks = group[0].context_blocks.clone();
+            let classified_blocks = group[0].classified_blocks.clone();
+            let viewport_height = group[0].viewport_height;
+            let proved_speaker_slot = self.vn_layout.has_proved_speaker_slot();
+            let mut batch_context_blocks = context_blocks;
+            let mut targets = Vec::with_capacity(group.len());
+            for req in group {
+                let target_idx = batch_context_blocks
+                    .iter()
+                    .position(|b| {
+                        b.combined_text == req.block.combined_text
+                            && b.top == req.block.top
+                            && b.left == req.block.left
+                    })
+                    .or_else(|| {
+                        batch_context_blocks
+                            .iter()
+                            .position(|b| b.combined_text == req.block.combined_text)
+                    })
+                    .unwrap_or_else(|| {
+                        batch_context_blocks.push(req.block.clone());
+                        batch_context_blocks.len() - 1
+                    });
+                targets.push(BatchSlotTarget {
+                    fence: req.fence,
+                    block: req.block,
+                    role: req.role,
+                    target_idx,
+                });
+            }
+            self.worker.submit_batch(TranslationBatchJob {
+                context_blocks: batch_context_blocks,
+                classified_blocks,
+                context_pack: Some(context_pack),
+                viewport_height,
+                source_lang: self.config.source_lang.clone(),
+                target_lang: self.config.target_lang.clone(),
+                proved_speaker_slot,
+                targets,
+            });
+        }
     }
 
     fn sync_geometry(&mut self, now: Instant) {
@@ -666,7 +1241,7 @@ where
         if resized {
             self.hud_filter.reset();
             self.vn_layout.reset();
-            self.last_frame_sig = None;
+            self.reset_scan_state();
             let event = EngineEvent::WindowResized {
                 scan_offset,
                 scan_w,
@@ -745,6 +1320,79 @@ where
             .any(|b| scan_occ.iter().any(|&occ| boxes_overlap(b.rect(), occ, 0)))
     }
 
+    fn reusable_bg_patch(
+        &self,
+        block: &DialogueBlock,
+        mask_mode: MaskMode,
+        sampled_style: Option<&TextBlockStyle>,
+    ) -> Option<Arc<BackgroundPatch>> {
+        let Some(sampled) = sampled_style else {
+            return None;
+        };
+        let text = block.combined_text.trim();
+        let rect = block.rect();
+        for slot in self.engine.slots() {
+            let (source, style) = match &slot.content {
+                SlotContent::Stable(displayed) => {
+                    (Some(&displayed.source), Some(&displayed.style))
+                }
+                SlotContent::Replacing {
+                    displayed,
+                    incoming,
+                } => {
+                    let style = if incoming.source.raw_text.trim() == text {
+                        Some(&incoming.style)
+                    } else {
+                        Some(&displayed.style)
+                    };
+                    (Some(&displayed.source), style)
+                }
+                SlotContent::Empty {
+                    pending: Some(pending),
+                } => (Some(&pending.source), Some(&pending.style)),
+                SlotContent::Failed { source, .. } => (Some(source), None),
+                SlotContent::Empty { pending: None } => (None, None),
+            };
+            let (Some(source), Some(style)) = (source, style) else {
+                continue;
+            };
+            if source.raw_text.trim() != text {
+                continue;
+            }
+            if style.mask_mode != mask_mode {
+                continue;
+            }
+            let sr = source.rect;
+            if (sr.left - rect.left).abs() > 4
+                || (sr.top - rect.top).abs() > 4
+                || (sr.right - rect.right).abs() > 4
+                || (sr.bottom - rect.bottom).abs() > 4
+            {
+                continue;
+            }
+            let Some(old_bg) = style.bg_rgba else {
+                continue;
+            };
+            let new_bg = sampled.bg_rgba;
+            if (0..4).any(|i| old_bg[i].abs_diff(new_bg[i]) > 8) {
+                continue;
+            }
+            let old_fg = style.text_style.as_ref().and_then(|s| s.fg_rgb);
+            let new_fg = sampled.fg_rgb;
+            match (old_fg, new_fg) {
+                (Some(a), Some(b)) => {
+                    if (0..3).any(|i| a[i].abs_diff(b[i]) > 8) {
+                        continue;
+                    }
+                }
+                (None, None) => {}
+                _ => continue,
+            }
+            return style.bg_patch.clone();
+        }
+        None
+    }
+
     fn read_observed_blocks(
         &mut self,
         frame: &Frame,
@@ -793,64 +1441,97 @@ where
         } else {
             classify_block_roles(&blocks, frame.height as i32)
         };
-        Ok(classified
-            .into_iter()
-            .map(|cb| {
-                let mask_mode = MaskMode::from_role(cb.role.as_str());
-                let sampled_style = sample_text_block_style(frame, cb.block.rect());
-                let bg_patch = if mask_mode != MaskMode::Ignore {
-                    sample_background_patch(frame, cb.block.rect()).map(Arc::new)
-                } else {
-                    None
-                };
-                let style = PresentationStyle {
-                    bg_patch,
-                    bg_rgba: sampled_style.map(|s| s.bg_rgba),
-                    bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
-                    text_style: sampled_style,
-                    mask_mode,
-                };
-                ObservedBlock {
-                    block: cb.block,
-                    role: cb.role,
-                    style,
-                }
-            })
-            .collect())
+        let mut observed = Vec::with_capacity(classified.len());
+        for cb in classified {
+            let mask_mode = MaskMode::from_role(cb.role.as_str());
+            let sampled_style = sample_text_block_style(frame, cb.block.rect());
+            let bg_patch = if mask_mode == MaskMode::InkPatch {
+                self.reusable_bg_patch(&cb.block, mask_mode, sampled_style.as_ref())
+                    .or_else(|| {
+                        sample_background_patch(frame, cb.block.rect()).map(Arc::new)
+                    })
+            } else {
+                None
+            };
+            let style = PresentationStyle {
+                bg_patch,
+                bg_rgba: sampled_style.map(|s| s.bg_rgba),
+                bg_gradient: sampled_style.and_then(|s| s.bg_gradient),
+                text_style: sampled_style,
+                mask_mode,
+            };
+            observed.push(ObservedBlock {
+                block: cb.block,
+                role: cb.role,
+                style,
+            });
+        }
+        Ok(observed)
     }
 
     fn next_delay(&self) -> Duration {
+        if self.capture_lost {
+            return Duration::from_millis(250);
+        }
+        if self.consecutive_capture_errors > 0 {
+            let base_ms = (self.config.base_interval.as_millis() as u64).max(50);
+            let exponent = self
+                .consecutive_capture_errors
+                .saturating_sub(1)
+                .min(4);
+            let delay_ms = base_ms
+                .saturating_mul(1u64 << exponent)
+                .min(500);
+            return Duration::from_millis(delay_ms);
+        }
         let pending = self
             .engine
             .slots()
             .iter()
             .any(|slot| slot.content.pending().is_some());
-        let active = self
-            .engine
-            .slots()
-            .iter()
-            .any(|slot| slot.content.displayed().is_some());
-        let failed = self
-            .engine
-            .slots()
-            .iter()
-            .any(|slot| matches!(slot.content, SlotContent::Failed { .. }));
         if pending {
-            self.config
+            return self
+                .config
                 .base_interval
-                .min(Duration::from_millis(8))
-        } else if active || failed {
-            self.config
-                .base_interval
-                .min(Duration::from_millis(16))
-        } else {
-            self.config.base_interval
+                .min(Duration::from_millis(8));
         }
+        if self.config.pixel_settle_frames > 0 && self.settle_gate.is_mutating() {
+            return self
+                .config
+                .base_interval
+                .min(Duration::from_millis(16));
+        }
+        self.config.base_interval
     }
 
     pub fn shutdown(&mut self) {
         self.worker.signal_shutdown();
         self.overlay.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use crate::scene::{ContentRev, SlotId};
+
+    #[test]
+    fn cancelled_fences_and_epochs_are_pruned_when_not_queued_or_active() {
+        let worker = TranslationWorker::spawn_batch_with_fn(|_| Ok(Vec::new()));
+        let fence = Fence {
+            epoch: Epoch(1),
+            slot_id: SlotId(1),
+            content_rev: ContentRev(1),
+        };
+        worker.cancel_fence(fence);
+        worker.cancel_epoch(Epoch(2));
+        {
+            let (lock, _) = &*worker.shared;
+            let queue = lock.lock().unwrap();
+            assert!(queue.cancelled_fences.is_empty());
+            assert!(queue.cancelled_epochs.is_empty());
+        }
+        worker.shutdown_and_join();
     }
 }
 

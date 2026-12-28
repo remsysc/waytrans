@@ -8,6 +8,7 @@ pub mod ocr;
 pub mod preprocess;
 pub mod runtime;
 pub mod scene;
+pub mod settle;
 pub mod text_pipe;
 pub mod trace;
 pub mod translator;

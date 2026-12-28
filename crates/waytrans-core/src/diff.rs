@@ -801,6 +801,102 @@ pub fn has_significant_change(
 }
 
 
+pub fn patch_changed_only_by_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
+    if prev.len() != curr.len() || prev.len() < 32 {
+        return false;
+    }
+    const UNCHANGED_DELTA: u8 = 1;
+    let changed: Vec<(f64, f64)> = prev
+        .iter()
+        .zip(curr.iter())
+        .filter(|(&p, &c)| p.abs_diff(c) > UNCHANGED_DELTA)
+        .map(|(&p, &c)| (p as f64, c as f64))
+        .collect();
+    if changed.len() < 8 {
+        return false;
+    }
+    let n = changed.len() as f64;
+    let mut sum_p = 0.0f64;
+    let mut sum_c = 0.0f64;
+    let mut sum_pp = 0.0f64;
+    let mut sum_pc = 0.0f64;
+    for &(pf, cf) in &changed {
+        sum_p += pf;
+        sum_c += cf;
+        sum_pp += pf * pf;
+        sum_pc += pf * cf;
+    }
+    let mean_p = sum_p / n;
+    let mean_c = sum_c / n;
+    let var_p = sum_pp - n * mean_p * mean_p;
+    if var_p < n * 12.0 {
+        return false;
+    }
+    let cov = sum_pc - n * mean_p * mean_c;
+    let gain = cov / var_p;
+    if !(0.08..=8.0).contains(&gain) {
+        return false;
+    }
+    let offset = mean_c - gain * mean_p;
+    if offset.abs() > 180.0 {
+        return false;
+    }
+    let mut sq_err = 0.0f64;
+    for &(p, c) in &changed {
+        let pred = (gain * p + offset).clamp(0.0, 255.0);
+        let err = pred - c;
+        sq_err += err * err;
+    }
+    let rms = (sq_err / n).sqrt();
+    let pred_std = (var_p / n).sqrt() * gain;
+    let max_rms = (pred_std * 0.30).clamp(9.0, 20.0);
+    rms <= max_rms
+}
+
+pub fn patch_changed_only_by_inverted_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
+    if prev.len() != curr.len() || prev.len() < 32 {
+        return false;
+    }
+    let n = prev.len() as f64;
+    let mut sum_p = 0.0f64;
+    let mut sum_c = 0.0f64;
+    let mut sum_pp = 0.0f64;
+    let mut sum_pc = 0.0f64;
+    for (&p, &c) in prev.iter().zip(curr.iter()) {
+        let pf = p as f64;
+        let cf = c as f64;
+        sum_p += pf;
+        sum_c += cf;
+        sum_pp += pf * pf;
+        sum_pc += pf * cf;
+    }
+    let mean_p = sum_p / n;
+    let mean_c = sum_c / n;
+    let var_p = sum_pp - n * mean_p * mean_p;
+    if var_p < n * 12.0 {
+        return false;
+    }
+    let cov = sum_pc - n * mean_p * mean_c;
+    let gain = cov / var_p;
+    if !(-2.5..=-0.15).contains(&gain) {
+        return false;
+    }
+    let offset = mean_c - gain * mean_p;
+    if !(0.0..=420.0).contains(&offset) {
+        return false;
+    }
+    let mut sq_err = 0.0f64;
+    for (&p, &c) in prev.iter().zip(curr.iter()) {
+        let pred = (gain * p as f64 + offset).clamp(0.0, 255.0);
+        let err = pred - c as f64;
+        sq_err += err * err;
+    }
+    let rms = (sq_err / n).sqrt();
+    let pred_std = (var_p / n).sqrt() * gain.abs();
+    let max_rms = (pred_std * 0.30).clamp(9.0, 20.0);
+    rms <= max_rms
+}
+
 fn median_rgb(mut samples: Vec<[u8; 3]>) -> Option<[u8; 3]> {
     if samples.is_empty() {
         return None;
