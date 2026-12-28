@@ -6,7 +6,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - Set `RUN_ID`, `WAYTRANS_VERIFY_RUN_DIR=/tmp/waytrans-verify-$RUN_ID`, and `WAYTRANS_VERIFY_EVIDENCE_DIR=/tmp/waytrans-evidence-$RUN_ID`.
 - Build `target/debug/waytrans` with `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh build`.
-- Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh doctor` and confirm `binary: OK`, `tool.grim: OK`, and `tool.python3: OK`.
+- Run `./.agents/skills/verify-waytrans/scripts/control-waytrans.sh doctor` and confirm `binary: OK` and `tool.python3: OK` (plus `wayland: OK` and `ext-copy: OK` for live `ext-copy` drives, or `tool.grim: OK` for oneshot and `waytrans-shot`).
 - Never drive a user live instance in `~/.cache/waytrans/live.pid`. If `doctor` reports `user_live_session: ACTIVE`, stop and report that precondition instead of killing the user process.
 
 ## Driving conventions

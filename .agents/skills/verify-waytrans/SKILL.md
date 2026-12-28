@@ -21,7 +21,7 @@ export WAYTRANS_VERIFY_EVIDENCE_DIR="/tmp/waytrans-evidence-$RUN_ID"
 ./.agents/skills/verify-waytrans/scripts/control-waytrans.sh build
 ```
 
-For short-lived CLI checks, `control-waytrans.sh run-cli` launches `target/debug/waytrans` with `XDG_CACHE_HOME=$WAYTRANS_VERIFY_RUN_DIR/cache` and `XDG_CONFIG_HOME=$WAYTRANS_VERIFY_RUN_DIR/config`. For live HUD runs, `control-waytrans.sh start-live` already passes `--live --no-tray -V`; do not pass `--no-tray` again in extra args. It unsets ambient `RUST_LOG`, sets `WAYTRANS_CAPTURE_BACKEND=grim` by default (explicit `--capture-backend` flags or `WAYTRANS_CAPTURE_BACKEND` overrides still win), and waits until `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` matches the spawned PID and `Live capture backend:` appears in the log.
+For short-lived CLI checks, `control-waytrans.sh run-cli` launches `target/debug/waytrans` with `XDG_CACHE_HOME=$WAYTRANS_VERIFY_RUN_DIR/cache` and `XDG_CONFIG_HOME=$WAYTRANS_VERIFY_RUN_DIR/config`. For live HUD runs, `control-waytrans.sh start-live` already passes `--live --no-tray -V`; do not pass `--no-tray` again in extra args. It unsets ambient `RUST_LOG`, sets `WAYTRANS_CAPTURE_BACKEND=ext-copy` by default (explicit `--capture-backend` flags or `WAYTRANS_CAPTURE_BACKEND` overrides still win), and waits until `$WAYTRANS_VERIFY_RUN_DIR/cache/waytrans/live.pid` matches the spawned PID and `Live capture backend:` appears in the log.
 
 ## Doctor
 
@@ -33,22 +33,23 @@ Run the read-only health check before driving any journey, or whenever behavior 
 
 Verify these signals in `doctor` output before running live HUD journeys.
 - `binary: OK` reports the expected `CARGO_PKG_VERSION` and git build ID.
-- `tool.grim` and `tool.python3` report `OK`.
+- `tool.python3` reports `OK` (`tool.grim` is additionally required for oneshot capture and `waytrans-shot`).
 - `wayland: OK` confirms `WAYLAND_DISPLAY` and its runtime socket are reachable from this shell.
+- `ext-copy: OK` confirms required Wayland `ext-image-copy-capture-v1` and `ext-foreign-toplevel-list-v1` globals are advertised (reported via `waytrans --doctor`).
 - `tessdata: OK` points to a real `jpn.traineddata` file larger than 100 KB.
 - `libtesseract: OK` confirms `libtesseract.so.5` or `libtesseract.so` is loadable for Tesseract OCR checks.
 - `user_live_session: IDLE` confirms no personal `waytrans --live` session holds the screen.
-- `doctor` exits non-zero only if `binary`, `grim`, or `python3` is missing. Always inspect the printed `wayland`, `tessdata`, `libtesseract`, and `user_live_session` lines.
+- `doctor` exits non-zero only if `binary` or `python3` is missing. Always inspect the printed `wayland`, `ext-copy`, `tool.grim`, `tessdata`, `libtesseract`, and `user_live_session` lines.
 
 ## Drive
 
 Read [the feature map](./features/README.md) first, then follow the exact recipe in the target feature file using `control-waytrans.sh`.
 
-- Drive CLI flags and validation errors through `control-waytrans.sh run-cli --out <dir> -- <flags...>`.
+- Drive CLI flags, `--doctor`, `--list-windows`, and validation errors through `control-waytrans.sh run-cli --out <dir> -- <flags...>`.
 - Drive delayed OpenAI or Ollama responses through `control-waytrans.sh mock-llm` pointed at `127.0.0.1:<port>`.
-- Drive live HUD startup and shutdown through `control-waytrans.sh start-live` and `control-waytrans.sh stop-live`.
+- Drive live HUD startup, `WAYTRANS_TRACE` recording verification (`scripts/check-recording-trace.py`), and shutdown through `control-waytrans.sh start-live` and `control-waytrans.sh stop-live`.
 - Drive parallel headless GUI apps, isolated `waytrans --live` sidecars, and interactive keyboard/mouse playtests through `target/debug/waytrans-shot` (`cargo build -p waytrans-shot`; see [headless-parallel-live-playtest.md](./features/headless-parallel-live-playtest.md)).
-- Drive OCR accuracy checks against `tests/fixtures/` through `cargo test -p waytrans-ocr --test fixtures_test`.
+- Drive OCR accuracy checks against `tests/fixtures/` through `./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures --bench` or `cargo test -p waytrans-ocr --test fixtures_test`.
 
 ## Evidence
 

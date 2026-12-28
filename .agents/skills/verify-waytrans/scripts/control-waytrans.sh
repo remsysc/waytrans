@@ -35,6 +35,13 @@ user_live_pid() {
 		if [[ -f "$pid_file" ]]; then
 			pid="$(tr -d '[:space:]' < "$pid_file" || true)"
 			if is_pid_alive "$pid"; then
+				if [[ -r "/proc/$pid/comm" ]]; then
+					local comm
+					comm="$(tr -d '[:space:]' < "/proc/$pid/comm" || true)"
+					if [[ "$comm" != *waytrans* ]]; then
+						continue
+					fi
+				fi
 				echo "$pid"
 				return 0
 			fi
@@ -105,6 +112,16 @@ cmd_doctor() {
 		fi
 	else
 		echo "wayland: WARNING (WAYLAND_DISPLAY is unset)"
+	fi
+
+	if [[ -x "$BIN_PATH" ]]; then
+		local ext_copy_line
+		ext_copy_line="$("$BIN_PATH" --doctor 2>/dev/null | grep -m1 '^ext-copy:' || true)"
+		if [[ -n "$ext_copy_line" ]]; then
+			echo "$ext_copy_line"
+		else
+			echo "ext-copy: UNKNOWN (waytrans --doctor did not report ext-copy)"
+		fi
 	fi
 
 	if model_path="$(find_jpn_model)"; then
