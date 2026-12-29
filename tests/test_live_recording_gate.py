@@ -11,7 +11,7 @@ assert SPEC is not None and SPEC.loader is not None
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
 
-SENSITIVE_FILE = "crates/waytrans-core/src/live.rs"
+SENSITIVE_FILE = "crates/waytrans-core/src/runtime.rs"
 VALID_RECORDING_BODY = (
     "## Live Recording Verification\n"
     "- [x] Attached live screen recording exercising capture path\n"
@@ -27,6 +27,17 @@ class LiveRecordingGateTests(unittest.TestCase):
     def test_skips_non_visual_files(self) -> None:
         ok, msg = gate.validate_pr_body("Docs update only.", ["docs/README.md", "CHANGELOG.md"])
         self.assertTrue(ok, msg)
+
+    def test_requires_live_recording_tracks_runtime_engine_settle(self) -> None:
+        for path in (
+            "crates/waytrans-core/src/runtime.rs",
+            "crates/waytrans-core/src/engine.rs",
+            "crates/waytrans-core/src/settle.rs",
+        ):
+            self.assertIn(path, gate.SENSITIVE_FILES)
+            self.assertEqual(gate.requires_live_recording([path]), [path])
+        self.assertNotIn("crates/waytrans-core/src/live.rs", gate.SENSITIVE_FILES)
+        self.assertEqual(gate.requires_live_recording(["crates/waytrans-core/src/live.rs"]), [])
 
     def test_rejects_ui_change_without_recording_or_waiver(self) -> None:
         ok, msg = gate.validate_pr_body(
@@ -119,6 +130,56 @@ class LiveRecordingGateTests(unittest.TestCase):
         )
         self.assertTrue(ok, msg)
 
+    def test_allows_fix_pr_waiver_without_prior_waivers(self) -> None:
+        ok, msg = gate.validate_pr_body(
+            WAIVER_BODY,
+            [SENSITIVE_FILE],
+            pr_title="fix: capture correction",
+            head_ref="fix/capture-correction",
+            recent_fix_commits=[("abc1234", "fix: previous capture patch")],
+            recent_waived_commits=[],
+        )
+        self.assertTrue(ok, msg)
+
+    def test_blocks_fix_pr_waiver_with_prior_waived_commit(self) -> None:
+        ok, msg = gate.validate_pr_body(
+            WAIVER_BODY,
+            [SENSITIVE_FILE],
+            pr_title="fix: capture correction",
+            head_ref="fix/capture-correction",
+            recent_fix_commits=[("abc1234", "fix: previous capture patch")],
+            recent_waived_commits=[("abc1234", "fix: previous capture patch")],
+        )
+        self.assertFalse(ok)
+        self.assertIn("consecutive 'Live recording N/A' waivers", msg)
+        self.assertIn("abc1234", msg)
+
+    def test_blocks_fix_pr_waiver_when_waiver_history_unknown(self) -> None:
+        ok, msg = gate.validate_pr_body(
+            WAIVER_BODY,
+            [SENSITIVE_FILE],
+            pr_title="fix: capture correction",
+            head_ref="fix/capture-correction",
+            recent_fix_commits=[("abc1234", "fix: previous capture patch")],
+            recent_waived_commits=None,
+        )
+        self.assertFalse(ok)
+        self.assertIn("consecutive 'Live recording N/A' waivers", msg)
+
+    def test_two_strike_premise_audit_required_without_prior_waivers(self) -> None:
+        ok, msg = gate.validate_pr_body(
+            VALID_RECORDING_BODY,
+            [SENSITIVE_FILE],
+            pr_title="fix: guard stale frame",
+            recent_fix_commits=[
+                ("abc1234", "fix: first patch"),
+                ("def5678", "fix: second patch"),
+            ],
+            recent_waived_commits=[],
+        )
+        self.assertFalse(ok)
+        self.assertIn("Premise audit:", msg)
+
     def test_allows_non_fix_pr_waiver_with_recent_fixes(self) -> None:
         ok, msg = gate.validate_pr_body(
             WAIVER_BODY,
@@ -178,6 +239,88 @@ class LiveRecordingGateTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertIn("Premise audit:", msg)
+
+    def _make_git_repo(self, root: Path, message: str) -> tuple[Path, str]:
+        repo = root / "repo"
+        repo.mkdir()
+
+        def run_git(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        run_git("init")
+        run_git("config", "user.email", "test@example.com")
+        run_git("config", "user.name", "Test User")
+        run_git("checkout", "-b", "main")
+        target = repo / SENSITIVE_FILE
+        target.parent.mkdir(parents=True)
+        target.write_text("v1\n", encoding="utf-8")
+        run_git("add", ".")
+        run_git("commit", "-m", message)
+        sha = run_git("rev-parse", "--short", "HEAD").stdout.strip()
+        return repo, sha
+
+    def test_find_waived_fix_commits_detects_pr_body_waiver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, sha = self._make_git_repo(Path(tmp), "fix: previous capture patch")
+            waived = gate.find_waived_fix_commits(
+                repo,
+                [(sha, "fix: previous capture patch")],
+                fetch_pr_bodies=lambda commit: [WAIVER_BODY] if commit == sha else [],
+            )
+            self.assertEqual(waived, [(sha, "fix: previous capture patch")])
+
+    def test_find_waived_fix_commits_detects_commit_message_waiver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            message = (
+                "fix: previous capture patch\n\n"
+                "Live recording N/A: pure comment cleanup with zero runtime changes"
+            )
+            repo, sha = self._make_git_repo(Path(tmp), message)
+
+            def fail_lookup(commit: str) -> list[str] | None:
+                raise AssertionError("commit message waiver should skip PR lookup")
+
+            waived = gate.find_waived_fix_commits(
+                repo,
+                [(sha, "fix: previous capture patch")],
+                fetch_pr_bodies=fail_lookup,
+            )
+            self.assertEqual(waived, [(sha, "fix: previous capture patch")])
+
+    def test_find_waived_fix_commits_returns_empty_without_waivers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, sha = self._make_git_repo(Path(tmp), "fix: previous capture patch")
+            waived = gate.find_waived_fix_commits(
+                repo,
+                [(sha, "fix: previous capture patch")],
+                fetch_pr_bodies=lambda commit: ["## Summary\nNo waiver referenced here.\n"],
+            )
+            self.assertEqual(waived, [])
+
+    def test_find_waived_fix_commits_fails_closed_on_lookup_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, sha = self._make_git_repo(Path(tmp), "fix: previous capture patch")
+            waived = gate.find_waived_fix_commits(
+                repo,
+                [(sha, "fix: previous capture patch")],
+                fetch_pr_bodies=lambda commit: None,
+            )
+            self.assertIsNone(waived)
+
+    def test_find_waived_fix_commits_fails_closed_without_github_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, sha = self._make_git_repo(Path(tmp), "fix: previous capture patch")
+            waived = gate.find_waived_fix_commits(
+                repo,
+                [(sha, "fix: previous capture patch")],
+                github_repo="",
+            )
+            self.assertIsNone(waived)
 
     def test_recent_fix_commits_and_cli_integration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

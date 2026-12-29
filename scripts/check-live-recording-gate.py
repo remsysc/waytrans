@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 SENSITIVE_PREFIXES = (
@@ -13,7 +18,9 @@ SENSITIVE_PREFIXES = (
     "crates/waytrans-wayland/src/",
 )
 SENSITIVE_FILES = {
-    "crates/waytrans-core/src/live.rs",
+    "crates/waytrans-core/src/runtime.rs",
+    "crates/waytrans-core/src/engine.rs",
+    "crates/waytrans-core/src/settle.rs",
     "crates/waytrans-core/src/diff.rs",
     "crates/waytrans-core/src/tracking.rs",
     "crates/waytrans-core/src/layout.rs",
@@ -95,6 +102,71 @@ def recent_fix_commits_for_files(
     return fix_commits
 
 
+def fetch_commit_pr_bodies(
+    github_repo: str,
+    sha: str,
+    github_token: str = "",
+) -> list[str] | None:
+    url = f"https://api.github.com/repos/{github_repo}/commits/{sha}/pulls"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "waytrans-live-recording-gate",
+    }
+    if github_token:
+        headers["Authorization"] = f"Bearer {github_token}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+        return None
+    if not isinstance(payload, list):
+        return None
+    return [str(pr.get("body") or "") for pr in payload if isinstance(pr, dict)]
+
+
+def commit_message_body(repo_root: Path, sha: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "log", "-1", "--format=%B", sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout
+
+
+def find_waived_fix_commits(
+    repo_root: Path,
+    fix_commits: list[tuple[str, str]],
+    github_repo: str = "",
+    github_token: str = "",
+    fetch_pr_bodies: Callable[[str], list[str] | None] | None = None,
+) -> list[tuple[str, str]] | None:
+    if not fix_commits:
+        return []
+    if fetch_pr_bodies is None and not github_repo:
+        return None
+    fetcher = fetch_pr_bodies or (
+        lambda sha: fetch_commit_pr_bodies(github_repo, sha, github_token)
+    )
+    waived: list[tuple[str, str]] = []
+    for sha, subject in fix_commits:
+        if NA_REASON_RE.search(commit_message_body(repo_root, sha)):
+            waived.append((sha, subject))
+            continue
+        bodies = fetcher(sha)
+        if bodies is None:
+            return None
+        if any(NA_REASON_RE.search(body) for body in bodies):
+            waived.append((sha, subject))
+    return waived
+
+
 def _matched_sample(matched: list[str]) -> str:
     sample = ", ".join(matched[:5])
     if len(matched) > 5:
@@ -117,6 +189,7 @@ def validate_pr_body(
     pr_title: str = "",
     head_ref: str = "",
     recent_fix_commits: list[tuple[str, str]] | None = None,
+    recent_waived_commits: list[tuple[str, str]] | None = None,
 ) -> tuple[bool, str]:
     matched = requires_live_recording(changed_files)
     if not matched:
@@ -139,12 +212,17 @@ def validate_pr_body(
 
     na_match = NA_REASON_RE.search(pr_body)
     if na_match:
-        if fix_pr and len(recent_fixes) >= 1:
+        waived_commits = (
+            recent_fixes
+            if recent_waived_commits is None
+            else list(recent_waived_commits)
+        )
+        if fix_pr and len(waived_commits) >= 1:
             return (
                 False,
                 f"PR touches live UI/capture/OCR paths ({sample}) and follows "
-                f"{len(recent_fixes)} recent fix commit(s):\n"
-                + _recent_fix_summary(recent_fixes)
+                f"{len(waived_commits)} recent fix commit(s):\n"
+                + _recent_fix_summary(waived_commits)
                 + "\nError: consecutive 'Live recording N/A' waivers on bug fixes "
                 "touching live capture/OCR/overlay files are blocked. Attach a live "
                 "screen recording URL plus a checked '- [x] ... recording ...' box.",
@@ -194,6 +272,7 @@ def main() -> None:
     parser.add_argument("--head-ref", default="", help="Pull request head branch name.")
     parser.add_argument("--base-ref", default="", help="Base git ref used to inspect recent fix commits.")
     parser.add_argument("--repo-root", type=Path, default=None, help="Repository root for git history lookup.")
+    parser.add_argument("--github-repo", default="", help="GitHub repository slug for prior PR waiver lookup.")
     args = parser.parse_args()
 
     body = args.body_file.read_text(encoding="utf-8") if args.body_file.is_file() else ""
@@ -204,12 +283,21 @@ def main() -> None:
     )
     matched = requires_live_recording(files)
     recent_fixes: list[tuple[str, str]] | None = None
+    recent_waived: list[tuple[str, str]] | None = None
+    repo_root = args.repo_root or Path.cwd()
     if args.base_ref and matched:
         recent_fixes = recent_fix_commits_for_files(
-            args.repo_root or Path.cwd(),
+            repo_root,
             args.base_ref,
             matched,
             limit=10,
+        )
+    if recent_fixes and args.github_repo:
+        recent_waived = find_waived_fix_commits(
+            repo_root,
+            recent_fixes,
+            github_repo=args.github_repo,
+            github_token=os.environ.get("GITHUB_TOKEN", ""),
         )
     ok, message = validate_pr_body(
         body,
@@ -217,6 +305,7 @@ def main() -> None:
         pr_title=args.pr_title,
         head_ref=args.head_ref,
         recent_fix_commits=recent_fixes,
+        recent_waived_commits=recent_waived,
     )
     stream = sys.stdout if ok else sys.stderr
     print(message, file=stream)

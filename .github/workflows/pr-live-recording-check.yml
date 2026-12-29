@@ -22,6 +22,8 @@ jobs:
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           printf '%s\n' "$PR_BODY" > /tmp/pr_body.md
           git diff --name-only "$BASE_SHA...$HEAD_SHA" > /tmp/changed_files.txt
@@ -31,4 +33,5 @@ jobs:
             --pr-title "$PR_TITLE" \
             --head-ref "$HEAD_REF" \
             --base-ref "$BASE_SHA" \
-            --repo-root .
+            --repo-root . \
+            --github-repo "$GITHUB_REPOSITORY"
