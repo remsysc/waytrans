@@ -439,7 +439,9 @@ impl SceneEngine {
                             slot.rect = rect;
                             update_source_rect(&mut slot.content, rect);
                         }
-                        slot.role = obs.role;
+                        if slot.role != BlockRole::Speaker {
+                            slot.role = obs.role;
+                        }
                         slot.last_seen_at = now;
                         slot.absent_streak = 0;
                         if obs.role == BlockRole::Choice {
@@ -716,7 +718,9 @@ impl SceneEngine {
                 .or_else(|| self.slots[idx].content.pending().map(|p| p.style.clone()));
             {
                 let slot = &mut self.slots[idx];
-                slot.role = obs.role;
+                if slot.role != BlockRole::Speaker {
+                    slot.role = obs.role;
+                }
                 slot.rect = obs.block.rect();
                 slot.absent_streak = 0;
                 slot.last_seen_at = now;
@@ -1280,10 +1284,10 @@ fn build_classified(blocks: &[ObservedBlock]) -> Vec<ClassifiedBlock> {
         .map(|o| ClassifiedBlock {
             block: o.block.clone(),
             role: o.role,
-            speaker: if o.role == BlockRole::Speaker {
-                None
-            } else {
+            speaker: if o.role == BlockRole::Dialogue {
                 speaker.clone()
+            } else {
+                None
             },
         })
         .collect()

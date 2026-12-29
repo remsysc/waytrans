@@ -1550,7 +1550,7 @@ pub fn prepare_draw_items(
                 .unwrap_or(false);
             let is_narrow_single_line_slot = item.is_speaker
                 && !item.trans.contains('\n')
-                && item.mask_mode == MaskMode::InkPatch
+                && item.mask_mode != MaskMode::Ignore
                 && item.trans.chars().count() <= 24
                 && src_h > 0
                 && src_h <= 44
@@ -1574,11 +1574,13 @@ pub fn prepare_draw_items(
                     wrap_w = (natural_w + pad_x * 2).max(base_w).min(max_room);
                 }
             } else if !item.trans.contains('\n')
-                && (item.mask_mode == MaskMode::OpaqueFill || src_h as f32 <= font_px * 2.4)
+                && (is_narrow_single_line_slot
+                    || item.mask_mode == MaskMode::OpaqueFill
+                    || src_h as f32 <= font_px * 2.4)
             {
                 let orig_font_px = font_px;
+                let overhang_cap = ((src_w as f64 * 1.35).round() as i32).max(src_w + 28);
                 let single_line_limit = if is_narrow_single_line_slot {
-                    let overhang_cap = ((src_w as f64 * 1.35).round() as i32).max(src_w + 28);
                     if let Some(s) = surf {
                         (s.right - 2 - cover_left)
                             .min(col_limit)
@@ -1591,7 +1593,7 @@ pub fn prepare_draw_items(
                 };
                 let single_line_inner = (single_line_limit - pad_x * 2).max(8);
                 let min_single_line_px = if is_narrow_single_line_slot {
-                    9.5
+                    8.0
                 } else {
                     (orig_font_px * 0.72).max(13.0)
                 };
@@ -1612,6 +1614,16 @@ pub fn prepare_draw_items(
                         break;
                     }
                     if try_px <= min_single_line_px + 0.25 {
+                        if is_narrow_single_line_slot {
+                            let fallback_limit = col_limit.min(overhang_cap).max(single_line_limit);
+                            font_px = try_px;
+                            wrapped_text = item.trans.clone();
+                            measured_h = candidate_h;
+                            wrap_w = (natural_w as i32 + pad_x * 2)
+                                .max(base_w)
+                                .min(fallback_limit);
+                            keep_single_line = true;
+                        }
                         break;
                     }
                     try_px = (try_px * 0.92).max(min_single_line_px);

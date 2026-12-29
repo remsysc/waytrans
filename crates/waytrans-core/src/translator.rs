@@ -1671,7 +1671,8 @@ pub fn build_llm_prompts(
          For [thought] entries, render as natural inner thought/monologue without adding narration labels. \
          If a line contains a minor 1-character OCR glitch, infer the intended word from context rather than translating nonsense literally. \
          Return ONLY valid JSON of the form {{\"translations\": [\"...\"]}} with exactly {} translated strings. \
-         Never include {source_lang} text, JSON keys, role labels, or explanations inside the strings.",
+         Never include {source_lang} text, JSON keys, role labels, or explanations inside the strings. \
+         Never prefix translations with the speaker's name or [Speaker] tag.",
         metas.len()
     );
 
@@ -1979,6 +1980,15 @@ impl TranslatorService {
                 }
             }
             if !tr.is_empty() {
+                if m.role != "speaker" && !m.speaker.is_empty() {
+                    tr = strip_leaked_speaker_prefix(
+                        &m.text,
+                        &tr,
+                        &m.speaker,
+                        active_glossary,
+                        context_pack,
+                    );
+                }
                 if !(proved_speaker_slot && m.role == "speaker") {
                     if let Some(pack) = context_pack {
                         let (corrected, _) = enforce_locked_names(&tr, pack);
@@ -2566,6 +2576,67 @@ fn match_speaker_card_name(
         }
     }
     None
+}
+
+fn strip_leaked_speaker_prefix(
+    source_jp: &str,
+    translation: &str,
+    speaker_jp: &str,
+    active_glossary: &HashMap<String, String>,
+    context_pack: Option<&ContextPack>,
+) -> String {
+    let trimmed_speaker = speaker_jp.trim();
+    if trimmed_speaker.is_empty() {
+        return translation.to_string();
+    }
+    let compact_speaker = compact_jp(trimmed_speaker);
+    if !compact_speaker.is_empty() && compact_jp(source_jp).contains(&compact_speaker) {
+        return translation.to_string();
+    }
+    let mut candidates = Vec::new();
+    if let Some(pack) = context_pack {
+        if let Some(card_name) = match_speaker_card_name(trimmed_speaker, pack, Some(2)) {
+            candidates.push(card_name);
+        }
+    }
+    if let Some(gloss_name) =
+        pure_glossary_translation(trimmed_speaker, "ja", "en", active_glossary)
+    {
+        if !candidates
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&gloss_name))
+        {
+            candidates.push(gloss_name);
+        }
+    }
+    let trimmed = translation.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for name in candidates {
+        let name_trimmed = name.trim();
+        if name_trimmed.is_empty() {
+            continue;
+        }
+        let name_lower = name_trimmed.to_ascii_lowercase();
+        if !lower.starts_with(&name_lower) {
+            continue;
+        }
+        let rest = &trimmed[name_trimmed.len()..];
+        let stripped = if let Some(after) = rest
+            .strip_prefix(':')
+            .or_else(|| rest.strip_prefix('：'))
+            .or_else(|| rest.strip_prefix('-'))
+        {
+            after.trim_start()
+        } else if rest.starts_with(char::is_whitespace) {
+            rest.trim_start()
+        } else {
+            continue;
+        };
+        if !stripped.is_empty() {
+            return stripped.to_string();
+        }
+    }
+    translation.to_string()
 }
 
 pub fn ground_proved_speaker_translation(
