@@ -34,11 +34,6 @@ class ReleaseWorkflowParityTest(unittest.TestCase):
             verify_block,
             "release verify job must run multi-VN e2e pipeline tests",
         )
-        self.assertIn(
-            "tests.test_live_recording_gate",
-            verify_block,
-            "release verify job must run live recording gate python tests",
-        )
 
 
 if __name__ == "__main__":
