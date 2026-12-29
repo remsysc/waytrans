@@ -849,17 +849,32 @@ fn run_list_windows() -> i32 {
 
 fn format_doctor_ocr_line(ocr: &DynamicOcr) -> String {
     let backend = ocr.backend_name();
+    let fallback_warning = ocr.fallback_warning();
     match ocr.check_available() {
+        Ok(detail) => format_doctor_ocr_status(backend, Ok(detail.as_str()), fallback_warning),
+        Err(err) => {
+            let detail = err.to_string();
+            format_doctor_ocr_status(backend, Err(detail.as_str()), fallback_warning)
+        }
+    }
+}
+
+fn format_doctor_ocr_status(
+    backend: &str,
+    availability: std::result::Result<&str, &str>,
+    fallback_warning: Option<&str>,
+) -> String {
+    match availability {
         Ok(detail) => {
-            if let Some(warning) = ocr.fallback_warning() {
+            if let Some(warning) = fallback_warning {
                 let single_line = warning.replace(['\n', '\r'], " ");
                 format!("ocr: WARN ({backend}; {single_line})")
             } else {
                 format!("ocr: OK ({backend}: {detail})")
             }
         }
-        Err(err) => {
-            let detail = err.to_string().replace(['\n', '\r'], " ");
+        Err(detail) => {
+            let detail = detail.replace(['\n', '\r'], " ");
             format!("ocr: FAIL ({backend}: {detail})")
         }
     }
@@ -1837,6 +1852,29 @@ mod tests {
         assert!(
             hud.contains("tesseract fallback"),
             "HUD notification must note neural fallback when active: {hud}"
+        );
+    }
+
+    #[test]
+    fn doctor_ocr_fail_line_preserves_auto_fallback_warning() {
+        let missing = PathBuf::from("/nonexistent/waytrans-doctor-fail-models");
+        let ocr = DynamicOcr::new(OcrBackendKind::Auto, false, false, Some(missing));
+        let line = format_doctor_ocr_status(
+            ocr.backend_name(),
+            Err("tesseract missing"),
+            ocr.fallback_warning(),
+        );
+        assert!(
+            line.starts_with("ocr: FAIL (tesseract: tesseract missing; "),
+            "FAIL doctor line must include Auto fallback warning; got: {line}"
+        );
+        assert!(
+            line.contains("meiki") && line.contains("onnx") && line.contains("tesseract"),
+            "FAIL doctor line must name fallback backends; got: {line}"
+        );
+        assert_eq!(
+            format_doctor_ocr_status("tesseract", Err("tesseract missing"), None),
+            "ocr: FAIL (tesseract: tesseract missing)"
         );
     }
 }
