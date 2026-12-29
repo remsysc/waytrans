@@ -1041,6 +1041,7 @@ impl SceneEngine {
                         .text_style
                         .map(|style| style.translated(dx, dy)),
                     mask_mode: style.mask_mode,
+                    is_speaker: slot.role == BlockRole::Speaker,
                 });
             }
         }

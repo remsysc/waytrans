@@ -1545,7 +1545,7 @@ fn present_speakers_from_classified(classified: &[ClassifiedBlock]) -> Vec<Strin
     let mut speakers = Vec::new();
     for cb in classified {
         let trimmed = cb.block.combined_text.trim();
-        let short_name_candidate = matches!(cb.role, BlockRole::Prompt | BlockRole::Dialogue)
+        let short_name_candidate = cb.role == BlockRole::Prompt
             && !trimmed.is_empty()
             && !trimmed.contains('\n')
             && trimmed.chars().count() <= 12;

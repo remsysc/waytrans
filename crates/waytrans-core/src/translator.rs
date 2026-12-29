@@ -2188,12 +2188,23 @@ impl TranslatorService {
                     continue;
                 }
                 let name_anchor_role = m.role == "speaker"
-                    || (matches!(m.role, "prompt" | "dialogue")
+                    || (m.role == "prompt"
                         && !m.text.contains('\n')
                         && m.text.trim().chars().count() <= 12);
                 if name_anchor_role {
                     if let Some(pack) = context_pack {
-                        if let Some(card_name) = match_speaker_card_name(&m.text, pack) {
+                        let min_fuzzy_chars = if m.role == "speaker" {
+                            if proved_speaker_slot {
+                                Some(2)
+                            } else {
+                                Some(3)
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(card_name) =
+                            match_speaker_card_name(&m.text, pack, min_fuzzy_chars)
+                        {
                             llm_results[i] = card_name;
                             llm_hit_glossary[i] = true;
                             continue;
@@ -2516,7 +2527,11 @@ fn char_levenshtein_leq_one(a: &str, b: &str) -> bool {
     true
 }
 
-fn match_speaker_card_name(source_jp: &str, pack: &ContextPack) -> Option<String> {
+fn match_speaker_card_name(
+    source_jp: &str,
+    pack: &ContextPack,
+    min_fuzzy_chars: Option<usize>,
+) -> Option<String> {
     let target = compact_jp(source_jp);
     if target.is_empty() {
         return None;
@@ -2531,16 +2546,22 @@ fn match_speaker_card_name(source_jp: &str, pack: &ContextPack) -> Option<String
             return Some(card.romanized.clone());
         }
     }
+    let min_chars = min_fuzzy_chars?;
+    if target.chars().count() < min_chars {
+        return None;
+    }
     for card in &pack.speaker_cards {
         if card.romanized.trim().is_empty() {
             continue;
         }
-        if char_levenshtein_leq_one(&compact_jp(&card.canonical_jp), &target)
-            || card
-                .aliases
-                .iter()
-                .any(|a| char_levenshtein_leq_one(&compact_jp(a), &target))
-        {
+        let canon = compact_jp(&card.canonical_jp);
+        if canon.chars().count() >= min_chars && char_levenshtein_leq_one(&canon, &target) {
+            return Some(card.romanized.clone());
+        }
+        if card.aliases.iter().any(|a| {
+            let alias = compact_jp(a);
+            alias.chars().count() >= min_chars && char_levenshtein_leq_one(&alias, &target)
+        }) {
             return Some(card.romanized.clone());
         }
     }
@@ -2552,7 +2573,7 @@ pub fn ground_proved_speaker_translation(
     candidate_tr: &str,
     pack: &ContextPack,
 ) -> String {
-    if let Some(card_name) = match_speaker_card_name(source_jp, pack) {
+    if let Some(card_name) = match_speaker_card_name(source_jp, pack, Some(2)) {
         return card_name;
     }
     let trimmed = candidate_tr.trim();

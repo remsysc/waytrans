@@ -1528,7 +1528,8 @@ pub fn prepare_draw_items(
                 .text_style
                 .map(|s| s.centered_in_surface)
                 .unwrap_or(false);
-            let is_narrow_single_line_slot = !item.trans.contains('\n')
+            let is_narrow_single_line_slot = item.is_speaker
+                && !item.trans.contains('\n')
                 && item.mask_mode == MaskMode::InkPatch
                 && item.trans.chars().count() <= 24
                 && src_h > 0
@@ -2707,6 +2708,7 @@ mod tests {
             bg_rgba: Some([30, 80, 180, 255]),
             bg_gradient: None,
             mask_mode: MaskMode::InkPatch,
+            is_speaker: false,
             text_style: Some(waytrans_core::TextBlockStyle {
                 bg_rgba: [30, 80, 180, 255],
                 bg_gradient: None,
@@ -2816,6 +2818,7 @@ mod tests {
                 bg_rgba: text_style.map(|s| s.bg_rgba),
                 bg_gradient: text_style.and_then(|s| s.bg_gradient),
                 text_style,
+                is_speaker: label == "花村陽介",
             });
         }
         let mut font_system = FontSystem::new();
@@ -2996,6 +2999,7 @@ mod tests {
                 bg_gradient: None,
                 text_style: None,
                 mask_mode: MaskMode::InkPatch,
+                is_speaker: true,
             },
             // Two-line Japanese dialogue block (height = 110px) with shorter 1-line English translation
             OverlayItem {
@@ -3015,6 +3019,7 @@ mod tests {
                 bg_gradient: None,
                 text_style: None,
                 mask_mode: MaskMode::InkPatch,
+                is_speaker: false,
             },
         ];
 
@@ -3446,6 +3451,7 @@ mod tests {
                 bg_gradient: text_style.and_then(|s| s.bg_gradient),
                 text_style,
                 mask_mode: MaskMode::InkPatch,
+                is_speaker: false,
             };
             let (prepared, _) = prepare_draw_items(
                 std::slice::from_mut(&mut item),
@@ -3528,6 +3534,7 @@ mod tests {
             bg_gradient: None,
             text_style,
             mask_mode: MaskMode::InkPatch,
+            is_speaker: false,
         };
 
         let (prepared, _) = prepare_draw_items(
@@ -3595,6 +3602,7 @@ mod tests {
                 bg_gradient: None,
                 text_style: None,
                 mask_mode: MaskMode::OpaqueFill,
+                is_speaker: false,
             },
             OverlayItem {
                 pos_x: 40,
@@ -3613,6 +3621,7 @@ mod tests {
                 bg_gradient: None,
                 text_style: None,
                 mask_mode: MaskMode::InkPatch,
+                is_speaker: false,
             },
             OverlayItem {
                 pos_x: 40,
@@ -3631,6 +3640,7 @@ mod tests {
                 bg_gradient: None,
                 text_style: None,
                 mask_mode: MaskMode::Ignore,
+                is_speaker: false,
             },
         ];
 
@@ -3739,6 +3749,7 @@ mod tests {
                 bg_rgba: speaker_style.map(|s| s.bg_rgba),
                 bg_gradient: speaker_style.and_then(|s| s.bg_gradient),
                 text_style: speaker_style,
+                is_speaker: true,
             },
             OverlayItem {
                 pos_x: 10,
@@ -3757,6 +3768,7 @@ mod tests {
                 bg_rgba: Some([0, 0, 0, 255]),
                 bg_gradient: None,
                 text_style: None,
+                is_speaker: false,
             },
         ];
 
@@ -3869,6 +3881,7 @@ mod tests {
             bg_patch: None,
             bg_rgba: Some([28, 30, 36, 255]),
             bg_gradient: None,
+            is_speaker: false,
             text_style: Some(waytrans_core::TextBlockStyle {
                 fg_rgb: Some([248, 248, 250]),
                 outline_rgba: Some([0, 0, 0, 220]),
@@ -3937,6 +3950,7 @@ mod tests {
                 bg_patch: None,
                 bg_rgba: Some([34, 42, 58, 255]),
                 bg_gradient: None,
+                is_speaker: true,
                 text_style: Some(waytrans_core::TextBlockStyle {
                     fg_rgb: Some([250, 250, 252]),
                     outline_rgba: Some([0, 0, 0, 200]),
@@ -3964,6 +3978,7 @@ mod tests {
                 bg_patch: None,
                 bg_rgba: Some([20, 24, 34, 255]),
                 bg_gradient: None,
+                is_speaker: false,
                 text_style: Some(waytrans_core::TextBlockStyle {
                     fg_rgb: Some([248, 248, 250]),
                     outline_rgba: Some([0, 0, 0, 200]),
@@ -4045,6 +4060,7 @@ mod tests {
                 bg_rgba: Some([34, 24, 16, 255]),
                 bg_gradient: None,
                 text_style: None,
+                is_speaker: false,
             },
             OverlayItem {
                 bg_patch: None,
@@ -4063,6 +4079,7 @@ mod tests {
                 bg_rgba: Some([34, 24, 16, 255]),
                 bg_gradient: None,
                 text_style: None,
+                is_speaker: false,
             },
         ];
 
@@ -4265,6 +4282,7 @@ mod tests {
                 bg_gradient: None,
                 text_style: None,
                 mask_mode: MaskMode::Ignore,
+                is_speaker: false,
             }],
             Vec::new(),
             (0, 0),
@@ -4576,6 +4594,7 @@ mod tests {
                     busy_background: false,
                 }),
                 mask_mode: MaskMode::OpaqueFill,
+                is_speaker: false,
             }
         };
 
@@ -4674,6 +4693,7 @@ mod tests {
             bg_gradient: None,
             text_style: None,
             mask_mode: MaskMode::InkPatch,
+            is_speaker: false,
         }];
         let (prepared, _) = prepare_draw_items(
             &mut items,
@@ -4726,6 +4746,7 @@ mod tests {
                 busy_background: false,
             }),
             mask_mode: MaskMode::from_role("speaker"),
+            is_speaker: true,
         }];
 
         let (prepared, _) = prepare_draw_items(
@@ -4781,6 +4802,7 @@ mod tests {
             bg_gradient: None,
             text_style: None,
             mask_mode: MaskMode::InkPatch,
+            is_speaker: false,
         }];
 
         let (prepared, _) = prepare_draw_items(

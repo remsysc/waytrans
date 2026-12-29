@@ -279,6 +279,7 @@ pub struct OverlayItem {
     pub bg_gradient: Option<BackgroundGradient>,
     pub text_style: Option<TextBlockStyle>,
     pub mask_mode: MaskMode,
+    pub is_speaker: bool,
 }
 
 pub struct PlacedOverlayBlock<'a> {
@@ -318,6 +319,7 @@ impl OverlayItem {
             bg_gradient: block.bg_gradient,
             text_style: block.text_style.map(|st| st.translated(dx, dy)),
             mask_mode: block.mask_mode,
+            is_speaker: false,
         }
     }
 }

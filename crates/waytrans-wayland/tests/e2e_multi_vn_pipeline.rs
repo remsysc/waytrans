@@ -842,6 +842,7 @@ fn e2e_real_multi_vn_png_fixtures_render_legibly_and_mask_narration_cursor() {
             bg_patch: Some(Arc::new(patch)),
             text_style: sampled_style,
             mask_mode: MaskMode::InkPatch,
+            is_speaker: false,
         }];
         let (prepared, _masks) = prepare_draw_items(
             &mut items,
@@ -946,6 +947,7 @@ fn e2e_p4g_choices_second_selected_fixes_bleed_wrap_and_uncovered_punct() {
             bg_gradient: style.and_then(|s| s.bg_gradient),
             text_style: style,
             mask_mode,
+            is_speaker: false,
         }
     };
 

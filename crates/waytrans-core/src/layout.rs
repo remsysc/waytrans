@@ -1078,6 +1078,7 @@ mod tests {
             bg_gradient: None,
             text_style: None,
             mask_mode: crate::types::MaskMode::InkPatch,
+            is_speaker: false,
         };
 
         // 1. Same-row narrowed pill (actual_w=110, stale max_width=260) next to neighbor at x=240.

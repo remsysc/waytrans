@@ -598,6 +598,7 @@ impl<P: OverlayPresenter> TextPipeSession<P> {
                 bg_gradient: None,
                 text_style: Some(style),
                 mask_mode: MaskMode::OpaqueFill,
+                is_speaker: role_name == "speaker",
             });
             turns.push(TurnRecord {
                 scene_gen: self.scene_gen,
