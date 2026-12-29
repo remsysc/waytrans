@@ -4602,4 +4602,128 @@ mod tests {
             pill2_surf.top
         );
     }
+
+    #[test]
+    fn opaque_fill_tall_non_pill_surface_does_not_inflate_tight_ink_bleed() {
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+        let surf = Rect::from_xywh(100, 400, 900, 240);
+        let src = Rect::from_xywh(140, 440, 180, 28);
+        let mut items = vec![OverlayItem {
+            pos_x: src.left,
+            pos_y: src.top,
+            font_size: 20,
+            max_width: src.width(),
+            est_height: src.height(),
+            actual_w: src.width(),
+            trans: "OK".into(),
+            src_left_mon: src.left,
+            src_w: src.width(),
+            src_top_mon: src.top,
+            src_bottom_mon: src.bottom,
+            mask_mode: MaskMode::OpaqueFill,
+            bg_patch: None,
+            bg_rgba: Some([20, 24, 34, 255]),
+            bg_gradient: None,
+            text_style: Some(waytrans_core::TextBlockStyle {
+                fg_rgb: Some([248, 248, 250]),
+                outline_rgba: None,
+                bg_rgba: [20, 24, 34, 255],
+                bg_gradient: None,
+                busy_background: false,
+                surface_rect: Some(surf),
+                ink_rect: Some(src),
+                centered_in_surface: false,
+            }),
+        }];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        assert!(
+            prepared[0].x >= src.left - 2 && prepared[0].y >= src.top - 2,
+            "tall non-pill surface inflated tight ink bleed to ({}, {}) from source {:?}",
+            prepared[0].x,
+            prepared[0].y,
+            src
+        );
+    }
+
+    #[test]
+    fn opaque_fill_tight_pill_clamps_7px_descender_expansion_instead_of_dropping_to_zero() {
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+        let surf = Rect::from_xywh(680, 320, 280, 46);
+        let src = Rect::from_xywh(700, 325, 170, 37);
+        let ink = Rect::from_xywh(700, 325, 170, 30);
+        let mut items = vec![OverlayItem {
+            pos_x: src.left,
+            pos_y: src.top,
+            font_size: 20,
+            max_width: src.width(),
+            est_height: src.height(),
+            actual_w: src.width(),
+            trans: "Wait".into(),
+            src_left_mon: src.left,
+            src_w: src.width(),
+            src_top_mon: src.top,
+            src_bottom_mon: src.bottom,
+            mask_mode: MaskMode::OpaqueFill,
+            bg_patch: None,
+            bg_rgba: Some([24, 30, 56, 255]),
+            bg_gradient: None,
+            text_style: Some(waytrans_core::TextBlockStyle {
+                fg_rgb: Some([242, 242, 248]),
+                outline_rgba: None,
+                bg_rgba: [24, 30, 56, 255],
+                bg_gradient: None,
+                busy_background: false,
+                surface_rect: Some(surf),
+                ink_rect: Some(ink),
+                centered_in_surface: false,
+            }),
+        }];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        let mut pixmap = Pixmap::new(1280, 720).unwrap();
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            &prepared[0],
+            &appearance,
+        );
+        let data = pixmap.data();
+        let mut exposed = 0usize;
+        for y in src.top..src.bottom {
+            for x in src.left..src.right {
+                let a = data[((y as usize) * 1280 + (x as usize)) * 4 + 3];
+                if a < 250 {
+                    exposed += 1;
+                }
+            }
+        }
+        assert_eq!(
+            exposed, 0,
+            "4px tight cover pad must not collapse 7px descender expansion: {exposed} source pixels left exposed in {:?}",
+            src
+        );
+    }
 }
