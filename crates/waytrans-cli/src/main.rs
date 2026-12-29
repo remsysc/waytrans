@@ -875,7 +875,12 @@ fn format_doctor_ocr_status(
         }
         Err(detail) => {
             let detail = detail.replace(['\n', '\r'], " ");
-            format!("ocr: FAIL ({backend}: {detail})")
+            if let Some(warning) = fallback_warning {
+                let single_line = warning.replace(['\n', '\r'], " ");
+                format!("ocr: FAIL ({backend}: {detail}; {single_line})")
+            } else {
+                format!("ocr: FAIL ({backend}: {detail})")
+            }
         }
     }
 }
