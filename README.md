@@ -1,7 +1,7 @@
 # waytrans
 
-> **Instant in-place screen OCR translator in Rust for Wayland (and cross-platform desktops).**  
-> Snip any foreign text or toggle Live HUD mode while playing Visual Novels / JRPGs, reading manga, or watching Japanese media, and see translations rendered **directly on top of or above the original words**.
+> **Instant in-place screen OCR translator in Rust for Wayland.**  
+> Snip any foreign text or toggle Live HUD mode while playing Visual Novels / JRPGs, reading manga, or watching Japanese media, and see translations rendered **directly in place over the original words**.
 
 ---
 
@@ -9,7 +9,7 @@
 
 `waytrans` is built as a modular Rust Cargo workspace using native Wayland protocols (`zwlr_layer_shell_v1` via `smithay-client-toolkit`, `tiny-skia`, and `cosmic-text`) and pluggable OCR engines (MeikiOCR, ONNX scene-text, and persistent in-memory Tesseract FFI):
 
-1. **In-Memory Capture & Zero-OCR Text Pipe**: Captures the active monitor or selected region via overlay-excluding PipeWire portal (with `grim` fallback) on Wayland—or bypasses OCR completely with `--input clipboard` / `--input stdin` for text hookers and Ren'Py.
+1. **In-Memory Capture & Zero-OCR Text Pipe**: Captures the active window via isolated `ext-copy` (`ext-image-copy-capture-v1`) or overlay-excluding PipeWire portal on Wayland (with `composited` quarantined behind `--allow-composited`), or bypasses OCR completely with `--input clipboard` / `--input stdin` for text hookers and Ren'Py.
 2. **Pre-processing, Tracking & Layout**: Quiet-frame settle gating, dual-polarity contrast enhancement, active overlay masking, smart dialogue/speaker/choice clustering, scene-cut gating, and immediate sticky subtitle eviction on source change.
 3. **Context-Aware Translation**: Supports free Google Translate as well as LLM engines (local Ollama with `keep_alive: -1`, Groq, OpenRouter, or Gemini) backed by a 500-turn session ledger, per-profile `CharacterCard` registry, budget-capped `ContextPack` assembly, first-accepted-wins term locks, rolling summaries, and versioned persistence.
 4. **Click-Through Layer-Shell HUD**: Renders hardware-independent in-place subtitle pills and anchored speaker nameplates directly over the game with empty input shape (`wl_region`) and strict cover-rect ink containment so clicks pass straight through.
@@ -25,9 +25,9 @@
 - **Pluggable OCR Backends (`--ocr-engine`)**: `auto` prefers MeikiOCR, then ONNX, then Tesseract (`jpn+jpn_vert`); or skip OCR entirely with `--input clipboard` / `--input stdin`.
 - **AI & Offline LLM Support**: Plug in local Ollama (kept warm with `keep_alive: -1`) or any OpenAI-compatible / Gemini endpoint, with automatic failover to Google Translate and persistent LRU caching (`~/.cache/waytrans/translations.json`).
 - **Context-Aware Continuity**: Tracks a 500-turn session ledger, per-profile character cards and aliases, speaker-aware cache keys, locked terms with retry enforcement, and 50-turn rolling summaries.
-- **Builtin Game Profiles & Auto-Matching**: Ships builtin profiles (Persona 4 Golden, Steins;Gate, Danganronpa, Ace Attorney), merges `~/.config/waytrans/glossary.json` and `~/.config/waytrans/profiles/<name>.json`, and auto-matches open windows via `hyprctl` (Wayland).
+- **Builtin Game Profiles & Auto-Matching**: Ships builtin profiles (Persona 3 Reload, Persona 4 Golden, Steins;Gate, Danganronpa, Ace Attorney), merges `~/.config/waytrans/glossary.json` and `~/.config/waytrans/profiles/<name>.json`, and auto-matches open windows via Hyprland IPC / `hyprctl`.
 - **System Tray Toggle**: Pause/resume translation or quit directly from your panel tray.
-- **Modular Workspace**: Core OCR/layout/context/translation engine (`waytrans-core`, `waytrans-ocr`) is separated from the Wayland capture/overlay crate (`waytrans-wayland`).
+- **Modular Workspace**: Core OCR/layout/context/translation engine (`waytrans-core`, `waytrans-ocr`) is separated from the Wayland capture/overlay crate (`waytrans-wayland`) and headless playtest runner (`waytrans-shot`).
 
 ---
 
@@ -37,7 +37,8 @@
 crates/
 ├── waytrans-core     # Frame diffing, settle gate, preprocessing, layout, tracking, context ledger, translation & cache
 ├── waytrans-ocr      # Dynamic OCR backend: MeikiOCR, ONNX scene-text, and libtesseract FFI + model downloader
-├── waytrans-wayland  # PipeWire portal & grim/slurp capture, zwlr_layer_shell_v1 + tiny-skia + cosmic-text overlay
+├── waytrans-wayland  # ext-copy & PipeWire portal capture, zwlr_layer_shell_v1 + tiny-skia + cosmic-text overlay
+├── waytrans-shot     # Parallel headless Hyprland playtest runner, virtual pointer/key input, and layer inspection
 └── waytrans-cli      # CLI entrypoint, single-instance live HUD / text-pipe loops, SNI system tray icon
 ```
 
