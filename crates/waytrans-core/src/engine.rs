@@ -1769,4 +1769,54 @@ mod tests {
         assert!(present.is_empty());
         assert_eq!(engine.slots()[0].content.displayed().unwrap().translation, "Original");
     }
+
+    #[test]
+    fn build_classified_never_attaches_npc_speaker_to_choices_or_prompts() {
+        let blocks = vec![
+            observed("真田明彦", (150, 740, 100, 26), BlockRole::Speaker),
+            observed("よし、じゃあ行くか。", (320, 780, 320, 36), BlockRole::Dialogue),
+            observed("考えさせて", (680, 420, 180, 36), BlockRole::Choice),
+            observed("TALK", (150, 770, 80, 20), BlockRole::Prompt),
+        ];
+        let classified = build_classified(&blocks);
+        assert_eq!(classified[0].speaker, None);
+        assert_eq!(classified[1].speaker.as_deref(), Some("真田明彦"));
+        assert_eq!(
+            classified[2].speaker, None,
+            "choice block must never inherit NPC speaker tag"
+        );
+        assert_eq!(
+            classified[3].speaker, None,
+            "prompt block must never inherit NPC speaker tag"
+        );
+    }
+
+    #[test]
+    fn same_observation_does_not_downgrade_existing_speaker_slot_role() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let effects = engine.step(
+            ocr_event(
+                &engine,
+                vec![observed("真田明彦", (158, 740, 86, 24), BlockRole::Speaker)],
+            ),
+            now,
+        );
+        let fence = requests(&effects)[0].fence;
+        complete(&mut engine, fence, "Akihiko Sanada", now);
+        assert_eq!(engine.slots()[0].role, BlockRole::Speaker);
+
+        engine.step(
+            ocr_event(
+                &engine,
+                vec![observed("真田明彦", (158, 740, 86, 24), BlockRole::Dialogue)],
+            ),
+            now + Duration::from_millis(200),
+        );
+        assert_eq!(
+            engine.slots()[0].role,
+            BlockRole::Speaker,
+            "same observation on a speaker nameplate must not downgrade slot.role to Dialogue"
+        );
+    }
 }

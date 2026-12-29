@@ -3679,4 +3679,53 @@ mod tests {
             "unproved speaker block with 2 chars must not fuzzy-hijack to Sanada"
         );
     }
+
+    #[test]
+    fn merge_llm_batch_results_strips_leaked_speaker_name_prefix_from_dialogue() {
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(&["真田明彦".to_string()], 1, 2000);
+        let svc = TranslatorService::new(Engine::OpenAi, None, None, None)
+            .with_profile(Some("persona3".to_string()));
+        let active_glossary = svc.active_glossary();
+        let metas = vec![
+            BlockMeta {
+                index: 0,
+                text: "よし、じゃあ行くか。".to_string(),
+                role: "dialogue",
+                speaker: "真田明彦".to_string(),
+            },
+            BlockMeta {
+                index: 1,
+                text: "真田明彦だ。".to_string(),
+                role: "dialogue",
+                speaker: "真田明彦".to_string(),
+            },
+        ];
+        let mut llm_results = vec![String::new(); 2];
+        svc.merge_llm_batch_results(
+            &metas,
+            vec![
+                "Akihiko Sanada Alright, then let's go.".to_string(),
+                "Akihiko Sanada here.".to_string(),
+            ],
+            &mut llm_results,
+            &[false, false],
+            &[false, false],
+            &active_glossary,
+            "ja",
+            "en",
+            "test-scene",
+            "",
+            Some(&pack),
+            false,
+        );
+        assert_eq!(
+            llm_results[0], "Alright, then let's go.",
+            "leaked speaker name prefix must be stripped when source dialogue does not contain speaker name"
+        );
+        assert_eq!(
+            llm_results[1], "Akihiko Sanada here.",
+            "dialogue that genuinely contains speaker name in Japanese must keep the name"
+        );
+    }
 }

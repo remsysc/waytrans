@@ -4993,4 +4993,95 @@ mod tests {
             "render_item_to_pixmap must paint 0 pixels for empty/whitespace translations; painted {painted}"
         );
     }
+
+    #[test]
+    fn narrow_speaker_nameplate_never_wraps_with_tight_diagonal_surface_or_opaque_fill() {
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+
+        let tight_surf = Rect::from_xywh(152, 736, 66, 44);
+        let speaker_src = Rect::from_xywh(156, 740, 82, 24);
+        let mut items = vec![
+            OverlayItem {
+                pos_x: speaker_src.left,
+                pos_y: speaker_src.top,
+                font_size: 26,
+                max_width: speaker_src.width(),
+                est_height: speaker_src.height(),
+                actual_w: speaker_src.width(),
+                trans: "Akihiko Sanada".to_string(),
+                src_left_mon: speaker_src.left,
+                src_w: speaker_src.width(),
+                src_top_mon: speaker_src.top,
+                src_bottom_mon: speaker_src.bottom,
+                bg_patch: None,
+                bg_rgba: Some([18, 36, 92, 255]),
+                bg_gradient: None,
+                text_style: Some(waytrans_core::TextBlockStyle {
+                    bg_rgba: [18, 36, 92, 255],
+                    bg_gradient: None,
+                    fg_rgb: Some([245, 248, 255]),
+                    outline_rgba: None,
+                    surface_rect: Some(tight_surf),
+                    ink_rect: Some(speaker_src),
+                    centered_in_surface: false,
+                    busy_background: false,
+                }),
+                mask_mode: MaskMode::InkPatch,
+                is_speaker: true,
+            },
+            OverlayItem {
+                pos_x: 500,
+                pos_y: 740,
+                font_size: 24,
+                max_width: 72,
+                est_height: 24,
+                actual_w: 72,
+                trans: "Junpei Iori".to_string(),
+                src_left_mon: 500,
+                src_w: 72,
+                src_top_mon: 740,
+                src_bottom_mon: 764,
+                bg_patch: None,
+                bg_rgba: Some([18, 36, 92, 255]),
+                bg_gradient: None,
+                text_style: Some(waytrans_core::TextBlockStyle {
+                    bg_rgba: [18, 36, 92, 255],
+                    bg_gradient: None,
+                    fg_rgb: Some([245, 248, 255]),
+                    outline_rgba: None,
+                    surface_rect: Some(Rect::from_xywh(496, 736, 74, 44)),
+                    ink_rect: Some(Rect::from_xywh(500, 740, 72, 24)),
+                    centered_in_surface: false,
+                    busy_background: false,
+                }),
+                mask_mode: MaskMode::OpaqueFill,
+                is_speaker: true,
+            },
+        ];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1920,
+            1080,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 2);
+        for p in &prepared {
+            assert!(
+                !p.text.contains('\n'),
+                "speaker nameplate must stay single-line even with tight diagonal surface or OpaqueFill; got {:?}",
+                p.text
+            );
+            assert!(
+                p.h <= 36,
+                "speaker nameplate height {} must stay single-line without colliding into TALK below for {:?}",
+                p.h,
+                p.text
+            );
+        }
+    }
 }
