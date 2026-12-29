@@ -1119,6 +1119,10 @@ pub fn inplace_palette(bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
     OverlayAppearance::default().resolve_inplace_palette(bg_rgba)
 }
 
+fn is_tight_pill_surface(surf: Rect, ref_h: i32) -> bool {
+    surf.height() <= (ref_h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20
+}
+
 pub fn render_item_to_pixmap(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
@@ -1177,8 +1181,7 @@ pub fn render_item_to_pixmap(
     } else {
         let mut is_tight_pill = false;
         let (fx, fy, fw, fh) = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-            is_tight_pill =
-                surf.height() <= (item.h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
+            is_tight_pill = is_tight_pill_surface(surf, item.h);
             if is_tight_pill {
                 let x0 = item.x.max(surf.left + 2);
                 let y0 = item.y.max(surf.top + 1);
@@ -1304,12 +1307,27 @@ pub fn prepare_draw_items(
             let src_bottom = item.src_bottom_mon;
             let (eff_left, eff_top, eff_right, eff_bottom) = match tight_ink {
                 Some(ink) if ink.width() >= 4 && ink.height() >= 4 => {
-                    let expand_edge = |delta: i32| if delta > 0 && delta <= 6 { delta } else { 0 };
+                    let surf = item.text_style.and_then(|s| s.surface_rect);
+                    let tight_pill_surf =
+                        surf.is_some_and(|s| is_tight_pill_surface(s, ink.height().max(src_h)));
+                    let expand_edge = |delta: i32| {
+                        if tight_pill_surf {
+                            if delta > 0 && delta <= 10 {
+                                delta.min(6)
+                            } else {
+                                0
+                            }
+                        } else if delta > 0 && delta <= 6 {
+                            delta
+                        } else {
+                            0
+                        }
+                    };
                     let u_left = ink.left - expand_edge(ink.left - src_left);
                     let u_top = ink.top - expand_edge(ink.top - src_top);
                     let u_right = ink.right + expand_edge(src_right - ink.right);
                     let u_bottom = ink.bottom + expand_edge(src_bottom - ink.bottom);
-                    if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+                    if let Some(surf) = surf {
                         (
                             u_left.max(surf.left + 2).min(ink.left),
                             u_top.max(surf.top + 1).min(ink.top),
@@ -1327,7 +1345,10 @@ pub fn prepare_draw_items(
 
             let pad_x: i32 = 4;
             let pad_y: i32 = 2;
-            let has_tight_surface = item.text_style.and_then(|s| s.surface_rect).is_some();
+            let has_tight_surface = item
+                .text_style
+                .and_then(|s| s.surface_rect)
+                .is_some_and(|surf| is_tight_pill_surface(surf, eff_h.max(src_h)));
             let cover_pad_x = if tight_ink.is_some() {
                 if has_tight_surface {
                     inplace_bleed_x(src_h).max(4)
@@ -1462,8 +1483,7 @@ pub fn prepare_draw_items(
                 cover_bottom = cover_bottom.min((nt - 2).max(cover_top + 16));
             }
             if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-                let is_tight_pill =
-                    surf.height() <= (eff_h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
+                let is_tight_pill = is_tight_pill_surface(surf, eff_h);
                 if is_tight_pill && surf.bottom - 1 > surf.top + 14 {
                     cover_left = cover_left.max(surf.left + 2);
                     cover_right = cover_right.min(surf.right - 2).max(cover_left + 1);
