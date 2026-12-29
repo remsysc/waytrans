@@ -25,6 +25,7 @@ struct ScriptState {
     scan_geom: Option<(i32, i32, u32, u32)>,
     capture_calls: usize,
     ocr_calls: usize,
+    full_frame_ocr_calls: usize,
     capture_errors: u32,
     ocr_errors: u32,
     renders: Vec<Vec<String>>,
@@ -44,6 +45,7 @@ impl ScriptState {
             scan_geom: None,
             capture_calls: 0,
             ocr_calls: 0,
+            full_frame_ocr_calls: 0,
             capture_errors: 0,
             ocr_errors: 0,
             renders: Vec::new(),
@@ -98,11 +100,67 @@ struct ScriptOcr {
     state: Arc<Mutex<ScriptState>>,
 }
 
+fn crop_matches(frame: &Frame, crop: &Frame, ox: u32, oy: u32) -> bool {
+    let row_bytes = crop.width as usize * 3;
+    for row in 0..crop.height as usize {
+        let src = ((oy as usize + row) * frame.width as usize + ox as usize) * 3;
+        let dst = row * row_bytes;
+        if frame.rgb[src..src + row_bytes] != crop.rgb[dst..dst + row_bytes] {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_crop_origin(frame: &Frame, crop: &Frame, lines: &[OcrLine]) -> Option<(u32, u32)> {
+    let max_x = frame.width.checked_sub(crop.width)?;
+    let max_y = frame.height.checked_sub(crop.height)?;
+    let row_bytes = crop.width as usize * 3;
+    if crop.rgb.len() < row_bytes {
+        return None;
+    }
+    let first_row = &crop.rgb[..row_bytes];
+    let mut fallback = None;
+    for oy in 0..=max_y {
+        for ox in 0..=max_x {
+            let base = ((oy as usize) * frame.width as usize + ox as usize) * 3;
+            if frame.rgb.len() < base + row_bytes {
+                continue;
+            }
+            if &frame.rgb[base..base + row_bytes] != first_row {
+                continue;
+            }
+            if !crop_matches(frame, crop, ox, oy) {
+                continue;
+            }
+            let crop_rect = Rect::from_xywh(
+                ox as i32,
+                oy as i32,
+                crop.width as i32,
+                crop.height as i32,
+            );
+            let overlaps_line = lines.iter().any(|line| {
+                line.left < crop_rect.right
+                    && line.right() > crop_rect.left
+                    && line.top < crop_rect.bottom
+                    && line.bottom() > crop_rect.top
+            });
+            if overlaps_line {
+                return Some((ox, oy));
+            }
+            if fallback.is_none() {
+                fallback = Some((ox, oy));
+            }
+        }
+    }
+    fallback
+}
+
 impl OcrEngine for ScriptOcr {
     fn read_lines(
         &self,
-        _frame: &Frame,
-        _mask_rects: &[Rect],
+        frame: &Frame,
+        mask_rects: &[Rect],
         _lang: &str,
         _psm: i32,
         _min_confidence: f32,
@@ -114,7 +172,61 @@ impl OcrEngine for ScriptOcr {
             st.ocr_errors -= 1;
             return Err(WaytransError::Ocr("injected".into()));
         }
-        Ok(st.lines.clone())
+        if frame.width == st.frame.width && frame.height == st.frame.height {
+            st.full_frame_ocr_calls += 1;
+            let lines = st
+                .lines
+                .iter()
+                .filter(|line| {
+                    !mask_rects.iter().any(|m| {
+                        line.left >= m.left
+                            && line.top >= m.top
+                            && line.right() <= m.right
+                            && line.bottom() <= m.bottom
+                    })
+                })
+                .cloned()
+                .collect();
+            return Ok(lines);
+        }
+        let Some((ox, oy)) = find_crop_origin(&st.frame, frame, &st.lines) else {
+            return Ok(Vec::new());
+        };
+        let ox = ox as i32;
+        let oy = oy as i32;
+        let crop_right = ox + frame.width as i32;
+        let crop_bottom = oy + frame.height as i32;
+        let mut out = Vec::new();
+        for line in &st.lines {
+            if line.right() <= ox
+                || line.left >= crop_right
+                || line.bottom() <= oy
+                || line.top >= crop_bottom
+            {
+                continue;
+            }
+            let left = (line.left - ox).max(0);
+            let top = (line.top - oy).max(0);
+            let right = (line.right() - ox).min(frame.width as i32);
+            let bottom = (line.bottom() - oy).min(frame.height as i32);
+            if right <= left || bottom <= top {
+                continue;
+            }
+            if mask_rects.iter().any(|m| {
+                left >= m.left && top >= m.top && right <= m.right && bottom <= m.bottom
+            }) {
+                continue;
+            }
+            out.push(OcrLine {
+                text: line.text.clone(),
+                left,
+                top,
+                width: right - left,
+                height: bottom - top,
+                conf: line.conf,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -1202,6 +1314,127 @@ fn animated_3d_background_outside_static_dialogue_does_not_spin_16ms_or_full_ocr
             .last()
             .is_some_and(|r| r.iter().any(|t| t == "EN:一緒に行こう")),
         "new UI appearing outside static dialogue ROI must still be detected and translated"
+    );
+    session.shutdown();
+}
+
+#[test]
+fn flanking_3d_background_animation_around_static_dialogue_does_not_trigger_full_ocr() {
+    let t0 = Instant::now();
+    let state = Arc::new(Mutex::new(ScriptState::new(800, 600, [30, 30, 40])));
+    let dialogue_rect = Rect::from_xywh(220, 440, 360, 56);
+    {
+        let mut st = state.lock().unwrap();
+        draw_box(&mut st.frame, dialogue_rect, [20, 28, 64], [240, 240, 248]);
+        st.lines = vec![line("もう出発する感じか？", dialogue_rect)];
+        st.frame_seq = Some(1);
+    }
+    let config = LiveSessionConfig::new("ja", "en", 11, Duration::from_millis(150))
+        .with_smart_vn_pipeline(2);
+    let mut session = spawn_script(&state, immediate_worker(), config, t0);
+    let mut now = t0;
+    for _ in 0..40 {
+        let d = session.step_once(now);
+        std::thread::sleep(Duration::from_millis(2));
+        now += d.max(Duration::from_millis(8));
+        if state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "EN:もう出発する感じか？"))
+        {
+            break;
+        }
+    }
+    assert!(state
+        .lock()
+        .unwrap()
+        .renders
+        .last()
+        .is_some_and(|r| r.iter().any(|t| t == "EN:もう出発する感じか？")));
+    {
+        let mut st = state.lock().unwrap();
+        st.capture_calls = 0;
+        st.ocr_calls = 0;
+        st.full_frame_ocr_calls = 0;
+    }
+
+    let left_flank = Rect::from_xywh(20, 420, 120, 90);
+    let right_flank = Rect::from_xywh(660, 420, 120, 90);
+    let sim_start = now;
+    let sim_end = sim_start + Duration::from_millis(2000);
+    let mut tick = 0u8;
+    let mut sub_base_delays = 0usize;
+    while now < sim_end {
+        tick = tick.wrapping_add(1);
+        {
+            let mut st = state.lock().unwrap();
+            let v = if tick % 2 == 0 { 40 } else { 190 };
+            let color = [v, 80, 255 - v];
+            fill_rect(&mut st.frame, left_flank, color);
+            fill_rect(&mut st.frame, right_flank, color);
+            st.frame_seq = st.frame_seq.map(|s| s + 1);
+        }
+        let d = session.step_once(now);
+        if d < Duration::from_millis(150) {
+            sub_base_delays += 1;
+        }
+        now += d;
+    }
+
+    let (capture_calls, ocr_calls, full_frame_ocr_calls) = {
+        let st = state.lock().unwrap();
+        (st.capture_calls, st.ocr_calls, st.full_frame_ocr_calls)
+    };
+    assert_eq!(
+        sub_base_delays, 0,
+        "flanking background animation must not drop polling delay below base_interval (150ms)"
+    );
+    assert!(
+        capture_calls <= 16,
+        "flanking background animation must stay near base_interval cadence; got {capture_calls} captures in 2s"
+    );
+    assert_eq!(
+        full_frame_ocr_calls, 0,
+        "flanking animation dirty rect spanning static dialogue must not trigger full-frame OCR"
+    );
+    assert!(
+        ocr_calls <= 4,
+        "flanking animation must not trigger repeated probes or full OCR; got {ocr_calls} OCR calls in 2s"
+    );
+
+    let choice_rect = Rect::from_xywh(660, 430, 110, 40);
+    {
+        let mut st = state.lock().unwrap();
+        draw_box(&mut st.frame, choice_rect, [240, 240, 245], [20, 20, 24]);
+        st.lines.push(line("一緒に行こう", choice_rect));
+        st.frame_seq = st.frame_seq.map(|s| s + 1);
+    }
+    now += Duration::from_millis(150);
+    session.step_once(now);
+    for _ in 0..20 {
+        now += Duration::from_millis(150);
+        session.step_once(now);
+        std::thread::sleep(Duration::from_millis(2));
+        if state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "EN:一緒に行こう"))
+        {
+            break;
+        }
+    }
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .renders
+            .last()
+            .is_some_and(|r| r.iter().any(|t| t == "EN:一緒に行こう")),
+        "new text in flanking region must still be detected and translated"
     );
     session.shutdown();
 }
