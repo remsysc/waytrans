@@ -3468,11 +3468,51 @@ mod tests {
         );
     }
 
+    fn translate_single_block_with_role(
+        svc: &TranslatorService,
+        pack: &ContextPack,
+        text: &str,
+        role: crate::vn_layout::BlockRole,
+        proved_speaker_slot: bool,
+    ) -> String {
+        let block = DialogueBlock {
+            left: 100,
+            top: 700,
+            right: 360,
+            bottom: 730,
+            combined_text: text.to_string(),
+            lines: Vec::new(),
+            avg_line_height: 30,
+        };
+        let classified = vec![ClassifiedBlock {
+            block: block.clone(),
+            role,
+            speaker: None,
+        }];
+        svc.translate_contextual_blocks_with_context_and_slots(
+            &[block],
+            Some(&classified),
+            Some(pack),
+            1080,
+            "ja",
+            "en",
+            proved_speaker_slot,
+        )
+        .remove(0)
+    }
+
     #[test]
     fn context_pack_speaker_cards_anchor_talk_prompt_names_even_with_ocr_glitch() {
-        let mut store = crate::context::ContextStore::for_profile("unknown_game");
-        store.record_glossary_alias("真田 明彦", "Akihiko Sanada");
-        let pack = store.assemble(&["真田 明彦".to_string(), "真田 明音".to_string()], 1, 2000);
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(
+            &[
+                "真田 明彦".to_string(),
+                "真田 明音".to_string(),
+                "ゆかり".to_string(),
+            ],
+            1,
+            2000,
+        );
 
         let svc = TranslatorService::new(
             Engine::OpenAi,
@@ -3480,33 +3520,142 @@ mod tests {
             Some("offline-model".to_string()),
             None,
         );
-        let prompt_block = DialogueBlock {
-            left: 100,
-            top: 700,
-            right: 260,
-            bottom: 730,
-            combined_text: "真田 明音".to_string(),
-            lines: Vec::new(),
-            avg_line_height: 30,
-        };
-        let classified = vec![ClassifiedBlock {
-            block: prompt_block.clone(),
-            role: crate::vn_layout::BlockRole::Prompt,
-            speaker: None,
-        }];
-        let out = svc.translate_contextual_blocks_with_context_and_slots(
-            &[prompt_block],
-            Some(&classified),
-            Some(&pack),
-            1080,
-            "ja",
-            "en",
+        let speaker_out = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真田 明音",
+            crate::vn_layout::BlockRole::Speaker,
             false,
         );
         assert_eq!(
-            out,
-            vec!["Akihiko Sanada".to_string()],
-            "known character card from ContextPack must anchor TALK prompt name even with 1-char OCR misread and offline endpoint"
+            speaker_out, "Akihiko Sanada",
+            "known character card from ContextPack must anchor speaker block even with 1-char OCR misread and offline endpoint"
+        );
+        let prompt_out = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真田 明彦",
+            crate::vn_layout::BlockRole::Prompt,
+            false,
+        );
+        assert_eq!(
+            prompt_out, "Akihiko Sanada",
+            "known character card from ContextPack must anchor exact TALK prompt name"
+        );
+        let fuzzy_prompt_out = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "ゆかり？",
+            crate::vn_layout::BlockRole::Prompt,
+            false,
+        );
+        assert_ne!(
+            fuzzy_prompt_out, "Yukari",
+            "prompt block ゆかり？ must not fuzzy-hijack to Yukari speaker card"
+        );
+    }
+
+    #[test]
+    fn short_dialogue_blocks_never_fuzzy_hijack_speaker_cards() {
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(&["真田".to_string(), "ゆかり".to_string()], 1, 2000);
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some("http://127.0.0.1:1/v1".to_string()),
+            Some("offline-model".to_string()),
+            None,
+        );
+        let truth = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真実",
+            crate::vn_layout::BlockRole::Dialogue,
+            false,
+        );
+        assert_ne!(
+            truth, "Sanada",
+            "short dialogue 真実 must not be hijacked to Sanada speaker card"
+        );
+        let yukari = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "ゆかり？",
+            crate::vn_layout::BlockRole::Dialogue,
+            false,
+        );
+        assert_ne!(
+            yukari, "Yukari",
+            "short dialogue ゆかり？ must not be hijacked to Yukari speaker card"
+        );
+    }
+
+    #[test]
+    fn prompt_blocks_require_exact_speaker_card_match() {
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(
+            &["真田 明彦".to_string(), "ゆかり".to_string()],
+            1,
+            2000,
+        );
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some("http://127.0.0.1:1/v1".to_string()),
+            Some("offline-model".to_string()),
+            None,
+        );
+        let exact = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真田 明彦",
+            crate::vn_layout::BlockRole::Prompt,
+            false,
+        );
+        assert_eq!(exact, "Akihiko Sanada");
+        let fuzzy = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "ゆかり？",
+            crate::vn_layout::BlockRole::Prompt,
+            false,
+        );
+        assert_ne!(fuzzy, "Yukari");
+    }
+
+    #[test]
+    fn speaker_blocks_allow_fuzzy_card_match_only_with_enough_characters() {
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(
+            &["真田".to_string(), "真田 明彦".to_string()],
+            1,
+            2000,
+        );
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some("http://127.0.0.1:1/v1".to_string()),
+            Some("offline-model".to_string()),
+            None,
+        );
+        let ocr_glitch = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真田 明音",
+            crate::vn_layout::BlockRole::Speaker,
+            false,
+        );
+        assert_eq!(
+            ocr_glitch, "Akihiko Sanada",
+            "unproved speaker block with 4 chars and 1-char OCR misread must anchor to Akihiko Sanada"
+        );
+        let short_speaker = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真実",
+            crate::vn_layout::BlockRole::Speaker,
+            false,
+        );
+        assert_ne!(
+            short_speaker, "Sanada",
+            "unproved speaker block with 2 chars must not fuzzy-hijack to Sanada"
         );
     }
 }

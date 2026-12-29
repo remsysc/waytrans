@@ -1605,3 +1605,51 @@ pub fn placement_for_block(
         scan_offset,
     )
 }
+
+#[cfg(test)]
+mod present_speakers_tests {
+    use super::*;
+
+    #[test]
+    fn present_speakers_include_speaker_and_short_prompt_but_not_dialogue() {
+        let block = |text: &str| DialogueBlock {
+            lines: Vec::new(),
+            left: 0,
+            top: 0,
+            right: 120,
+            bottom: 30,
+            combined_text: text.to_string(),
+            avg_line_height: 30,
+        };
+        let classified = vec![
+            ClassifiedBlock {
+                block: block("真田 明彦"),
+                role: BlockRole::Speaker,
+                speaker: None,
+            },
+            ClassifiedBlock {
+                block: block("ゆかり？"),
+                role: BlockRole::Prompt,
+                speaker: None,
+            },
+            ClassifiedBlock {
+                block: block("真実"),
+                role: BlockRole::Dialogue,
+                speaker: None,
+            },
+            ClassifiedBlock {
+                block: block("ゆかり"),
+                role: BlockRole::Dialogue,
+                speaker: Some("岳羽ゆかり".to_string()),
+            },
+        ];
+        assert_eq!(
+            present_speakers_from_classified(&classified),
+            vec![
+                "真田 明彦".to_string(),
+                "ゆかり？".to_string(),
+                "岳羽ゆかり".to_string()
+            ]
+        );
+    }
+}

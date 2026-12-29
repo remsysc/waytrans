@@ -4653,6 +4653,47 @@ mod tests {
     }
 
     #[test]
+    fn short_dialogue_item_is_not_shrunk_as_a_nameplate() {
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+        let src = Rect::from_xywh(300, 820, 150, 30);
+        let mut items = vec![OverlayItem {
+            pos_x: src.left,
+            pos_y: src.top,
+            font_size: 26,
+            max_width: src.width(),
+            est_height: src.height(),
+            actual_w: src.width(),
+            trans: "Where are you going now?".to_string(),
+            src_left_mon: src.left,
+            src_w: src.width(),
+            src_top_mon: src.top,
+            src_bottom_mon: src.bottom,
+            bg_patch: None,
+            bg_rgba: Some([18, 28, 62, 255]),
+            bg_gradient: None,
+            text_style: None,
+            mask_mode: MaskMode::InkPatch,
+        }];
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1920,
+            1080,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        assert!(
+            prepared[0].font_size >= 22.0,
+            "short dialogue must not shrink like a speaker nameplate; got font_size {} for {:?}",
+            prepared[0].font_size,
+            prepared[0].text
+        );
+    }
+
+    #[test]
     fn narrow_speaker_nameplate_scales_single_line_without_wrapping_into_talk_label() {
         let mut font_system = FontSystem::new();
         let appearance = OverlayAppearance::default();
