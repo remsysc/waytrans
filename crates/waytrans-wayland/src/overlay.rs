@@ -1119,6 +1119,10 @@ pub fn inplace_palette(bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
     OverlayAppearance::default().resolve_inplace_palette(bg_rgba)
 }
 
+fn is_tight_pill_surface(surf: Rect, ref_h: i32) -> bool {
+    surf.height() <= (ref_h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20
+}
+
 pub fn render_item_to_pixmap(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
@@ -1177,8 +1181,7 @@ pub fn render_item_to_pixmap(
     } else {
         let mut is_tight_pill = false;
         let (fx, fy, fw, fh) = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-            is_tight_pill =
-                surf.height() <= (item.h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
+            is_tight_pill = is_tight_pill_surface(surf, item.h);
             if is_tight_pill {
                 let x0 = item.x.max(surf.left + 2);
                 let y0 = item.y.max(surf.top + 1);
@@ -1310,12 +1313,27 @@ pub fn prepare_draw_items(
             let src_bottom = item.src_bottom_mon;
             let (eff_left, eff_top, eff_right, eff_bottom) = match tight_ink {
                 Some(ink) if ink.width() >= 4 && ink.height() >= 4 => {
-                    let expand_edge = |delta: i32| if delta > 0 && delta <= 6 { delta } else { 0 };
+                    let surf = item.text_style.and_then(|s| s.surface_rect);
+                    let tight_pill_surf =
+                        surf.is_some_and(|s| is_tight_pill_surface(s, ink.height().max(src_h)));
+                    let expand_edge = |delta: i32| {
+                        if tight_pill_surf {
+                            if delta > 0 && delta <= 10 {
+                                delta.min(6)
+                            } else {
+                                0
+                            }
+                        } else if delta > 0 && delta <= 6 {
+                            delta
+                        } else {
+                            0
+                        }
+                    };
                     let u_left = ink.left - expand_edge(ink.left - src_left);
                     let u_top = ink.top - expand_edge(ink.top - src_top);
                     let u_right = ink.right + expand_edge(src_right - ink.right);
                     let u_bottom = ink.bottom + expand_edge(src_bottom - ink.bottom);
-                    if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+                    if let Some(surf) = surf {
                         (
                             u_left.max(surf.left + 2).min(ink.left),
                             u_top.max(surf.top + 1).min(ink.top),
@@ -1333,7 +1351,10 @@ pub fn prepare_draw_items(
 
             let pad_x: i32 = 4;
             let pad_y: i32 = 2;
-            let has_tight_surface = item.text_style.and_then(|s| s.surface_rect).is_some();
+            let has_tight_surface = item
+                .text_style
+                .and_then(|s| s.surface_rect)
+                .is_some_and(|surf| is_tight_pill_surface(surf, eff_h.max(src_h)));
             let cover_pad_x = if tight_ink.is_some() {
                 if has_tight_surface {
                     inplace_bleed_x(src_h).max(4)
@@ -1468,8 +1489,7 @@ pub fn prepare_draw_items(
                 cover_bottom = cover_bottom.min((nt - 2).max(cover_top + 16));
             }
             if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-                let is_tight_pill =
-                    surf.height() <= (eff_h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20;
+                let is_tight_pill = is_tight_pill_surface(surf, eff_h);
                 if is_tight_pill && surf.bottom - 1 > surf.top + 14 {
                     cover_left = cover_left.max(surf.left + 2);
                     cover_right = cover_right.min(surf.right - 2).max(cover_left + 1);
@@ -4668,6 +4688,132 @@ mod tests {
             "choice pill 1 cover bottom {} must not overlap choice pill 2 top {}",
             prepared[0].y + prepared[0].h,
             pill2_surf.top
+        );
+    }
+
+    #[test]
+    fn opaque_fill_tall_non_pill_surface_does_not_inflate_tight_ink_bleed() {
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+        let surf = Rect::from_xywh(100, 400, 900, 240);
+        let src = Rect::from_xywh(140, 440, 180, 28);
+        let mut items = vec![OverlayItem {
+            pos_x: src.left,
+            pos_y: src.top,
+            font_size: 20,
+            max_width: src.width(),
+            est_height: src.height(),
+            actual_w: src.width(),
+            trans: "OK".into(),
+            src_left_mon: src.left,
+            src_w: src.width(),
+            src_top_mon: src.top,
+            src_bottom_mon: src.bottom,
+            mask_mode: MaskMode::OpaqueFill,
+            bg_patch: None,
+            bg_rgba: Some([20, 24, 34, 255]),
+            bg_gradient: None,
+            text_style: Some(waytrans_core::TextBlockStyle {
+                fg_rgb: Some([248, 248, 250]),
+                outline_rgba: None,
+                bg_rgba: [20, 24, 34, 255],
+                bg_gradient: None,
+                busy_background: false,
+                surface_rect: Some(surf),
+                ink_rect: Some(src),
+                centered_in_surface: false,
+            }),
+            is_speaker: false,
+        }];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        assert!(
+            prepared[0].x >= src.left - 2 && prepared[0].y >= src.top - 2,
+            "tall non-pill surface inflated tight ink bleed to ({}, {}) from source {:?}",
+            prepared[0].x,
+            prepared[0].y,
+            src
+        );
+    }
+
+    #[test]
+    fn opaque_fill_tight_pill_clamps_7px_descender_expansion_instead_of_dropping_to_zero() {
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+        let surf = Rect::from_xywh(680, 320, 280, 46);
+        let src = Rect::from_xywh(700, 325, 170, 37);
+        let ink = Rect::from_xywh(700, 325, 170, 30);
+        let mut items = vec![OverlayItem {
+            pos_x: src.left,
+            pos_y: src.top,
+            font_size: 20,
+            max_width: src.width(),
+            est_height: src.height(),
+            actual_w: src.width(),
+            trans: "Wait".into(),
+            src_left_mon: src.left,
+            src_w: src.width(),
+            src_top_mon: src.top,
+            src_bottom_mon: src.bottom,
+            mask_mode: MaskMode::OpaqueFill,
+            bg_patch: None,
+            bg_rgba: Some([24, 30, 56, 255]),
+            bg_gradient: None,
+            text_style: Some(waytrans_core::TextBlockStyle {
+                fg_rgb: Some([242, 242, 248]),
+                outline_rgba: None,
+                bg_rgba: [24, 30, 56, 255],
+                bg_gradient: None,
+                busy_background: false,
+                surface_rect: Some(surf),
+                ink_rect: Some(ink),
+                centered_in_surface: false,
+            }),
+            is_speaker: false,
+        }];
+
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        let mut pixmap = Pixmap::new(1280, 720).unwrap();
+        render_item_to_pixmap(
+            &mut pixmap,
+            &mut font_system,
+            &mut swash_cache,
+            &prepared[0],
+            &appearance,
+        );
+        let data = pixmap.data();
+        let mut exposed = 0usize;
+        for y in src.top..src.bottom {
+            for x in src.left..src.right {
+                let a = data[((y as usize) * 1280 + (x as usize)) * 4 + 3];
+                if a < 250 {
+                    exposed += 1;
+                }
+            }
+        }
+        assert_eq!(
+            exposed, 0,
+            "4px tight cover pad must not collapse 7px descender expansion: {exposed} source pixels left exposed in {:?}",
+            src
         );
     }
 
