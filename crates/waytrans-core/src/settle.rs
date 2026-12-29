@@ -5,7 +5,7 @@ use crate::types::Rect;
 pub enum SettleDecision {
     Idle,
     Mutating { dirty_rect: Rect },
-    RunOcr { dirty_rect: Rect },
+    RunOcr { dirty_rect: Rect, forced: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,21 +59,47 @@ impl PixelSettleGate {
     }
 
     pub fn observe(&mut self, sig: Vec<u8>, frame_w: u32, frame_h: u32) -> SettleDecision {
+        self.observe_in_rois(sig, frame_w, frame_h, &[])
+    }
+
+    pub fn observe_in_rois(
+        &mut self,
+        sig: Vec<u8>,
+        frame_w: u32,
+        frame_h: u32,
+        rois: &[Rect],
+    ) -> SettleDecision {
         let Some(prev) = &self.last_sig else {
             self.last_sig = Some(sig);
             let full = Rect::from_xywh(0, 0, frame_w as i32, frame_h as i32);
-            return SettleDecision::RunOcr { dirty_rect: full };
+            return SettleDecision::RunOcr {
+                dirty_rect: full,
+                forced: false,
+            };
         };
 
-        let dirty = compute_dirty_rect(
-            prev,
-            &sig,
-            frame_w,
-            frame_h,
-            self.cell_delta,
-            self.min_changed_cells,
-            self.pad_px,
-        );
+        let dirty = if rois.is_empty() {
+            compute_dirty_rect(
+                prev,
+                &sig,
+                frame_w,
+                frame_h,
+                self.cell_delta,
+                self.min_changed_cells,
+                self.pad_px,
+            )
+        } else {
+            compute_dirty_rect_in_rois(
+                prev,
+                &sig,
+                frame_w,
+                frame_h,
+                rois,
+                self.cell_delta,
+                self.min_changed_cells,
+                self.pad_px,
+            )
+        };
         self.last_sig = Some(sig);
 
         match (self.state, dirty) {
@@ -88,7 +114,10 @@ impl PixelSettleGate {
                 };
                 if mutating_frames >= self.max_mutating_frames {
                     self.state = GateState::Idle;
-                    SettleDecision::RunOcr { dirty_rect: merged }
+                    SettleDecision::RunOcr {
+                        dirty_rect: merged,
+                        forced: true,
+                    }
                 } else {
                     self.state = GateState::Mutating {
                         mutating_frames,
@@ -109,7 +138,10 @@ impl PixelSettleGate {
                 let next_quiet = quiet_frames + 1;
                 if next_quiet >= self.required_quiet_frames {
                     self.state = GateState::Idle;
-                    SettleDecision::RunOcr { dirty_rect }
+                    SettleDecision::RunOcr {
+                        dirty_rect,
+                        forced: false,
+                    }
                 } else {
                     self.state = GateState::Mutating {
                         mutating_frames,
@@ -186,11 +218,101 @@ pub fn compute_dirty_rect(
     min_changed_cells: usize,
     pad_px: i32,
 ) -> Option<Rect> {
+    compute_dirty_rect_filtered(
+        prev,
+        curr,
+        frame_w,
+        frame_h,
+        cell_delta,
+        min_changed_cells,
+        pad_px,
+        |_, _| true,
+    )
+}
+
+pub fn compute_dirty_rect_in_rois(
+    prev: &[u8],
+    curr: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    rois: &[Rect],
+    cell_delta: u8,
+    min_changed_cells: usize,
+    pad_px: i32,
+) -> Option<Rect> {
+    if rois.is_empty() {
+        return compute_dirty_rect(
+            prev,
+            curr,
+            frame_w,
+            frame_h,
+            cell_delta,
+            min_changed_cells,
+            pad_px,
+        );
+    }
+    compute_dirty_rect_filtered(
+        prev,
+        curr,
+        frame_w,
+        frame_h,
+        cell_delta,
+        min_changed_cells,
+        pad_px,
+        |fx, fy| {
+            rois.iter()
+                .any(|r| fx >= r.left && fx < r.right && fy >= r.top && fy < r.bottom)
+        },
+    )
+}
+
+pub fn compute_dirty_rect_excluding(
+    prev: &[u8],
+    curr: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    exclude: &[Rect],
+    cell_delta: u8,
+    min_changed_cells: usize,
+    pad_px: i32,
+) -> Option<Rect> {
+    compute_dirty_rect_filtered(
+        prev,
+        curr,
+        frame_w,
+        frame_h,
+        cell_delta,
+        min_changed_cells,
+        pad_px,
+        |fx, fy| {
+            !exclude
+                .iter()
+                .any(|r| fx >= r.left && fx < r.right && fy >= r.top && fy < r.bottom)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_dirty_rect_filtered<F>(
+    prev: &[u8],
+    curr: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    cell_delta: u8,
+    min_changed_cells: usize,
+    pad_px: i32,
+    include_cell: F,
+) -> Option<Rect>
+where
+    F: Fn(i32, i32) -> bool,
+{
     let expected = (SIGNATURE_W * SIGNATURE_H) as usize;
     if prev.len() != expected || curr.len() != expected || frame_w == 0 || frame_h == 0 {
         return None;
     }
 
+    let sx = frame_w as f64 / SIGNATURE_W as f64;
+    let sy = frame_h as f64 / SIGNATURE_H as f64;
     let mut min_cx = SIGNATURE_W;
     let mut min_cy = SIGNATURE_H;
     let mut max_cx = 0u32;
@@ -198,8 +320,13 @@ pub fn compute_dirty_rect(
     let mut changed = 0usize;
 
     for cy in 0..SIGNATURE_H {
+        let fy = ((cy as f64 + 0.5) * sy).floor() as i32;
         let row = (cy * SIGNATURE_W) as usize;
         for cx in 0..SIGNATURE_W {
+            let fx = ((cx as f64 + 0.5) * sx).floor() as i32;
+            if !include_cell(fx, fy) {
+                continue;
+            }
             let i = row + cx as usize;
             if prev[i].abs_diff(curr[i]) >= cell_delta {
                 changed += 1;
@@ -215,12 +342,12 @@ pub fn compute_dirty_rect(
         return None;
     }
 
-    let sx = frame_w as f32 / SIGNATURE_W as f32;
-    let sy = frame_h as f32 / SIGNATURE_H as f32;
-    let left = ((min_cx as f32 * sx).floor() as i32 - pad_px).max(0);
-    let top = ((min_cy as f32 * sy).floor() as i32 - pad_px).max(0);
-    let right = (((max_cx + 1) as f32 * sx).ceil() as i32 + pad_px).min(frame_w as i32);
-    let bottom = (((max_cy + 1) as f32 * sy).ceil() as i32 + pad_px).min(frame_h as i32);
+    let sx_f32 = frame_w as f32 / SIGNATURE_W as f32;
+    let sy_f32 = frame_h as f32 / SIGNATURE_H as f32;
+    let left = ((min_cx as f32 * sx_f32).floor() as i32 - pad_px).max(0);
+    let top = ((min_cy as f32 * sy_f32).floor() as i32 - pad_px).max(0);
+    let right = (((max_cx + 1) as f32 * sx_f32).ceil() as i32 + pad_px).min(frame_w as i32);
+    let bottom = (((max_cy + 1) as f32 * sy_f32).ceil() as i32 + pad_px).min(frame_h as i32);
 
     Some(Rect {
         left,
@@ -230,7 +357,7 @@ pub fn compute_dirty_rect(
     })
 }
 
-fn union_rect(a: Rect, b: Rect) -> Rect {
+pub fn union_rect(a: Rect, b: Rect) -> Rect {
     Rect {
         left: a.left.min(b.left),
         top: a.top.min(b.top),

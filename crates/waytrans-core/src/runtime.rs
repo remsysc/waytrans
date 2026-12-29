@@ -22,7 +22,10 @@ use crate::ocr::read_blocks_from_frame;
 use crate::scene::{
     Epoch, Fence, ObservedBlock, PresentationStyle, SlotContent, SlotId,
 };
-use crate::settle::{has_change_outside_rects, PixelSettleGate, SettleDecision};
+use crate::settle::{
+    compute_dirty_rect_excluding, has_change_outside_rects, union_rect, PixelSettleGate,
+    SettleDecision,
+};
 use crate::trace::{TraceEventKind, TraceLogger};
 use crate::types::{
     boxes_overlap, BackgroundPatch, DialogueBlock, Frame, MaskMode, OcclusionMode, OcrEngine,
@@ -621,6 +624,10 @@ pub struct LiveSession<C, O, P> {
     last_frame_sig: Option<Vec<u8>>,
     last_frame_seq: Option<u64>,
     last_scan_at: Option<Instant>,
+    next_capture_at: Option<Instant>,
+    last_background_probe_at: Option<Instant>,
+    pending_outside_dirty: Option<Rect>,
+    empty_forced_ocr_streak: u32,
     settle_gate: PixelSettleGate,
     capture_lost: bool,
     consecutive_capture_errors: u32,
@@ -708,6 +715,10 @@ where
             last_frame_sig: None,
             last_frame_seq: None,
             last_scan_at: None,
+            next_capture_at: None,
+            last_background_probe_at: None,
+            pending_outside_dirty: None,
+            empty_forced_ocr_streak: 0,
             settle_gate,
             capture_lost: false,
             consecutive_capture_errors: 0,
@@ -775,9 +786,113 @@ where
         self.last_frame_sig = None;
         self.last_frame_seq = None;
         self.last_scan_at = None;
+        self.next_capture_at = None;
+        self.last_background_probe_at = None;
+        self.pending_outside_dirty = None;
+        self.empty_forced_ocr_streak = 0;
         self.settle_gate.reset();
         self.absence_followups = 0;
         self.last_slot_patches.clear();
+    }
+
+    fn has_pending_translations(&self) -> bool {
+        self.engine
+            .slots()
+            .iter()
+            .any(|slot| slot.content.pending().is_some())
+    }
+
+    fn capture_interval(&self) -> Duration {
+        if self.config.pixel_settle_frames > 0
+            && self.settle_gate.is_mutating()
+            && self.empty_forced_ocr_streak == 0
+        {
+            return self
+                .config
+                .base_interval
+                .min(Duration::from_millis(16));
+        }
+        self.config.base_interval
+    }
+
+    fn active_text_rois(&self, frame_w: u32, frame_h: u32) -> Vec<Rect> {
+        let mut rois = Vec::with_capacity(self.engine.slots().len());
+        let fw = frame_w as i32;
+        let fh = frame_h as i32;
+        for slot in self.engine.slots() {
+            let left = (slot.rect.left - 32).max(0);
+            let top = (slot.rect.top - 24).max(0);
+            let right = (slot.rect.right + 32).min(fw);
+            let bottom = (slot.rect.bottom + 24).min(fh);
+            if right > left && bottom > top {
+                rois.push(Rect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                });
+            }
+        }
+        rois
+    }
+
+    fn probe_dirty_rect_has_text(
+        &self,
+        frame: &Frame,
+        ocr_masks: &[Rect],
+        active_rois: &[Rect],
+        dirty: Rect,
+    ) -> bool {
+        let Some(crop) = crop_frame(frame, dirty) else {
+            return false;
+        };
+        let mut shifted_masks = Vec::new();
+        for mask in ocr_masks.iter().chain(active_rois.iter()) {
+            let left = (mask.left - dirty.left).max(0);
+            let top = (mask.top - dirty.top).max(0);
+            let right = (mask.right - dirty.left).min(crop.width as i32);
+            let bottom = (mask.bottom - dirty.top).min(crop.height as i32);
+            if right > left && bottom > top {
+                shifted_masks.push(Rect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                });
+            }
+        }
+        let lines = match self.ocr.read_lines(
+            &crop,
+            &shifted_masks,
+            &self.config.source_lang,
+            self.config.psm,
+            self.config.min_confidence,
+            self.config.min_line_confidence,
+        ) {
+            Ok(lines) => lines,
+            Err(_) => return false,
+        };
+        let cw = crop.width as i32;
+        let ch = crop.height as i32;
+        lines.iter().any(|line| {
+            if line.text.trim().is_empty()
+                || line.left < 0
+                || line.top < 0
+                || line.left >= cw
+                || line.top >= ch
+            {
+                return false;
+            }
+            let frame_line = Rect::from_xywh(
+                dirty.left + line.left,
+                dirty.top + line.top,
+                line.width.max(1),
+                line.height.max(1),
+            );
+            !active_rois
+                .iter()
+                .any(|roi| boxes_overlap(frame_line, *roi, 0))
+        })
     }
 
     pub fn step_once(&mut self, now: Instant) -> Duration {
@@ -815,8 +930,17 @@ where
         self.sync_geometry(now);
         self.sync_occlusion(now);
 
+        if self.has_pending_translations()
+            && self.next_capture_at.is_some_and(|due| now < due)
+        {
+            let effects = self.step_engine(EngineEvent::Tick, now);
+            self.apply_effects(effects);
+            return self.next_delay(now);
+        }
+
         if !self.capture_lost
             && !self.engine.has_pending_absence_confirmation()
+            && self.pending_outside_dirty.is_none()
             && !(self.config.pixel_settle_frames > 0 && self.settle_gate.is_mutating())
         {
             if let (Some(current_seq), Some(last_seq)) =
@@ -825,7 +949,8 @@ where
                 if current_seq == last_seq {
                     let effects = self.step_engine(EngineEvent::Tick, now);
                     self.apply_effects(effects);
-                    return self.next_delay();
+                    self.next_capture_at = Some(now + self.capture_interval());
+                    return self.next_delay(now);
                 }
             }
         }
@@ -842,7 +967,7 @@ where
                     self.consecutive_capture_errors.saturating_add(1);
                 let effects = self.step_engine(EngineEvent::Tick, now);
                 self.apply_effects(effects);
-                return self.next_delay();
+                return self.next_delay(now);
             }
         };
 
@@ -854,24 +979,115 @@ where
             && self.is_style_only_bypass(&frame, &img_sig);
         let mut scan_now = false;
         let mut scan_due_to_absence = false;
+        let mut forced_settle_scan = false;
         if style_bypass {
             scan_now = true;
+            self.empty_forced_ocr_streak = 0;
         } else if self.config.pixel_settle_frames > 0 {
-            match self
-                .settle_gate
-                .observe(img_sig.clone(), frame.width, frame.height)
-            {
-                SettleDecision::RunOcr { .. } => {
-                    scan_now = true;
+            let active_rois = self.active_text_rois(frame.width, frame.height);
+            let prev_frame_sig = self.last_frame_sig.clone();
+            match self.settle_gate.observe_in_rois(
+                img_sig.clone(),
+                frame.width,
+                frame.height,
+                &active_rois,
+            ) {
+                SettleDecision::RunOcr { dirty_rect, forced } => {
+                    forced_settle_scan = forced;
+                    if active_rois.is_empty() && forced && is_localized_dirty_rect(dirty_rect, &frame) {
+                        if self.probe_dirty_rect_has_text(&frame, &masks, &active_rois, dirty_rect) {
+                            scan_now = true;
+                            self.empty_forced_ocr_streak = 0;
+                        } else {
+                            self.empty_forced_ocr_streak =
+                                self.empty_forced_ocr_streak.saturating_add(1);
+                            self.last_frame_sig = Some(img_sig.clone());
+                            self.last_frame_seq = frame_seq;
+                            self.settle_gate.sync_idle(img_sig.clone());
+                        }
+                    } else {
+                        scan_now = true;
+                    }
                 }
                 SettleDecision::Mutating { .. } => {
                     self.last_frame_sig = Some(img_sig.clone());
                 }
                 SettleDecision::Idle => {
-                    self.last_frame_sig = Some(img_sig.clone());
-                    if self.absence_scan_due(now) {
-                        scan_now = true;
-                        scan_due_to_absence = true;
+                    if !active_rois.is_empty() {
+                        if self.absence_scan_due(now) {
+                            self.last_frame_sig = Some(img_sig.clone());
+                            scan_now = true;
+                            scan_due_to_absence = true;
+                        } else {
+                            let outside_dirty = prev_frame_sig.as_deref().and_then(|prev| {
+                                compute_dirty_rect_excluding(
+                                    prev,
+                                    &img_sig,
+                                    frame.width,
+                                    frame.height,
+                                    &active_rois,
+                                    12,
+                                    8,
+                                    24,
+                                )
+                            });
+                            self.last_frame_sig = Some(img_sig.clone());
+                            if let Some(bg_dirty) = outside_dirty {
+                                self.pending_outside_dirty = Some(match self.pending_outside_dirty {
+                                    Some(existing) => union_rect(existing, bg_dirty),
+                                    None => bg_dirty,
+                                });
+                                let probe_interval = (self.config.base_interval * 4)
+                                    .max(Duration::from_millis(600));
+                                let last_probe = self.last_background_probe_at.or(self.last_scan_at);
+                                let probe_due = last_probe.map_or(true, |t| {
+                                    now.checked_duration_since(t)
+                                        .unwrap_or(Duration::ZERO)
+                                        >= probe_interval
+                                });
+                                if probe_due {
+                                    let probe_rect =
+                                        self.pending_outside_dirty.take().unwrap_or(bg_dirty);
+                                    self.last_background_probe_at = Some(now);
+                                    if is_localized_dirty_rect(probe_rect, &frame) {
+                                        if self
+                                            .probe_dirty_rect_has_text(&frame, &masks, &active_rois, probe_rect)
+                                        {
+                                            scan_now = true;
+                                        } else {
+                                            self.last_frame_seq = frame_seq;
+                                        }
+                                    } else {
+                                        scan_now = true;
+                                    }
+                                } else {
+                                    self.last_frame_seq = frame_seq;
+                                }
+                            } else if let Some(settled_rect) = self.pending_outside_dirty.take() {
+                                self.last_background_probe_at = Some(now);
+                                if is_localized_dirty_rect(settled_rect, &frame) {
+                                    if self.probe_dirty_rect_has_text(
+                                        &frame,
+                                        &masks,
+                                        &active_rois,
+                                        settled_rect,
+                                    ) {
+                                        scan_now = true;
+                                    } else {
+                                        self.last_frame_seq = frame_seq;
+                                    }
+                                } else {
+                                    scan_now = true;
+                                }
+                            }
+                        }
+                    } else {
+                        self.empty_forced_ocr_streak = 0;
+                        self.last_frame_sig = Some(img_sig.clone());
+                        if self.absence_scan_due(now) {
+                            scan_now = true;
+                            scan_due_to_absence = true;
+                        }
                     }
                 }
             }
@@ -895,6 +1111,12 @@ where
                 self.absence_followups = 0;
             }
             if self.scan_frame(&frame, &masks, &img_sig, frame_seq, now) {
+                if forced_settle_scan && self.engine.slots().is_empty() {
+                    self.empty_forced_ocr_streak =
+                        self.empty_forced_ocr_streak.saturating_add(1);
+                } else {
+                    self.empty_forced_ocr_streak = 0;
+                }
                 if !self.engine.has_pending_absence_confirmation() {
                     self.absence_followups = 0;
                 }
@@ -906,7 +1128,8 @@ where
             let effects = self.step_engine(EngineEvent::Tick, now);
             self.apply_effects(effects);
         }
-        self.next_delay()
+        self.next_capture_at = Some(now + self.capture_interval());
+        self.next_delay(now)
     }
 
     fn absence_scan_due(&self, now: Instant) -> bool {
@@ -1014,6 +1237,7 @@ where
         self.last_frame_sig = Some(img_sig.to_vec());
         self.last_frame_seq = frame_seq;
         self.last_scan_at = Some(now);
+        self.pending_outside_dirty = None;
         self.settle_gate.sync_idle(img_sig.to_vec());
         self.snapshot_slot_patches(frame);
         true
@@ -1469,7 +1693,7 @@ where
         Ok(observed)
     }
 
-    fn next_delay(&self) -> Duration {
+    fn next_delay(&self, now: Instant) -> Duration {
         if self.capture_lost {
             return Duration::from_millis(250);
         }
@@ -1484,30 +1708,60 @@ where
                 .min(500);
             return Duration::from_millis(delay_ms);
         }
-        let pending = self
-            .engine
-            .slots()
-            .iter()
-            .any(|slot| slot.content.pending().is_some());
-        if pending {
-            return self
-                .config
-                .base_interval
-                .min(Duration::from_millis(8));
+        let interval = self.capture_interval();
+        if self.has_pending_translations() {
+            let until_capture = self
+                .next_capture_at
+                .map(|due| {
+                    due.saturating_duration_since(now)
+                        .max(Duration::from_millis(1))
+                        .min(interval)
+                })
+                .unwrap_or(interval);
+            return until_capture.min(Duration::from_millis(8));
         }
-        if self.config.pixel_settle_frames > 0 && self.settle_gate.is_mutating() {
-            return self
-                .config
-                .base_interval
-                .min(Duration::from_millis(16));
-        }
-        self.config.base_interval
+        interval
     }
 
     pub fn shutdown(&mut self) {
         self.worker.signal_shutdown();
         self.overlay.shutdown();
     }
+}
+
+fn is_localized_dirty_rect(dirty: Rect, frame: &Frame) -> bool {
+    let fw = frame.width as i64;
+    let fh = frame.height as i64;
+    if fw <= 0 || fh <= 0 {
+        return false;
+    }
+    let dw = dirty.width().max(0) as i64;
+    let dh = dirty.height().max(0) as i64;
+    if dw <= 0 || dh <= 0 {
+        return false;
+    }
+    dw * dh * 100 < fw * fh * 75
+}
+
+fn crop_frame(frame: &Frame, rect: Rect) -> Option<Frame> {
+    let x0 = rect.left.max(0).min(frame.width as i32) as u32;
+    let y0 = rect.top.max(0).min(frame.height as i32) as u32;
+    let x1 = rect.right.max(0).min(frame.width as i32) as u32;
+    let y1 = rect.bottom.max(0).min(frame.height as i32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut rgb = Vec::with_capacity((cw * ch * 3) as usize);
+    let stride = frame.width as usize * 3;
+    let row_start = x0 as usize * 3;
+    let row_bytes = cw as usize * 3;
+    for y in y0..y1 {
+        let base = y as usize * stride + row_start;
+        rgb.extend_from_slice(&frame.rgb[base..base + row_bytes]);
+    }
+    Some(Frame::new(cw, ch, rgb))
 }
 
 #[cfg(test)]
