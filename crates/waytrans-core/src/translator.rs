@@ -595,6 +595,60 @@ fn builtin_profiles() -> Vec<(&'static str, GlossaryData)> {
     }
     out.push(("persona4", p4g));
 
+    let mut p3r = GlossaryData::default();
+    p3r.window_match = vec![
+        "persona 3".into(),
+        "ペルソナ3".into(),
+        "p3r".into(),
+        "steam_app_2161700".into(),
+    ];
+    for (jp, name, pronouns, note) in [
+        ("真田明彦", "Akihiko Sanada", "he/him", None),
+        ("真田", "Sanada", "he/him", None),
+        ("伊織順平", "Junpei Iori", "he/him", None),
+        ("順平", "Junpei", "he/him", None),
+        ("岳羽ゆかり", "Yukari Takeba", "she/her", None),
+        ("ゆかり", "Yukari", "she/her", None),
+        ("桐条美鶴", "Mitsuru Kirijo", "she/her", None),
+        ("美鶴", "Mitsuru", "she/her", None),
+        ("山岸風花", "Fuuka Yamagishi", "she/her", None),
+        ("風花", "Fuuka", "she/her", None),
+        ("アイギス", "Aigis", "she/her", None),
+        ("コロマル", "Koromaru", "he/him", None),
+        ("天田乾", "Ken Amada", "he/him", None),
+        ("天田", "Amada", "he/him", None),
+        ("荒垣真次郎", "Shinjiro Aragaki", "he/him", None),
+        ("荒垣", "Aragaki", "he/him", None),
+        ("望月綾時", "Ryoji Mochizuki", "he/him", None),
+        ("綾時", "Ryoji", "he/him", None),
+        ("エリザベス", "Elizabeth", "she/her", None),
+        ("イゴール", "Igor", "he/him", None),
+        ("ファルロス", "Pharos", "he/him", None),
+        ("幾月修司", "Shuji Ikutsuki", "he/him", None),
+        ("幾月", "Ikutsuki", "he/him", None),
+    ] {
+        p3r.characters.insert(
+            jp.to_string(),
+            CharacterEntry {
+                name: name.to_string(),
+                pronouns: Some(pronouns.to_string()),
+                note: note.map(str::to_string),
+            },
+        );
+    }
+    for (jp, en) in [
+        ("タルタロス・エントランス", "Tartarus Entrance"),
+        ("タルタロス", "Tartarus"),
+        ("影時間", "the Dark Hour"),
+        ("特別課外活動部", "SEES"),
+        ("ベルベットルーム", "the Velvet Room"),
+        ("シャドウ", "Shadow"),
+        ("ペルソナ", "Persona"),
+    ] {
+        p3r.terms.insert(jp.to_string(), en.to_string());
+    }
+    out.push(("persona3", p3r));
+
     // Steins;Gate
     let mut sg = GlossaryData::default();
     sg.window_match = vec![
@@ -1617,7 +1671,8 @@ pub fn build_llm_prompts(
          For [thought] entries, render as natural inner thought/monologue without adding narration labels. \
          If a line contains a minor 1-character OCR glitch, infer the intended word from context rather than translating nonsense literally. \
          Return ONLY valid JSON of the form {{\"translations\": [\"...\"]}} with exactly {} translated strings. \
-         Never include {source_lang} text, JSON keys, role labels, or explanations inside the strings.",
+         Never include {source_lang} text, JSON keys, role labels, or explanations inside the strings. \
+         Never prefix translations with the speaker's name or [Speaker] tag.",
         metas.len()
     );
 
@@ -1682,6 +1737,17 @@ impl TranslatorService {
         source_lang: &str,
         target_lang: &str,
     ) -> Option<Vec<String>> {
+        self.translate_blocks_llm_with_context(metas, history, None, source_lang, target_lang)
+    }
+
+    fn translate_blocks_llm_with_context(
+        &self,
+        metas: &[BlockMeta],
+        history: &[DialogueTurn],
+        context_pack: Option<&ContextPack>,
+        source_lang: &str,
+        target_lang: &str,
+    ) -> Option<Vec<String>> {
         if metas.is_empty() {
             return Some(Vec::new());
         }
@@ -1693,7 +1759,41 @@ impl TranslatorService {
         let start = filtered_hist.len().saturating_sub(8);
         let recent_history = &filtered_hist[start..];
 
-        let glossary_data = self.active_glossary_data();
+        let mut glossary_data = self.active_glossary_data();
+        if let Some(pack) = context_pack {
+            for card in &pack.speaker_cards {
+                if card.romanized.trim().is_empty() {
+                    continue;
+                }
+                let entry = CharacterEntry {
+                    name: card.romanized.clone(),
+                    pronouns: card.pronouns.clone(),
+                    note: card.note.clone(),
+                };
+                if !card.canonical_jp.trim().is_empty() {
+                    glossary_data
+                        .characters
+                        .entry(card.canonical_jp.clone())
+                        .or_insert_with(|| entry.clone());
+                }
+                for alias in &card.aliases {
+                    if !alias.trim().is_empty() {
+                        glossary_data
+                            .characters
+                            .entry(alias.clone())
+                            .or_insert_with(|| entry.clone());
+                    }
+                }
+            }
+            for (src, tgt) in &pack.term_locks {
+                if !src.trim().is_empty() && !tgt.trim().is_empty() {
+                    glossary_data
+                        .terms
+                        .entry(src.clone())
+                        .or_insert_with(|| tgt.clone());
+                }
+            }
+        }
         let (system_prompt, user_prompt) =
             build_llm_prompts(metas, recent_history, &glossary_data, source_lang, target_lang);
 
@@ -1880,6 +1980,15 @@ impl TranslatorService {
                 }
             }
             if !tr.is_empty() {
+                if m.role != "speaker" && !m.speaker.is_empty() {
+                    tr = strip_leaked_speaker_prefix(
+                        &m.text,
+                        &tr,
+                        &m.speaker,
+                        active_glossary,
+                        context_pack,
+                    );
+                }
                 if !(proved_speaker_slot && m.role == "speaker") {
                     if let Some(pack) = context_pack {
                         let (corrected, _) = enforce_locked_names(&tr, pack);
@@ -2088,14 +2197,27 @@ impl TranslatorService {
                     llm_hit_glossary[i] = true;
                     continue;
                 }
-                if m.role == "speaker" {
-                    if proved_speaker_slot {
-                        if let Some(pack) = context_pack {
-                            if let Some(card_name) = match_speaker_card_name(&m.text, pack) {
-                                llm_results[i] = card_name;
-                                llm_hit_glossary[i] = true;
-                                continue;
+                let name_anchor_role = m.role == "speaker"
+                    || (m.role == "prompt"
+                        && !m.text.contains('\n')
+                        && m.text.trim().chars().count() <= 12);
+                if name_anchor_role {
+                    if let Some(pack) = context_pack {
+                        let min_fuzzy_chars = if m.role == "speaker" {
+                            if proved_speaker_slot {
+                                Some(2)
+                            } else {
+                                Some(3)
                             }
+                        } else {
+                            None
+                        };
+                        if let Some(card_name) =
+                            match_speaker_card_name(&m.text, pack, min_fuzzy_chars)
+                        {
+                            llm_results[i] = card_name;
+                            llm_hit_glossary[i] = true;
+                            continue;
                         }
                     }
                     if let Some(hit) = self.lookup_speaker_cached(
@@ -2135,7 +2257,13 @@ impl TranslatorService {
             if !missing_llm {
                 return llm_results;
             }
-            if let Some(out) = self.translate_blocks_llm(&metas, dialogue_history, source_lang, target_lang) {
+            if let Some(out) = self.translate_blocks_llm_with_context(
+                &metas,
+                dialogue_history,
+                context_pack,
+                source_lang,
+                target_lang,
+            ) {
                 self.merge_llm_batch_results(
                     &metas,
                     out,
@@ -2409,7 +2537,11 @@ fn char_levenshtein_leq_one(a: &str, b: &str) -> bool {
     true
 }
 
-fn match_speaker_card_name(source_jp: &str, pack: &ContextPack) -> Option<String> {
+fn match_speaker_card_name(
+    source_jp: &str,
+    pack: &ContextPack,
+    min_fuzzy_chars: Option<usize>,
+) -> Option<String> {
     let target = compact_jp(source_jp);
     if target.is_empty() {
         return None;
@@ -2424,20 +2556,87 @@ fn match_speaker_card_name(source_jp: &str, pack: &ContextPack) -> Option<String
             return Some(card.romanized.clone());
         }
     }
+    let min_chars = min_fuzzy_chars?;
+    if target.chars().count() < min_chars {
+        return None;
+    }
     for card in &pack.speaker_cards {
         if card.romanized.trim().is_empty() {
             continue;
         }
-        if char_levenshtein_leq_one(&compact_jp(&card.canonical_jp), &target)
-            || card
-                .aliases
-                .iter()
-                .any(|a| char_levenshtein_leq_one(&compact_jp(a), &target))
-        {
+        let canon = compact_jp(&card.canonical_jp);
+        if canon.chars().count() >= min_chars && char_levenshtein_leq_one(&canon, &target) {
+            return Some(card.romanized.clone());
+        }
+        if card.aliases.iter().any(|a| {
+            let alias = compact_jp(a);
+            alias.chars().count() >= min_chars && char_levenshtein_leq_one(&alias, &target)
+        }) {
             return Some(card.romanized.clone());
         }
     }
     None
+}
+
+fn strip_leaked_speaker_prefix(
+    source_jp: &str,
+    translation: &str,
+    speaker_jp: &str,
+    active_glossary: &HashMap<String, String>,
+    context_pack: Option<&ContextPack>,
+) -> String {
+    let trimmed_speaker = speaker_jp.trim();
+    if trimmed_speaker.is_empty() {
+        return translation.to_string();
+    }
+    let compact_speaker = compact_jp(trimmed_speaker);
+    if !compact_speaker.is_empty() && compact_jp(source_jp).contains(&compact_speaker) {
+        return translation.to_string();
+    }
+    let mut candidates = Vec::new();
+    if let Some(pack) = context_pack {
+        if let Some(card_name) = match_speaker_card_name(trimmed_speaker, pack, Some(2)) {
+            candidates.push(card_name);
+        }
+    }
+    if let Some(gloss_name) =
+        pure_glossary_translation(trimmed_speaker, "ja", "en", active_glossary)
+    {
+        if !candidates
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&gloss_name))
+        {
+            candidates.push(gloss_name);
+        }
+    }
+    let trimmed = translation.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for name in candidates {
+        let name_trimmed = name.trim();
+        if name_trimmed.is_empty() {
+            continue;
+        }
+        let name_lower = name_trimmed.to_ascii_lowercase();
+        if !lower.starts_with(&name_lower) {
+            continue;
+        }
+        let rest = &trimmed[name_trimmed.len()..];
+        let stripped = if let Some(after) = rest
+            .strip_prefix(':')
+            .or_else(|| rest.strip_prefix('：'))
+            .or_else(|| rest.strip_prefix('-'))
+        {
+            after.trim_start()
+        } else if rest.starts_with(char::is_whitespace) {
+            rest.trim_start()
+        } else {
+            continue;
+        };
+        if !stripped.is_empty() {
+            return stripped.to_string();
+        }
+    }
+    translation.to_string()
 }
 
 pub fn ground_proved_speaker_translation(
@@ -2445,7 +2644,7 @@ pub fn ground_proved_speaker_translation(
     candidate_tr: &str,
     pack: &ContextPack,
 ) -> String {
-    if let Some(card_name) = match_speaker_card_name(source_jp, pack) {
+    if let Some(card_name) = match_speaker_card_name(source_jp, pack, Some(2)) {
         return card_name;
     }
     let trimmed = candidate_tr.trim();
@@ -3337,6 +3536,267 @@ mod tests {
                 None,
             ),
             Some("Should I watch the Midnight Channel?".to_string())
+        );
+    }
+
+    #[test]
+    fn persona3_profile_matches_p3r_and_anchors_names_and_tartarus_badge() {
+        let profile = find_profile_for_windows(&[("P3R".to_string(), "P3R".to_string())], None);
+        assert_eq!(
+            profile.as_deref(),
+            Some("persona3"),
+            "builtin profiles must detect Persona 3 Reload window title"
+        );
+        let svc = TranslatorService::new(Engine::OpenAi, None, None, None)
+            .with_profile(profile);
+        let glossary = svc.active_glossary();
+        assert_eq!(
+            pure_glossary_translation("真田 明彦", "ja", "en", &glossary).as_deref(),
+            Some("Akihiko Sanada")
+        );
+        assert_eq!(
+            pure_glossary_translation("タルタロス・エントランス", "ja", "en", &glossary).as_deref(),
+            Some("Tartarus Entrance")
+        );
+    }
+
+    fn translate_single_block_with_role(
+        svc: &TranslatorService,
+        pack: &ContextPack,
+        text: &str,
+        role: crate::vn_layout::BlockRole,
+        proved_speaker_slot: bool,
+    ) -> String {
+        let block = DialogueBlock {
+            left: 100,
+            top: 700,
+            right: 360,
+            bottom: 730,
+            combined_text: text.to_string(),
+            lines: Vec::new(),
+            avg_line_height: 30,
+        };
+        let classified = vec![ClassifiedBlock {
+            block: block.clone(),
+            role,
+            speaker: None,
+        }];
+        svc.translate_contextual_blocks_with_context_and_slots(
+            &[block],
+            Some(&classified),
+            Some(pack),
+            1080,
+            "ja",
+            "en",
+            proved_speaker_slot,
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn context_pack_speaker_cards_anchor_talk_prompt_names_even_with_ocr_glitch() {
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(
+            &[
+                "真田 明彦".to_string(),
+                "真田 明音".to_string(),
+                "ゆかり".to_string(),
+            ],
+            1,
+            2000,
+        );
+
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some("http://127.0.0.1:1/v1".to_string()),
+            Some("offline-model".to_string()),
+            None,
+        );
+        let speaker_out = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真田 明音",
+            crate::vn_layout::BlockRole::Speaker,
+            false,
+        );
+        assert_eq!(
+            speaker_out, "Akihiko Sanada",
+            "known character card from ContextPack must anchor speaker block even with 1-char OCR misread and offline endpoint"
+        );
+        let prompt_out = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真田 明彦",
+            crate::vn_layout::BlockRole::Prompt,
+            false,
+        );
+        assert_eq!(
+            prompt_out, "Akihiko Sanada",
+            "known character card from ContextPack must anchor exact TALK prompt name"
+        );
+        let fuzzy_prompt_out = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "ゆかり？",
+            crate::vn_layout::BlockRole::Prompt,
+            false,
+        );
+        assert_ne!(
+            fuzzy_prompt_out, "Yukari",
+            "prompt block ゆかり？ must not fuzzy-hijack to Yukari speaker card"
+        );
+    }
+
+    #[test]
+    fn short_dialogue_blocks_never_fuzzy_hijack_speaker_cards() {
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(&["真田".to_string(), "ゆかり".to_string()], 1, 2000);
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some("http://127.0.0.1:1/v1".to_string()),
+            Some("offline-model".to_string()),
+            None,
+        );
+        let truth = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真実",
+            crate::vn_layout::BlockRole::Dialogue,
+            false,
+        );
+        assert_ne!(
+            truth, "Sanada",
+            "short dialogue 真実 must not be hijacked to Sanada speaker card"
+        );
+        let yukari = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "ゆかり？",
+            crate::vn_layout::BlockRole::Dialogue,
+            false,
+        );
+        assert_ne!(
+            yukari, "Yukari",
+            "short dialogue ゆかり？ must not be hijacked to Yukari speaker card"
+        );
+    }
+
+    #[test]
+    fn prompt_blocks_require_exact_speaker_card_match() {
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(
+            &["真田 明彦".to_string(), "ゆかり".to_string()],
+            1,
+            2000,
+        );
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some("http://127.0.0.1:1/v1".to_string()),
+            Some("offline-model".to_string()),
+            None,
+        );
+        let exact = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真田 明彦",
+            crate::vn_layout::BlockRole::Prompt,
+            false,
+        );
+        assert_eq!(exact, "Akihiko Sanada");
+        let fuzzy = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "ゆかり？",
+            crate::vn_layout::BlockRole::Prompt,
+            false,
+        );
+        assert_ne!(fuzzy, "Yukari");
+    }
+
+    #[test]
+    fn speaker_blocks_allow_fuzzy_card_match_only_with_enough_characters() {
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(
+            &["真田".to_string(), "真田 明彦".to_string()],
+            1,
+            2000,
+        );
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some("http://127.0.0.1:1/v1".to_string()),
+            Some("offline-model".to_string()),
+            None,
+        );
+        let ocr_glitch = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真田 明音",
+            crate::vn_layout::BlockRole::Speaker,
+            false,
+        );
+        assert_eq!(
+            ocr_glitch, "Akihiko Sanada",
+            "unproved speaker block with 4 chars and 1-char OCR misread must anchor to Akihiko Sanada"
+        );
+        let short_speaker = translate_single_block_with_role(
+            &svc,
+            &pack,
+            "真実",
+            crate::vn_layout::BlockRole::Speaker,
+            false,
+        );
+        assert_ne!(
+            short_speaker, "Sanada",
+            "unproved speaker block with 2 chars must not fuzzy-hijack to Sanada"
+        );
+    }
+
+    #[test]
+    fn merge_llm_batch_results_strips_leaked_speaker_name_prefix_from_dialogue() {
+        let store = crate::context::ContextStore::for_profile("persona3");
+        let pack = store.assemble(&["真田明彦".to_string()], 1, 2000);
+        let svc = TranslatorService::new(Engine::OpenAi, None, None, None)
+            .with_profile(Some("persona3".to_string()));
+        let active_glossary = svc.active_glossary();
+        let metas = vec![
+            BlockMeta {
+                index: 0,
+                text: "よし、じゃあ行くか。".to_string(),
+                role: "dialogue",
+                speaker: "真田明彦".to_string(),
+            },
+            BlockMeta {
+                index: 1,
+                text: "真田明彦だ。".to_string(),
+                role: "dialogue",
+                speaker: "真田明彦".to_string(),
+            },
+        ];
+        let mut llm_results = vec![String::new(); 2];
+        svc.merge_llm_batch_results(
+            &metas,
+            vec![
+                "Akihiko Sanada Alright, then let's go.".to_string(),
+                "Akihiko Sanada here.".to_string(),
+            ],
+            &mut llm_results,
+            &[false, false],
+            &[false, false],
+            &active_glossary,
+            "ja",
+            "en",
+            "test-scene",
+            "",
+            Some(&pack),
+            false,
+        );
+        assert_eq!(
+            llm_results[0], "Alright, then let's go.",
+            "leaked speaker name prefix must be stripped when source dialogue does not contain speaker name"
+        );
+        assert_eq!(
+            llm_results[1], "Akihiko Sanada here.",
+            "dialogue that genuinely contains speaker name in Japanese must keep the name"
         );
     }
 }

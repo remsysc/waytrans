@@ -1338,6 +1338,12 @@ where
             .unwrap_or(Role::Dialogue);
         let scene_gen = self.engine.epoch().0;
         let speaker = speaker.filter(|s| !s.trim().is_empty());
+        if role == Role::Speaker
+            && !source.trim().is_empty()
+            && !translation.trim().is_empty()
+        {
+            self.context_store.record_glossary_alias(&source, &translation);
+        }
         self.context_store.observe(vec![TurnRecord {
             scene_gen,
             speaker,
@@ -1792,8 +1798,13 @@ mod worker_tests {
 fn present_speakers_from_classified(classified: &[ClassifiedBlock]) -> Vec<String> {
     let mut speakers = Vec::new();
     for cb in classified {
-        let candidate = if cb.role == BlockRole::Speaker {
-            Some(cb.block.combined_text.trim())
+        let trimmed = cb.block.combined_text.trim();
+        let short_name_candidate = cb.role == BlockRole::Prompt
+            && !trimmed.is_empty()
+            && !trimmed.contains('\n')
+            && trimmed.chars().count() <= 12;
+        let candidate = if cb.role == BlockRole::Speaker || short_name_candidate {
+            Some(trimmed)
         } else {
             cb.speaker.as_deref().map(str::trim)
         };
@@ -1847,4 +1858,52 @@ pub fn placement_for_block(
         mon_h as i32,
         scan_offset,
     )
+}
+
+#[cfg(test)]
+mod present_speakers_tests {
+    use super::*;
+
+    #[test]
+    fn present_speakers_include_speaker_and_short_prompt_but_not_dialogue() {
+        let block = |text: &str| DialogueBlock {
+            lines: Vec::new(),
+            left: 0,
+            top: 0,
+            right: 120,
+            bottom: 30,
+            combined_text: text.to_string(),
+            avg_line_height: 30,
+        };
+        let classified = vec![
+            ClassifiedBlock {
+                block: block("真田 明彦"),
+                role: BlockRole::Speaker,
+                speaker: None,
+            },
+            ClassifiedBlock {
+                block: block("ゆかり？"),
+                role: BlockRole::Prompt,
+                speaker: None,
+            },
+            ClassifiedBlock {
+                block: block("真実"),
+                role: BlockRole::Dialogue,
+                speaker: None,
+            },
+            ClassifiedBlock {
+                block: block("ゆかり"),
+                role: BlockRole::Dialogue,
+                speaker: Some("岳羽ゆかり".to_string()),
+            },
+        ];
+        assert_eq!(
+            present_speakers_from_classified(&classified),
+            vec![
+                "真田 明彦".to_string(),
+                "ゆかり？".to_string(),
+                "岳羽ゆかり".to_string()
+            ]
+        );
+    }
 }

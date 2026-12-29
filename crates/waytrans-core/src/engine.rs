@@ -460,7 +460,9 @@ impl SceneEngine {
                             slot.rect = obs_rect;
                             update_source_rect(&mut slot.content, obs_rect);
                         }
-                        slot.role = obs.role;
+                        if slot.role != BlockRole::Speaker {
+                            slot.role = obs.role;
+                        }
                         slot.last_seen_at = now;
                         slot.absent_streak = 0;
                         if obs.role == BlockRole::Choice {
@@ -774,7 +776,9 @@ impl SceneEngine {
                 let slot = &mut self.slots[idx];
                 let preserve_larger_rect = slot.content.displayed().is_some()
                     && rect_is_shrunken_subset(slot.rect, obs.block.rect());
-                slot.role = obs.role;
+                if slot.role != BlockRole::Speaker {
+                    slot.role = obs.role;
+                }
                 if !preserve_larger_rect {
                     slot.rect = obs.block.rect();
                     update_source_rect(&mut slot.content, obs.block.rect());
@@ -1060,6 +1064,9 @@ impl SceneEngine {
                 slot.rect.height(),
             ));
             if let Some(displayed) = slot.content.displayed() {
+                if displayed.translation.trim().is_empty() {
+                    continue;
+                }
                 let source = &displayed.source;
                 let style = &displayed.style;
                 let placed = displayed.placed;
@@ -1085,6 +1092,7 @@ impl SceneEngine {
                         .text_style
                         .map(|style| style.translated(dx, dy)),
                     mask_mode: style.mask_mode,
+                    is_speaker: slot.role == BlockRole::Speaker,
                 });
             }
         }
@@ -1350,10 +1358,10 @@ fn build_classified(blocks: &[ObservedBlock]) -> Vec<ClassifiedBlock> {
         .map(|o| ClassifiedBlock {
             block: o.block.clone(),
             role: o.role,
-            speaker: if o.role == BlockRole::Speaker {
-                None
-            } else {
+            speaker: if o.role == BlockRole::Dialogue {
                 speaker.clone()
+            } else {
+                None
             },
         })
         .collect()
@@ -1838,5 +1846,55 @@ mod tests {
         let present = presents(&effects);
         assert!(present.is_empty());
         assert_eq!(engine.slots()[0].content.displayed().unwrap().translation, "Original");
+    }
+
+    #[test]
+    fn build_classified_never_attaches_npc_speaker_to_choices_or_prompts() {
+        let blocks = vec![
+            observed("真田明彦", (150, 740, 100, 26), BlockRole::Speaker),
+            observed("よし、じゃあ行くか。", (320, 780, 320, 36), BlockRole::Dialogue),
+            observed("考えさせて", (680, 420, 180, 36), BlockRole::Choice),
+            observed("TALK", (150, 770, 80, 20), BlockRole::Prompt),
+        ];
+        let classified = build_classified(&blocks);
+        assert_eq!(classified[0].speaker, None);
+        assert_eq!(classified[1].speaker.as_deref(), Some("真田明彦"));
+        assert_eq!(
+            classified[2].speaker, None,
+            "choice block must never inherit NPC speaker tag"
+        );
+        assert_eq!(
+            classified[3].speaker, None,
+            "prompt block must never inherit NPC speaker tag"
+        );
+    }
+
+    #[test]
+    fn same_observation_does_not_downgrade_existing_speaker_slot_role() {
+        let now = Instant::now();
+        let mut engine = SceneEngine::new(config());
+        let effects = engine.step(
+            ocr_event(
+                &engine,
+                vec![observed("真田明彦", (158, 740, 86, 24), BlockRole::Speaker)],
+            ),
+            now,
+        );
+        let fence = requests(&effects)[0].fence;
+        complete(&mut engine, fence, "Akihiko Sanada", now);
+        assert_eq!(engine.slots()[0].role, BlockRole::Speaker);
+
+        engine.step(
+            ocr_event(
+                &engine,
+                vec![observed("真田明彦", (158, 740, 86, 24), BlockRole::Dialogue)],
+            ),
+            now + Duration::from_millis(200),
+        );
+        assert_eq!(
+            engine.slots()[0].role,
+            BlockRole::Speaker,
+            "same observation on a speaker nameplate must not downgrade slot.role to Dialogue"
+        );
     }
 }
