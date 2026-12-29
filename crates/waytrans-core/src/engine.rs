@@ -399,8 +399,12 @@ impl SceneEngine {
             match relation {
                 ObservationRelation::Same(id) => {
                     if let Some(idx) = self.slots.iter().position(|s| s.id == id) {
-                        let geometry_within =
-                            rects_within_deadband(self.slots[idx].rect, obs.block.rect());
+                        let existing_rect = self.slots[idx].rect;
+                        let obs_rect = obs.block.rect();
+                        let geometry_within = rects_within_deadband(existing_rect, obs_rect);
+                        let preserve_larger_rect = self.slots[idx].content.displayed().is_some()
+                            && rect_is_shrunken_subset(existing_rect, obs_rect);
+                        let keep_existing_rect = geometry_within || preserve_larger_rect;
                         let pending_fence = self.slots[idx].content.pending().map(|p| p.fence);
                         if let Some(fence) = pending_fence {
                             let pending_same = self.slots[idx]
@@ -425,19 +429,36 @@ impl SceneEngine {
                             .displayed()
                             .map(|d| d.style.clone())
                             .or_else(|| self.slots[idx].content.pending().map(|p| p.style.clone()));
-                        let effective_patch = if geometry_within {
+                        let effective_style = if preserve_larger_rect {
+                            if let Some(f) = frame {
+                                sample_presentation_style(f, existing_rect, obs.role)
+                            } else {
+                                let mut s = obs.style.clone();
+                                if let Some(old) = old_style.as_ref() {
+                                    if old.bg_patch.is_some() {
+                                        s.bg_patch = old.bg_patch.clone();
+                                    }
+                                }
+                                s
+                            }
+                        } else {
+                            obs.style.clone()
+                        };
+                        let effective_patch = if keep_existing_rect {
                             self.slot_latest_patches
                                 .get(&id)
                                 .cloned()
+                                .or_else(|| {
+                                    frame.and_then(|f| region_patch_signature(f, existing_rect))
+                                })
                                 .or_else(|| obs_patch.clone())
                         } else {
                             obs_patch.clone()
                         };
                         let slot = &mut self.slots[idx];
-                        if !geometry_within {
-                            let rect = obs.block.rect();
-                            slot.rect = rect;
-                            update_source_rect(&mut slot.content, rect);
+                        if !keep_existing_rect {
+                            slot.rect = obs_rect;
+                            update_source_rect(&mut slot.content, obs_rect);
                         }
                         if slot.role != BlockRole::Speaker {
                             slot.role = obs.role;
@@ -453,13 +474,13 @@ impl SceneEngine {
                         }
                         let style_changed = old_style
                             .as_ref()
-                            .map(|old| !styles_within_deadband(old, &obs.style))
+                            .map(|old| !styles_within_deadband(old, &effective_style))
                             .unwrap_or(true);
                         if style_changed {
-                            let _ = slot.content.update_style(obs.style.clone());
+                            let _ = slot.content.update_style(effective_style);
                         }
                         if let Some(sig) = effective_patch {
-                            if !geometry_within {
+                            if !keep_existing_rect {
                                 self.slot_latest_patches.insert(id, sig.clone());
                             }
                             update_source_patch(&mut slot.content, sig.clone());
@@ -470,7 +491,9 @@ impl SceneEngine {
                 }
                 ObservationRelation::FragmentOf(id) => {
                     if let Some(idx) = self.slots.iter().position(|s| s.id == id) {
-                        if self.should_promote_fragment(id) {
+                        let has_choice_context = choice_group.is_some()
+                            || self.slots.iter().any(|s| s.role == BlockRole::Choice);
+                        if self.should_promote_fragment(idx, obs, has_choice_context) {
                             if obs.role == BlockRole::Choice {
                                 if let Some(group) = choice_group {
                                     self.slots[idx].group_id = Some(group);
@@ -485,9 +508,28 @@ impl SceneEngine {
                                 now,
                                 effects,
                             );
-                        } else if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+                        } else {
+                            let existing_rect = self.slots[idx].rect;
+                            let role = self.slots[idx].role;
+                            let old_style = self.slots[idx]
+                                .content
+                                .displayed()
+                                .map(|d| d.style.clone());
+                            let slot = &mut self.slots[idx];
                             slot.last_seen_at = now;
                             slot.absent_streak = 0;
+                            if let Some(f) = frame {
+                                if slot.content.displayed().is_some() {
+                                    let refreshed = sample_presentation_style(f, existing_rect, role);
+                                    let style_changed = old_style
+                                        .as_ref()
+                                        .map(|old| !styles_within_deadband(old, &refreshed))
+                                        .unwrap_or(true);
+                                    if style_changed {
+                                        let _ = slot.content.update_style(refreshed);
+                                    }
+                                }
+                            }
                         }
                         seen.insert(id);
                     }
@@ -669,7 +711,21 @@ impl SceneEngine {
         }
     }
 
-    fn should_promote_fragment(&self, id: SlotId) -> bool {
+    fn should_promote_fragment(
+        &self,
+        idx: usize,
+        obs: &ObservedBlock,
+        has_choice_context: bool,
+    ) -> bool {
+        let slot = &self.slots[idx];
+        if has_choice_context
+            && slot.role != BlockRole::Choice
+            && slot.content.displayed().is_some()
+            && rect_is_shrunken_subset(slot.rect, obs.block.rect())
+        {
+            return false;
+        }
+        let id = slot.id;
         let Some(prev) = self.slot_seen_patches.get(&id) else {
             return false;
         };
@@ -718,18 +774,22 @@ impl SceneEngine {
                 .or_else(|| self.slots[idx].content.pending().map(|p| p.style.clone()));
             {
                 let slot = &mut self.slots[idx];
+                let preserve_larger_rect = slot.content.displayed().is_some()
+                    && rect_is_shrunken_subset(slot.rect, obs.block.rect());
                 if slot.role != BlockRole::Speaker {
                     slot.role = obs.role;
                 }
-                slot.rect = obs.block.rect();
+                if !preserve_larger_rect {
+                    slot.rect = obs.block.rect();
+                    update_source_rect(&mut slot.content, obs.block.rect());
+                }
                 slot.absent_streak = 0;
                 slot.last_seen_at = now;
-                update_source_rect(&mut slot.content, obs.block.rect());
                 let style_changed = old_style
                     .as_ref()
                     .map(|old| !styles_within_deadband(old, &obs.style))
                     .unwrap_or(true);
-                if style_changed {
+                if style_changed && !preserve_larger_rect {
                     let _ = slot.content.update_style(obs.style.clone());
                 }
                 if let Some(ref sig) = patch_sig {
@@ -930,20 +990,7 @@ impl SceneEngine {
         if !changed {
             return;
         }
-        let mask_mode = MaskMode::from_role(role.as_str());
-        let sampled = sample_text_block_style(frame, rect);
-        let bg_patch = if mask_mode == MaskMode::InkPatch {
-            sample_background_patch(frame, rect).map(Arc::new)
-        } else {
-            None
-        };
-        let style = PresentationStyle {
-            bg_patch,
-            bg_rgba: sampled.as_ref().map(|s| s.bg_rgba),
-            bg_gradient: sampled.as_ref().and_then(|s| s.bg_gradient),
-            text_style: sampled,
-            mask_mode,
-        };
+        let style = sample_presentation_style(frame, rect, role);
         let slot_id = self.slots[idx].id;
         let _ = self.slots[idx].content.update_style(style);
         update_source_patch(&mut self.slots[idx].content, curr_patch.clone());
@@ -1158,6 +1205,33 @@ fn patch_vanished(prev: Option<&[u8]>, curr: Option<&[u8]>) -> bool {
         return false;
     }
     has_significant_change(prev, curr, 180, 12, 8)
+}
+
+fn sample_presentation_style(frame: &Frame, rect: Rect, role: BlockRole) -> PresentationStyle {
+    let mask_mode = MaskMode::from_role(role.as_str());
+    let sampled = sample_text_block_style(frame, rect);
+    let bg_patch = if mask_mode == MaskMode::InkPatch {
+        sample_background_patch(frame, rect).map(Arc::new)
+    } else {
+        None
+    };
+    PresentationStyle {
+        bg_patch,
+        bg_rgba: sampled.as_ref().map(|s| s.bg_rgba),
+        bg_gradient: sampled.as_ref().and_then(|s| s.bg_gradient),
+        text_style: sampled,
+        mask_mode,
+    }
+}
+
+fn rect_is_shrunken_subset(existing: Rect, candidate: Rect) -> bool {
+    let contained = candidate.left >= existing.left - 12
+        && candidate.top >= existing.top - 12
+        && candidate.right <= existing.right + 12
+        && candidate.bottom <= existing.bottom + 12;
+    let shrunk = candidate.height() < existing.height() - 4
+        || candidate.width() < existing.width() - 8;
+    contained && shrunk
 }
 
 fn rects_within_deadband(a: Rect, b: Rect) -> bool {

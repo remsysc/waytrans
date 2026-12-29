@@ -106,7 +106,14 @@ pub fn is_ocr_fragment_of_source(
     if fragment_len < 2 || fragment_len >= source_len {
         return false;
     }
-    if !source_clean.contains(&fragment_clean) {
+    let text_matches = source_clean.contains(&fragment_clean)
+        || (source.contains('\n')
+            && fragment_len >= 5
+            && source.lines().any(|line| {
+                let line_clean = normalize_fragment_text(line);
+                line_clean.chars().count() >= 5 && text_similarity(&line_clean, &fragment_clean) >= 0.80
+            }));
+    if !text_matches {
         return false;
     }
     let vert_overlap =
