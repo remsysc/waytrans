@@ -836,12 +836,18 @@ where
         rois
     }
 
-    fn probe_dirty_rect_has_text(&self, frame: &Frame, ocr_masks: &[Rect], dirty: Rect) -> bool {
+    fn probe_dirty_rect_has_text(
+        &self,
+        frame: &Frame,
+        ocr_masks: &[Rect],
+        active_rois: &[Rect],
+        dirty: Rect,
+    ) -> bool {
         let Some(crop) = crop_frame(frame, dirty) else {
             return false;
         };
         let mut shifted_masks = Vec::new();
-        for mask in ocr_masks {
+        for mask in ocr_masks.iter().chain(active_rois.iter()) {
             let left = (mask.left - dirty.left).max(0);
             let top = (mask.top - dirty.top).max(0);
             let right = (mask.right - dirty.left).min(crop.width as i32);
@@ -869,11 +875,23 @@ where
         let cw = crop.width as i32;
         let ch = crop.height as i32;
         lines.iter().any(|line| {
-            !line.text.trim().is_empty()
-                && line.left >= 0
-                && line.top >= 0
-                && line.left < cw
-                && line.top < ch
+            if line.text.trim().is_empty()
+                || line.left < 0
+                || line.top < 0
+                || line.left >= cw
+                || line.top >= ch
+            {
+                return false;
+            }
+            let frame_line = Rect::from_xywh(
+                dirty.left + line.left,
+                dirty.top + line.top,
+                line.width.max(1),
+                line.height.max(1),
+            );
+            !active_rois
+                .iter()
+                .any(|roi| boxes_overlap(frame_line, *roi, 0))
         })
     }
 
@@ -977,7 +995,7 @@ where
                 SettleDecision::RunOcr { dirty_rect, forced } => {
                     forced_settle_scan = forced;
                     if active_rois.is_empty() && forced && is_localized_dirty_rect(dirty_rect, &frame) {
-                        if self.probe_dirty_rect_has_text(&frame, &masks, dirty_rect) {
+                        if self.probe_dirty_rect_has_text(&frame, &masks, &active_rois, dirty_rect) {
                             scan_now = true;
                             self.empty_forced_ocr_streak = 0;
                         } else {
@@ -1032,7 +1050,9 @@ where
                                         self.pending_outside_dirty.take().unwrap_or(bg_dirty);
                                     self.last_background_probe_at = Some(now);
                                     if is_localized_dirty_rect(probe_rect, &frame) {
-                                        if self.probe_dirty_rect_has_text(&frame, &masks, probe_rect) {
+                                        if self
+                                            .probe_dirty_rect_has_text(&frame, &masks, &active_rois, probe_rect)
+                                        {
                                             scan_now = true;
                                         } else {
                                             self.last_frame_seq = frame_seq;
@@ -1046,7 +1066,12 @@ where
                             } else if let Some(settled_rect) = self.pending_outside_dirty.take() {
                                 self.last_background_probe_at = Some(now);
                                 if is_localized_dirty_rect(settled_rect, &frame) {
-                                    if self.probe_dirty_rect_has_text(&frame, &masks, settled_rect) {
+                                    if self.probe_dirty_rect_has_text(
+                                        &frame,
+                                        &masks,
+                                        &active_rois,
+                                        settled_rect,
+                                    ) {
                                         scan_now = true;
                                     } else {
                                         self.last_frame_seq = frame_seq;
