@@ -228,6 +228,10 @@ pub struct TextBlockStyle {
 }
 
 impl TextBlockStyle {
+    pub fn is_tight_pill_surface(surf: Rect, ref_h: i32) -> bool {
+        surf.height() <= (ref_h as f32 * 3.0) as i32 && surf.height() >= 20
+    }
+
     pub fn translated(mut self, dx: i32, dy: i32) -> Self {
         if let Some(ref mut surf) = self.surface_rect {
             *surf = surf.translated(dx, dy);

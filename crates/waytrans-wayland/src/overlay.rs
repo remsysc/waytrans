@@ -31,7 +31,7 @@ use wayland_client::{Connection, Dispatch, QueueHandle};
 use waytrans_core::layout::{
     compute_inplace_wrap_width, inplace_bleed_x, inplace_bleed_y, resolve_subtitle_collisions,
 };
-use waytrans_core::trace::{item_summaries, TraceEventKind, TraceLogger};
+use waytrans_core::trace::{hash_text, TraceEventKind, TraceItemSummary, TraceLogger};
 use waytrans_core::{
     BackgroundGradient, MaskMode, OverlayAppearance, OverlayItem, OverlayPresenter, Rect,
     RenderPlan, Result, TextBlockStyle, WaytransError,
@@ -583,14 +583,34 @@ fn take_retired_buffer<T>(
     Some(retired.swap_remove(pos).2)
 }
 
-fn record_overlay_commit(trace: Option<&TraceLogger>, plan: &RenderPlan, buffer_slot: usize) {
+fn record_overlay_commit(
+    trace: Option<&TraceLogger>,
+    plan: &RenderPlan,
+    prepared: &[PreparedDraw],
+    buffer_slot: usize,
+) {
     if let Some(trace) = trace {
+        let items = plan
+            .items
+            .iter()
+            .filter(|item| item.mask_mode != MaskMode::Ignore && !item.trans.trim().is_empty())
+            .zip(prepared.iter())
+            .map(|(item, draw)| TraceItemSummary {
+                rect: Rect {
+                    left: draw.x,
+                    top: draw.y,
+                    right: draw.x + draw.w,
+                    bottom: draw.y + draw.h,
+                },
+                translation_hash: hash_text(&item.trans),
+            })
+            .collect();
         trace.record(TraceEventKind::OverlayCommit {
             epoch: plan.epoch,
             visible: plan.visible,
             buffer_slot,
             occluding_count: plan.occluding_rects.len(),
-            items: item_summaries(&plan.items),
+            items,
         });
     }
 }
@@ -731,12 +751,13 @@ impl WaylandApp {
             }
         }
         let mut curr_dirty: Option<Rect> = None;
+        let mut prepared = Vec::new();
         if plan.visible {
             let mut items = plan.items.clone();
             for item in &mut items {
                 force_opaque_item(item);
             }
-            let (mut prepared, _masks) = prepare_draw_items(
+            let (mut prepared_items, _masks) = prepare_draw_items(
                 &mut items,
                 &plan.source_obstacles,
                 plan.scan_offset,
@@ -748,7 +769,7 @@ impl WaylandApp {
             for item in &mut items {
                 force_opaque_item(item);
             }
-            for item in &mut prepared {
+            for item in &mut prepared_items {
                 force_opaque_prepared(item);
             }
             if let Some(pixmap) = self.pixmap.as_mut() {
@@ -756,12 +777,14 @@ impl WaylandApp {
                     pixmap,
                     &mut self.font_system,
                     &mut self.swash_cache,
-                    &prepared,
+                    &prepared_items,
                     &self.appearance,
                     &plan.occluding_rects,
                 );
             }
-            curr_dirty = prepared_items_dirty_rect(&prepared, self.width as i32, self.height as i32);
+            curr_dirty =
+                prepared_items_dirty_rect(&prepared_items, self.width as i32, self.height as i32);
+            prepared = prepared_items;
         }
         let mut damage = union_opt_rect(self.slot_dirty_rects[idx], curr_dirty);
         if damage.is_none() {
@@ -812,7 +835,7 @@ impl WaylandApp {
         surf.commit();
         self.last_pixmap_dirty = curr_dirty;
         self.slot_dirty_rects[idx] = curr_dirty;
-        record_overlay_commit(self.trace.as_ref(), &plan, idx);
+        record_overlay_commit(self.trace.as_ref(), &plan, &prepared, idx);
         self.pacer.mark_committed(now);
         self.last_committed_plan = Some(plan);
         if let Ok(mut slots) = self.committed_slots.lock() {
@@ -1119,10 +1142,6 @@ pub fn inplace_palette(bg_rgba: Option<[u8; 4]>) -> ([u8; 4], [u8; 3]) {
     OverlayAppearance::default().resolve_inplace_palette(bg_rgba)
 }
 
-fn is_tight_pill_surface(surf: Rect, ref_h: i32) -> bool {
-    surf.height() <= (ref_h as f32 * 3.0) as i32 && surf.bottom - surf.top >= 20
-}
-
 pub fn render_item_to_pixmap(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
@@ -1173,7 +1192,7 @@ pub fn render_item_to_pixmap(
     } else {
         let mut is_tight_pill = false;
         let rect = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-            is_tight_pill = is_tight_pill_surface(surf, item.h);
+            is_tight_pill = TextBlockStyle::is_tight_pill_surface(surf, item.h);
             if is_tight_pill {
                 let x0 = item.x.max(surf.left + 2);
                 let y0 = item.y.max(surf.top + 1);
@@ -1319,8 +1338,9 @@ pub fn prepare_draw_items(
             let (eff_left, eff_top, eff_right, eff_bottom) = match tight_ink {
                 Some(ink) if ink.width() >= 4 && ink.height() >= 4 => {
                     let surf = item.text_style.and_then(|s| s.surface_rect);
-                    let tight_pill_surf =
-                        surf.is_some_and(|s| is_tight_pill_surface(s, ink.height().max(src_h)));
+                    let tight_pill_surf = surf.is_some_and(|s| {
+                        TextBlockStyle::is_tight_pill_surface(s, ink.height().max(src_h))
+                    });
                     let expand_edge = |delta: i32| {
                         if tight_pill_surf {
                             if delta > 0 && delta <= 10 {
@@ -1359,7 +1379,9 @@ pub fn prepare_draw_items(
             let has_tight_surface = item
                 .text_style
                 .and_then(|s| s.surface_rect)
-                .is_some_and(|surf| is_tight_pill_surface(surf, eff_h.max(src_h)));
+                .is_some_and(|surf| {
+                    TextBlockStyle::is_tight_pill_surface(surf, eff_h.max(src_h))
+                });
             let cover_pad_x = if tight_ink.is_some() {
                 if has_tight_surface {
                     inplace_bleed_x(src_h).max(4)
@@ -1435,7 +1457,7 @@ pub fn prepare_draw_items(
                         .and_then(|s| s.surface_rect)
                         .filter(|sr| {
                             let oh = (other.src_bottom_mon - other.src_top_mon).max(1);
-                            sr.height() <= (oh as f32 * 3.0) as i32 && sr.bottom - sr.top >= 20
+                            TextBlockStyle::is_tight_pill_surface(*sr, oh)
                         })
                         .map(|sr| sr.top);
                     surf_top.map(|st| st.min(ot)).unwrap_or(ot)
@@ -1494,8 +1516,7 @@ pub fn prepare_draw_items(
                 cover_bottom = cover_bottom.min((nt - 2).max(cover_top + 16));
             }
             if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-                let is_tight_pill = is_tight_pill_surface(surf, eff_h);
-                if is_tight_pill && surf.bottom - 1 > surf.top + 14 {
+                if TextBlockStyle::is_tight_pill_surface(surf, eff_h) {
                     cover_left = cover_left.max(surf.left + 2);
                     cover_right = cover_right.min(surf.right - 2).max(cover_left + 1);
                     cover_top = cover_top.max(surf.top + 1).min(surf.bottom - 15);
@@ -1531,7 +1552,7 @@ pub fn prepare_draw_items(
                 .map(|nt| (nt - cover_top - 2).max(24))
                 .or_else(|| Some((mon_h - cover_top - 4).max(40)));
             if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
-                if surf.height() <= (src_h as f32 * 2.5) as i32 && surf.bottom - surf.top >= 20 {
+                if TextBlockStyle::is_tight_pill_surface(surf, src_h) {
                     let pill_h = (surf.bottom - 1 - cover_top).max(20);
                     max_allowed_h = Some(max_allowed_h.map(|mh| mh.min(pill_h)).unwrap_or(pill_h));
                 }
@@ -1838,6 +1859,33 @@ pub fn prepare_draw_items(
     let all_inplace = items.iter().all(|i| i.mask_mode != MaskMode::Ignore);
     let effective_obstacles = if all_inplace { &[][..] } else { source_obstacles };
     resolve_subtitle_collisions(items, mon_h, effective_obstacles, true);
+
+    for (idx, item) in items.iter_mut().enumerate() {
+        if item.mask_mode == MaskMode::Ignore || resolved_texts[idx].trim().is_empty() {
+            continue;
+        }
+        let inner_w = (item.actual_w - 8).max(8) as f32;
+        let needed_height = |fs: &mut FontSystem, text: &str, fpx: f32| -> i32 {
+            measure_text(fs, text, fpx, Some(inner_w), font_name)
+                .2
+                .ceil() as i32
+                + 4
+        };
+        if needed_height(font_system, &resolved_texts[idx], resolved_fonts[idx]) <= item.est_height {
+            continue;
+        }
+        let mut font_px = resolved_fonts[idx];
+        let mut wrapped = resolved_texts[idx].clone();
+        while font_px > 8.0 {
+            font_px = (font_px * 0.9).max(8.0);
+            wrapped = balanced_wrap_text(font_system, &item.trans, font_px, inner_w, font_name);
+            if needed_height(font_system, &wrapped, font_px) <= item.est_height {
+                break;
+            }
+        }
+        resolved_fonts[idx] = font_px;
+        resolved_texts[idx] = wrapped;
+    }
 
     let mut prepared = Vec::with_capacity(items.len());
     let mut masks = Vec::with_capacity(items.len());
@@ -4336,19 +4384,33 @@ mod tests {
                 bg_rgba: None,
                 bg_gradient: None,
                 text_style: None,
-                mask_mode: MaskMode::Ignore,
+                mask_mode: MaskMode::InkPatch,
                 is_speaker: false,
             }],
             Vec::new(),
             (0, 0),
             vec![Rect::from_xywh(10, 20, 200, 40)],
         );
-        record_overlay_commit(Some(&logger), &plan, 1);
+        let prepared = vec![PreparedDraw {
+            bg_patch: None,
+            x: 30,
+            y: 44,
+            w: 150,
+            h: 52,
+            font_size: 16.0,
+            text: "painted output".to_string(),
+            mask_mode: MaskMode::InkPatch,
+            bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+        }];
+        record_overlay_commit(Some(&logger), &plan, &prepared, 1);
         drop(logger);
         let raw = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(!raw.contains(raw_text));
         assert!(!raw.contains("Secret line"));
+        assert!(!raw.contains("painted output"));
         let value: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
         assert_eq!(value["kind"], "overlay_commit");
         assert_eq!(value["epoch"], 3);
@@ -4359,6 +4421,10 @@ mod tests {
             value["items"][0]["translation_hash"],
             waytrans_core::trace::hash_text(raw_text)
         );
+        assert_eq!(value["items"][0]["rect"]["left"], 30);
+        assert_eq!(value["items"][0]["rect"]["top"], 44);
+        assert_eq!(value["items"][0]["rect"]["right"], 180);
+        assert_eq!(value["items"][0]["rect"]["bottom"], 96);
         assert!(value["items"][0].get("text").is_none());
         assert!(value["items"][0].get("translation").is_none());
         assert!(value["items"][0].get("raw_text").is_none());
@@ -5116,6 +5182,179 @@ mod tests {
                 "speaker nameplate height {} must stay single-line without colliding into TALK below for {:?}",
                 p.h,
                 p.text
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_commit_trace_uses_post_layout_painted_bounds() {
+        let mut font_system = FontSystem::new();
+        let appearance = OverlayAppearance::default();
+        let src = Rect::from_xywh(100, 200, 240, 36);
+        let item = OverlayItem {
+            pos_x: src.left,
+            pos_y: src.top,
+            font_size: 20,
+            max_width: src.width(),
+            est_height: src.height(),
+            actual_w: src.width(),
+            trans: "Short painted line".to_string(),
+            src_left_mon: src.left,
+            src_w: src.width(),
+            src_top_mon: src.top,
+            src_bottom_mon: src.bottom,
+            bg_patch: None,
+            bg_rgba: Some([20, 28, 44, 255]),
+            bg_gradient: None,
+            text_style: None,
+            mask_mode: MaskMode::InkPatch,
+            is_speaker: false,
+        };
+        let mut items = vec![item.clone()];
+        let (prepared, _) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 1);
+        let traced_rect = Rect {
+            left: prepared[0].x,
+            top: prepared[0].y,
+            right: prepared[0].x + prepared[0].w,
+            bottom: prepared[0].y + prepared[0].h,
+        };
+        assert_ne!(traced_rect, src);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "waytrans-overlay-layout-trace-{}-{}.jsonl",
+            std::process::id(),
+            nanos
+        ));
+        let logger = TraceLogger::open(&path).unwrap();
+        let plan = RenderPlan::visible(9, vec![item], vec![src], (0, 0), Vec::new());
+        record_overlay_commit(Some(&logger), &plan, &prepared, 0);
+        drop(logger);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(value["items"][0]["rect"]["left"], traced_rect.left);
+        assert_eq!(value["items"][0]["rect"]["top"], traced_rect.top);
+        assert_eq!(value["items"][0]["rect"]["right"], traced_rect.right);
+        assert_eq!(value["items"][0]["rect"]["bottom"], traced_rect.bottom);
+        assert_eq!(
+            value["items"][0]["translation_hash"],
+            waytrans_core::trace::hash_text("Short painted line")
+        );
+    }
+
+    #[test]
+    fn stacked_colliding_inplace_items_refit_text_and_cover_their_source() {
+        let mut font_system = FontSystem::new();
+        let mut swash_cache = SwashCache::new();
+        let appearance = OverlayAppearance::default();
+        let src1 = Rect::from_xywh(100, 100, 60, 28);
+        let src2 = Rect::from_xywh(180, 134, 120, 28);
+        let mk_item = |src: Rect, trans: &str| OverlayItem {
+            pos_x: src.left,
+            pos_y: src.top,
+            font_size: 20,
+            max_width: src.width(),
+            est_height: src.height(),
+            actual_w: src.width(),
+            trans: trans.to_string(),
+            src_left_mon: src.left,
+            src_w: src.width(),
+            src_top_mon: src.top,
+            src_bottom_mon: src.bottom,
+            bg_patch: None,
+            bg_rgba: Some([24, 34, 58, 255]),
+            bg_gradient: None,
+            text_style: None,
+            mask_mode: MaskMode::InkPatch,
+            is_speaker: false,
+        };
+        let mut items = vec![
+            mk_item(
+                src1,
+                "This choice needs a much longer translation that wraps across several lines",
+            ),
+            mk_item(src2, "Next"),
+        ];
+        let (prepared, masks) = prepare_draw_items(
+            &mut items,
+            &[],
+            (0, 0),
+            1280,
+            720,
+            &mut font_system,
+            &appearance,
+        );
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(masks.len(), 2);
+        let p0 = &prepared[0];
+        let p1 = &prepared[1];
+
+        assert!(p0.x <= src1.left && p0.x + p0.w >= src1.right);
+        assert!(p0.y <= src1.top && p0.y + p0.h >= src1.bottom);
+        assert!(p1.x <= src2.left && p1.x + p1.w >= src2.right);
+        assert!(p1.y <= src2.top && p1.y + p1.h >= src2.bottom);
+        assert!(
+            p0.y + p0.h <= p1.y,
+            "post-collision covers overlap: p0={:?} p1={:?}",
+            (p0.x, p0.y, p0.w, p0.h),
+            (p1.x, p1.y, p1.w, p1.h)
+        );
+
+        let inner_w = (p0.w - 8).max(8) as f32;
+        let (_, text_w, text_h, _) =
+            measure_text(&mut font_system, &p0.text, p0.font_size, Some(inner_w), None);
+        assert!(
+            text_w.ceil() as i32 <= (p0.w - 8).max(8),
+            "text width {} exceeds cover inner width {}",
+            text_w,
+            (p0.w - 8).max(8)
+        );
+        assert!(
+            text_h.ceil() as i32 + 4 <= p0.h,
+            "post-collision refit must fit wrapped text height {} plus padding into cover h {} for {:?}",
+            text_h,
+            p0.h,
+            p0.text
+        );
+
+        let mut pixmap = Pixmap::new(1280, 720).unwrap();
+        for p in &prepared {
+            render_item_to_pixmap(
+                &mut pixmap,
+                &mut font_system,
+                &mut swash_cache,
+                p,
+                &appearance,
+            );
+        }
+        let data = pixmap.data();
+        for (label, src) in [("first", src1), ("second", src2)] {
+            let mut exposed = 0usize;
+            for y in src.top..src.bottom {
+                for x in src.left..src.right {
+                    let a = data[((y as usize) * 1280 + (x as usize)) * 4 + 3];
+                    if a < 250 {
+                        exposed += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                exposed, 0,
+                "{label} source rect {:?} had {exposed} uncovered pixels",
+                src
             );
         }
     }
