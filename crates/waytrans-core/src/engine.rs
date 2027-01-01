@@ -17,8 +17,8 @@ use crate::scene::{
 };
 use crate::trace::{hash_text, item_summaries, TraceEventKind, TraceRelationSummary};
 use crate::types::{
-    boxes_overlap, BackgroundGradient, DialogueBlock, Frame, MaskMode, OcclusionMode, OverlayItem,
-    Rect, RenderPlan, TextBlockStyle,
+    boxes_overlap, BackgroundGradient, BackgroundPatch, DialogueBlock, Frame, MaskMode,
+    OcclusionMode, OverlayItem, Rect, RenderPlan, TextBlockStyle,
 };
 use crate::vn_layout::{BlockRole, ClassifiedBlock};
 
@@ -434,8 +434,8 @@ impl SceneEngine {
                                 sample_presentation_style(f, existing_rect, obs.role)
                             } else {
                                 let mut s = obs.style.clone();
-                                if let Some(old) = old_style.as_ref() {
-                                    if old.bg_patch.is_some() {
+                                if s.mask_mode == MaskMode::InkPatch && s.bg_patch.is_none() {
+                                    if let Some(old) = old_style.as_ref() {
                                         s.bg_patch = old.bg_patch.clone();
                                     }
                                 }
@@ -789,7 +789,7 @@ impl SceneEngine {
                     .as_ref()
                     .map(|old| !styles_within_deadband(old, &obs.style))
                     .unwrap_or(true);
-                if style_changed && !preserve_larger_rect {
+                if style_changed {
                     let _ = slot.content.update_style(obs.style.clone());
                 }
                 if let Some(ref sig) = patch_sig {
@@ -1315,9 +1315,25 @@ fn text_style_within_deadband(a: &TextBlockStyle, b: &TextBlockStyle) -> bool {
         && a.busy_background == b.busy_background
 }
 
+fn bg_patches_match(a: &Option<Arc<BackgroundPatch>>, b: &Option<Arc<BackgroundPatch>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            Arc::ptr_eq(a, b)
+                || (a.left == b.left
+                    && a.top == b.top
+                    && a.width == b.width
+                    && a.height == b.height
+                    && a.mask == b.mask
+                    && a.rgb == b.rgb)
+        }
+        _ => false,
+    }
+}
+
 fn styles_within_deadband(a: &PresentationStyle, b: &PresentationStyle) -> bool {
     a.mask_mode == b.mask_mode
-        && a.bg_patch.is_some() == b.bg_patch.is_some()
+        && bg_patches_match(&a.bg_patch, &b.bg_patch)
         && option_rgba_within(a.bg_rgba, b.bg_rgba, 8)
         && option_gradient_within(a.bg_gradient, b.bg_gradient, 8)
         && match (&a.text_style, &b.text_style) {
