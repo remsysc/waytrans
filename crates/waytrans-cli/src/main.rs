@@ -19,9 +19,9 @@ use waytrans_core::translator::{
     TranslatorService,
 };
 use waytrans_core::{
-    load_appearance_config, AppearanceOverrides, ContrastMode, DialogueBlock, Engine, Frame,
-    MaskMode, OcclusionMode, OverlayAppearance, OverlayItem, OverlayPresenter, RegionSpec,
-    RenderPlan, ScreenCapture,
+    load_appearance_config, AppearanceOverrides, CaptureTrust, ContrastMode, DialogueBlock,
+    Engine, Frame, MaskMode, OcclusionMode, OverlayAppearance, OverlayItem, OverlayPresenter,
+    Rect, RegionSpec, RenderPlan, ScreenCapture,
 };
 use waytrans_ocr::{
     read_blocks_from_frame, setup_japanese_models, setup_onnx_models, DynamicOcr, OcrBackendKind,
@@ -172,6 +172,140 @@ fn validate_composited_live_contract(
         "composited live capture overlaps the overlay and cannot run continuously; pass --no-overlay, --manual-scan, or --non-overlapping with --zone bottom/--region"
             .to_string(),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayPolicy {
+    FullOverlay,
+    NoOverlay,
+    NonOverlapping { scan_rect: Rect },
+}
+
+fn resolve_overlay_policy(
+    trust: CaptureTrust,
+    no_overlay: bool,
+    manual_scan: bool,
+    non_overlapping: bool,
+    scan_rect: Rect,
+) -> std::result::Result<OverlayPolicy, String> {
+    if no_overlay {
+        return Ok(OverlayPolicy::NoOverlay);
+    }
+    if trust == CaptureTrust::Isolated {
+        return Ok(OverlayPolicy::FullOverlay);
+    }
+    if manual_scan {
+        return Ok(OverlayPolicy::FullOverlay);
+    }
+    if non_overlapping {
+        return Ok(OverlayPolicy::NonOverlapping { scan_rect });
+    }
+    Err(
+        "composited live capture overlaps the overlay and cannot run continuously; pass --no-overlay, --manual-scan, or --non-overlapping"
+            .to_string(),
+    )
+}
+
+struct NoopOverlay;
+
+impl OverlayPresenter for NoopOverlay {
+    fn present(&mut self, _plan: RenderPlan) -> waytrans_core::Result<Vec<Rect>> {
+        Ok(Vec::new())
+    }
+}
+
+struct NonOverlappingOverlay<O: OverlayPresenter> {
+    inner: O,
+    scan_rect: Rect,
+}
+
+impl<O: OverlayPresenter> NonOverlappingOverlay<O> {
+    fn new(inner: O, scan_rect: Rect) -> Self {
+        Self { inner, scan_rect }
+    }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn overlay_item_cover_rect(item: &OverlayItem) -> Rect {
+    Rect {
+        left: item.pos_x,
+        top: item.pos_y,
+        right: item.pos_x + item.actual_w.max(1),
+        bottom: item.pos_y + item.est_height.max(1),
+    }
+}
+
+fn overlay_item_source_rect(item: &OverlayItem) -> Rect {
+    Rect {
+        left: item.src_left_mon,
+        top: item.src_top_mon,
+        right: item.src_left_mon + item.src_w,
+        bottom: item.src_bottom_mon,
+    }
+}
+
+fn overlay_item_patch_rect(item: &OverlayItem) -> Option<Rect> {
+    item.bg_patch.as_ref().map(|patch| {
+        Rect::from_xywh(
+            patch.left,
+            patch.top,
+            patch.width as i32,
+            patch.height as i32,
+        )
+    })
+}
+
+fn overlay_item_paints_in_rect(item: &OverlayItem, scan_rect: Rect) -> bool {
+    if rects_intersect(overlay_item_cover_rect(item), scan_rect) {
+        return true;
+    }
+    if let Some(patch_rect) = overlay_item_patch_rect(item) {
+        if rects_intersect(patch_rect, scan_rect) {
+            return true;
+        }
+    }
+    item.mask_mode != MaskMode::Ignore
+        && rects_intersect(overlay_item_source_rect(item), scan_rect)
+}
+
+impl<O: OverlayPresenter> OverlayPresenter for NonOverlappingOverlay<O> {
+    fn present(&mut self, mut plan: RenderPlan) -> waytrans_core::Result<Vec<Rect>> {
+        plan.items
+            .retain(|item| !overlay_item_paints_in_rect(item, self.scan_rect));
+        plan.visible = plan.visible && !plan.items.is_empty();
+        self.inner.present(plan)
+    }
+
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+}
+
+enum LiveOverlay {
+    Noop(NoopOverlay),
+    Full(WaylandLayerOverlay),
+    NonOverlapping(NonOverlappingOverlay<WaylandLayerOverlay>),
+}
+
+impl OverlayPresenter for LiveOverlay {
+    fn present(&mut self, plan: RenderPlan) -> waytrans_core::Result<Vec<Rect>> {
+        match self {
+            LiveOverlay::Noop(overlay) => overlay.present(plan),
+            LiveOverlay::Full(overlay) => overlay.present(plan),
+            LiveOverlay::NonOverlapping(overlay) => overlay.present(plan),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            LiveOverlay::Noop(overlay) => overlay.shutdown(),
+            LiveOverlay::Full(overlay) => overlay.shutdown(),
+            LiveOverlay::NonOverlapping(overlay) => overlay.shutdown(),
+        }
+    }
 }
 
 static MANUAL_SCAN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -578,12 +712,16 @@ fn run_text_pipe_loop(args: &Args, pid_path: &PathBuf) -> i32 {
         None
     };
 
-    let overlay = match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
-        Ok(o) => o,
-        Err(e) => {
-            notify_fallback("Overlay Error", &e.to_string(), "waytrans");
-            let _ = fs::remove_file(pid_path);
-            return 1;
+    let overlay = if args.no_overlay {
+        LiveOverlay::Noop(NoopOverlay)
+    } else {
+        match WaylandLayerOverlay::new(mon_w, mon_h, appearance) {
+            Ok(o) => LiveOverlay::Full(o),
+            Err(e) => {
+                notify_fallback("Overlay Error", &e.to_string(), "waytrans");
+                let _ = fs::remove_file(pid_path);
+                return 1;
+            }
         }
     };
 
@@ -1190,8 +1328,9 @@ fn run_live_loop(args: &Args) -> i32 {
         }
     };
     let capture_backend_name = capture.backend_name();
-    let (_, _, active_scan_w, active_scan_h) = capture.scan_geometry();
-    let (_, _, overlay_mon_w, overlay_mon_h) = capture.monitor_geometry();
+    let (scan_origin_x, scan_origin_y, active_scan_w, active_scan_h) = capture.scan_geometry();
+    let (monitor_origin_x, monitor_origin_y, overlay_mon_w, overlay_mon_h) =
+        capture.monitor_geometry();
     let target_output = capture.monitor_name();
     info!(
         "Live capture backend: {} (trust={:?})",
@@ -1199,17 +1338,56 @@ fn run_live_loop(args: &Args) -> i32 {
         capture.capture_trust()
     );
 
-    let overlay = match WaylandLayerOverlay::new_for_output(
-        overlay_mon_w,
-        overlay_mon_h,
-        target_output.as_deref(),
-        appearance,
+    let scan_rect = Rect::from_xywh(
+        scan_origin_x - monitor_origin_x,
+        scan_origin_y - monitor_origin_y,
+        active_scan_w as i32,
+        active_scan_h as i32,
+    );
+    let overlay_policy = match resolve_overlay_policy(
+        capture.capture_trust(),
+        args.no_overlay,
+        args.manual_scan,
+        args.non_overlapping,
+        scan_rect,
     ) {
-        Ok(o) => o,
-        Err(e) => {
-            notify_fallback("Overlay Error", &e.to_string(), "waytrans");
+        Ok(policy) => policy,
+        Err(message) => {
+            eprintln!("Capture contract error: {message}");
+            notify_fallback("Capture Error", &message, "waytrans");
             let _ = fs::remove_file(&pid_path);
             return 1;
+        }
+    };
+    let overlay = match overlay_policy {
+        OverlayPolicy::NoOverlay => LiveOverlay::Noop(NoopOverlay),
+        OverlayPolicy::FullOverlay => match WaylandLayerOverlay::new_for_output(
+            overlay_mon_w,
+            overlay_mon_h,
+            target_output.as_deref(),
+            appearance,
+        ) {
+            Ok(o) => LiveOverlay::Full(o),
+            Err(e) => {
+                notify_fallback("Overlay Error", &e.to_string(), "waytrans");
+                let _ = fs::remove_file(&pid_path);
+                return 1;
+            }
+        },
+        OverlayPolicy::NonOverlapping { scan_rect } => {
+            match WaylandLayerOverlay::new_for_output(
+                overlay_mon_w,
+                overlay_mon_h,
+                target_output.as_deref(),
+                appearance,
+            ) {
+                Ok(o) => LiveOverlay::NonOverlapping(NonOverlappingOverlay::new(o, scan_rect)),
+                Err(e) => {
+                    notify_fallback("Overlay Error", &e.to_string(), "waytrans");
+                    let _ = fs::remove_file(&pid_path);
+                    return 1;
+                }
+            }
         }
     };
 
@@ -1470,8 +1648,18 @@ fn run_oneshot(args: &Args) -> i32 {
             );
             let plan = RenderPlan::visible(1, items, Vec::new(), scan_offset, Vec::new());
             let _ = overlay.present(plan);
-            let wait_secs = if args.timeout == 0 { 10 } else { args.timeout };
-            thread::sleep(Duration::from_secs(wait_secs));
+            if args.timeout == 0 {
+                let running = Arc::new(AtomicBool::new(true));
+                let r = Arc::clone(&running);
+                let _ = ctrlc::set_handler(move || {
+                    r.store(false, Ordering::SeqCst);
+                });
+                while running.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            } else {
+                thread::sleep(Duration::from_secs(args.timeout));
+            }
             overlay.shutdown();
         }
     }
@@ -1881,5 +2069,167 @@ mod tests {
             format_doctor_ocr_status("tesseract", Err("tesseract missing"), None),
             "ocr: FAIL (tesseract: tesseract missing)"
         );
+    }
+
+    fn test_overlay_item(
+        pos_x: i32,
+        pos_y: i32,
+        width: i32,
+        height: i32,
+        source_rect: Rect,
+    ) -> OverlayItem {
+        OverlayItem {
+            bg_patch: None,
+            pos_x,
+            pos_y,
+            font_size: 16,
+            max_width: width,
+            est_height: height,
+            actual_w: width,
+            trans: "translated".to_string(),
+            src_left_mon: source_rect.left,
+            src_w: source_rect.width(),
+            src_top_mon: source_rect.top,
+            src_bottom_mon: source_rect.bottom,
+            bg_rgba: None,
+            bg_gradient: None,
+            text_style: None,
+            mask_mode: MaskMode::Ignore,
+            is_speaker: false,
+        }
+    }
+
+    struct RecordingOverlay {
+        plans: Arc<std::sync::Mutex<Vec<RenderPlan>>>,
+    }
+
+    impl OverlayPresenter for RecordingOverlay {
+        fn present(&mut self, plan: RenderPlan) -> waytrans_core::Result<Vec<Rect>> {
+            self.plans.lock().unwrap().push(plan);
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn resolve_overlay_policy_quarantines_composited_capture() {
+        let scan_rect = Rect::from_xywh(0, 700, 1280, 380);
+        assert_eq!(
+            resolve_overlay_policy(
+                CaptureTrust::CompositedIncludesOverlay,
+                true,
+                false,
+                false,
+                scan_rect,
+            ),
+            Ok(OverlayPolicy::NoOverlay)
+        );
+        assert_eq!(
+            resolve_overlay_policy(
+                CaptureTrust::CompositedIncludesOverlay,
+                false,
+                false,
+                true,
+                scan_rect,
+            ),
+            Ok(OverlayPolicy::NonOverlapping { scan_rect })
+        );
+        assert_eq!(
+            resolve_overlay_policy(CaptureTrust::Isolated, false, false, false, scan_rect),
+            Ok(OverlayPolicy::FullOverlay)
+        );
+        assert_eq!(
+            resolve_overlay_policy(
+                CaptureTrust::CompositedIncludesOverlay,
+                false,
+                true,
+                false,
+                scan_rect,
+            ),
+            Ok(OverlayPolicy::FullOverlay)
+        );
+        assert!(resolve_overlay_policy(
+            CaptureTrust::CompositedIncludesOverlay,
+            false,
+            false,
+            false,
+            scan_rect,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn non_overlapping_overlay_drops_items_intersecting_scan_rect() {
+        let scan_rect = Rect::from_xywh(0, 500, 500, 100);
+        let subtitle_outside =
+            test_overlay_item(100, 100, 120, 40, Rect::from_xywh(100, 520, 120, 40));
+        let cover_overlap =
+            test_overlay_item(100, 520, 120, 40, Rect::from_xywh(100, 100, 120, 40));
+        let mut inplace_source_overlap =
+            test_overlay_item(100, 100, 120, 40, Rect::from_xywh(100, 520, 120, 40));
+        inplace_source_overlap.mask_mode = MaskMode::InkPatch;
+        let plans = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut overlay = NonOverlappingOverlay::new(
+            RecordingOverlay {
+                plans: Arc::clone(&plans),
+            },
+            scan_rect,
+        );
+        let plan = RenderPlan::visible(
+            7,
+            vec![
+                subtitle_outside.clone(),
+                cover_overlap,
+                inplace_source_overlap,
+            ],
+            Vec::new(),
+            (0, 0),
+            Vec::new(),
+        );
+        overlay.present(plan).unwrap();
+        {
+            let recorded = plans.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].items, vec![subtitle_outside]);
+            assert!(recorded[0].visible);
+        }
+        let all_overlap = RenderPlan::visible(
+            8,
+            vec![test_overlay_item(
+                100,
+                520,
+                120,
+                40,
+                Rect::from_xywh(100, 520, 120, 40),
+            )],
+            Vec::new(),
+            (0, 0),
+            Vec::new(),
+        );
+        overlay.present(all_overlap).unwrap();
+        let recorded = plans.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[1].items.is_empty());
+        assert!(!recorded[1].visible);
+    }
+
+    #[test]
+    fn noop_overlay_accepts_plans_without_wayland_surfaces() {
+        let mut overlay = NoopOverlay;
+        let plan = RenderPlan::visible(
+            3,
+            vec![test_overlay_item(
+                20,
+                40,
+                120,
+                40,
+                Rect::from_xywh(20, 40, 120, 40),
+            )],
+            Vec::new(),
+            (0, 0),
+            Vec::new(),
+        );
+        let rects = overlay.present(plan).expect("noop overlay accepts plans");
+        assert!(rects.is_empty());
+        overlay.shutdown();
     }
 }

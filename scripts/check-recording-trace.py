@@ -566,6 +566,22 @@ def check_video(video_path, records):
     ffprobe = shutil.which("ffprobe")
     ffmpeg = shutil.which("ffmpeg")
     duration_s = None
+    if not ffprobe:
+        errors.append(
+            {
+                "type": "missing_tool",
+                "tool": "ffprobe",
+                "message": "ffprobe is required to inspect video metadata",
+            }
+        )
+    if not ffmpeg:
+        errors.append(
+            {
+                "type": "missing_tool",
+                "tool": "ffmpeg",
+                "message": "ffmpeg is required to sample commit frames",
+            }
+        )
     if ffprobe:
         info["ffprobe_available"] = True
         cmd = [
@@ -684,7 +700,11 @@ def check_video(video_path, records):
 
 
 def check_records(
-    records, blink_window_ms=1500, video_path=None, min_overlay_commits=0
+    records,
+    blink_window_ms=1500,
+    video_path=None,
+    min_overlay_commits=0,
+    allow_zero_commits=False,
 ):
     ordered_records = _chronological_records(records)
     blink_events = detect_blinks(ordered_records, blink_window_ms)
@@ -697,6 +717,25 @@ def check_records(
         for rec in ordered_records
         if isinstance(rec, dict) and rec.get("kind") == "overlay_commit"
     )
+    nonempty_plan_count = sum(
+        1
+        for rec in ordered_records
+        if isinstance(rec, dict)
+        and rec.get("kind") == "plan_emitted"
+        and _extract_items(rec.get("items"))
+    )
+    if (
+        nonempty_plan_count > 0
+        and overlay_commit_count == 0
+        and not allow_zero_commits
+    ):
+        leak_errors.append(
+            {
+                "type": "no_overlay_commits_for_plans",
+                "plan_emitted_count": nonempty_plan_count,
+                "overlay_commit_count": overlay_commit_count,
+            }
+        )
     if overlay_commit_count < min_overlay_commits:
         leak_errors.append(
             {
@@ -721,10 +760,20 @@ def check_records(
 
 
 def run_checker(
-    trace_path, video_path=None, blink_window_ms=1500, min_overlay_commits=0
+    trace_path,
+    video_path=None,
+    blink_window_ms=1500,
+    min_overlay_commits=0,
+    allow_zero_commits=False,
 ):
     records, parse_errors = load_trace(trace_path)
-    result = check_records(records, blink_window_ms, video_path, min_overlay_commits)
+    result = check_records(
+        records,
+        blink_window_ms,
+        video_path,
+        min_overlay_commits,
+        allow_zero_commits,
+    )
     if parse_errors:
         result["leak_errors"] = parse_errors + result["leak_errors"]
         result["ok"] = (
@@ -794,11 +843,20 @@ def main(argv=None):
         help="Minimum number of overlay_commit records required.",
     )
     parser.add_argument(
+        "--allow-zero-commits",
+        action="store_true",
+        help="Allow plan_emitted records without any overlay_commit records.",
+    )
+    parser.add_argument(
         "--json", action="store_true", dest="json_output", help="Print JSON summary."
     )
     args = parser.parse_args(argv)
     result = run_checker(
-        args.trace, args.video, args.blink_window_ms, args.min_overlay_commits
+        args.trace,
+        args.video,
+        args.blink_window_ms,
+        args.min_overlay_commits,
+        args.allow_zero_commits,
     )
     if args.json_output:
         print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -3,7 +3,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CONTROL="$REPO_ROOT/.agents/skills/verify-waytrans/scripts/control-waytrans.sh"
 VALIDATE="$REPO_ROOT/.agents/skills/validate-waytrans/scripts/validate.sh"
 BIN_PATH="$REPO_ROOT/target/release/waytrans"
 
@@ -103,7 +102,16 @@ run_unit_gates() {
 	echo "=== [GATE: UNIT + FIXTURES + CACHE + CLEAR LATENCY] ==="
 	"$VALIDATE" --strict-fixtures --bench
 	(cd "$REPO_ROOT" && cargo test --release -p waytrans-core --test verification_gates -- --nocapture)
-	(cd "$REPO_ROOT" && cargo test -p waytrans-core drops_3000ms_delayed_translation_after_scene_clear_under_250ms -- --nocapture)
+	local repro_output
+	if ! repro_output="$(cd "$REPO_ROOT" && cargo test -p waytrans-core --test translation_bottleneck_repro -- --nocapture 2>&1)"; then
+		printf '%s\n' "$repro_output"
+		exit 1
+	fi
+	printf '%s\n' "$repro_output"
+	if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$repro_output"; then
+		echo "FAIL: translation_bottleneck_repro ran 0 passing tests" >&2
+		exit 1
+	fi
 }
 
 run_geometry_gate() {
@@ -226,6 +234,9 @@ print(f"Measured idle CPU ({backend}, {wall_secs:.2f}s window): {cpu_pct:.2f}% (
 print(f"Measured --stop-live latency: {stop_ms} ms (gate < 1500 ms)")
 if stop_ms >= 1500:
     print("FAIL: --stop-live latency exceeded 1500 ms", file=sys.stderr)
+    sys.exit(1)
+if cpu_pct >= 2.0:
+    print("FAIL: idle CPU exceeded 2.0%", file=sys.stderr)
     sys.exit(1)
 PY
 }
