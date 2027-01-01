@@ -348,7 +348,12 @@ pub struct WindowSnapshot {
 
 #[derive(Deserialize)]
 struct RawWorkspaceRef {
+    #[serde(default = "default_special_workspace_id")]
     id: i32,
+}
+
+fn default_special_workspace_id() -> i32 {
+    -1
 }
 
 #[derive(Deserialize)]
@@ -822,5 +827,19 @@ mod tests {
         .unwrap();
         assert_eq!(clients.len(), 1);
         assert_eq!(clients[0].rect.to_grim_geometry(), "1920,0 800x600");
+    }
+
+    #[test]
+    fn parses_clients_when_another_client_is_on_special_workspace_without_id() {
+        let clients = parse_clients_json(
+            r#"[
+                {"address":"0xabc","pid":4242,"at":[1920,0],"size":[800,600],"workspace":{"id":7},"mapped":true,"hidden":false},
+                {"address":"0xdef","pid":175389,"at":[32,72],"size":[920,976],"workspace":{"address":"special:special","type":"special","name":"special:special"},"mapped":true,"hidden":false}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].workspace_id, 7);
+        assert_eq!(clients[1].workspace_id, -1);
     }
 }
