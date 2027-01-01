@@ -1024,6 +1024,7 @@ impl SceneEngine {
                     block: block_from_source(&source),
                     role,
                     style: default_style_for_role(role),
+                    speaker: None,
                 });
             self.request_translation_for_slot(idx, &obs, source.patch_sig.clone(), now, effects);
         }
@@ -1364,7 +1365,7 @@ fn default_style_for_role(role: BlockRole) -> PresentationStyle {
 }
 
 fn build_classified(blocks: &[ObservedBlock]) -> Vec<ClassifiedBlock> {
-    let speaker = blocks
+    let frame_speaker = blocks
         .iter()
         .find(|o| o.role == BlockRole::Speaker)
         .map(|o| o.block.combined_text.trim().to_string())
@@ -1375,7 +1376,10 @@ fn build_classified(blocks: &[ObservedBlock]) -> Vec<ClassifiedBlock> {
             block: o.block.clone(),
             role: o.role,
             speaker: if o.role == BlockRole::Dialogue {
-                speaker.clone()
+                o.speaker
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| frame_speaker.clone())
             } else {
                 None
             },
@@ -1438,6 +1442,7 @@ mod tests {
             block: block(text, rect.0, rect.1, rect.2, rect.3),
             role,
             style: style(10),
+            speaker: None,
         }
     }
 
@@ -1883,6 +1888,27 @@ mod tests {
             classified[3].speaker, None,
             "prompt block must never inherit NPC speaker tag"
         );
+    }
+
+    #[test]
+    fn build_classified_preserves_per_block_speakers_for_multi_speaker_dialogue() {
+        let mut first = observed("おはよう、陽介。", (320, 780, 320, 36), BlockRole::Dialogue);
+        first.speaker = Some("天城雪子".to_string());
+        let mut second = observed("おう、雪子か。", (320, 840, 320, 36), BlockRole::Dialogue);
+        second.speaker = Some("花村陽介".to_string());
+        let mut prompt = observed("どうする？", (120, 420, 220, 36), BlockRole::Prompt);
+        prompt.speaker = Some("天城雪子".to_string());
+        let blocks = vec![
+            observed("真田明彦", (150, 740, 100, 26), BlockRole::Speaker),
+            first,
+            second,
+            prompt,
+        ];
+        let classified = build_classified(&blocks);
+        assert_eq!(classified[0].speaker, None);
+        assert_eq!(classified[1].speaker.as_deref(), Some("天城雪子"));
+        assert_eq!(classified[2].speaker.as_deref(), Some("花村陽介"));
+        assert_eq!(classified[3].speaker, None);
     }
 
     #[test]

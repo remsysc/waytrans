@@ -49,6 +49,7 @@ fn observed(b: DialogueBlock, role: BlockRole, style: PresentationStyle) -> Obse
         block: b,
         role,
         style,
+        speaker: None,
     }
 }
 

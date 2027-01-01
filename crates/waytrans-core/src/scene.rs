@@ -273,4 +273,5 @@ pub struct ObservedBlock {
     pub block: DialogueBlock,
     pub role: BlockRole,
     pub style: PresentationStyle,
+    pub speaker: Option<String>,
 }

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -47,6 +47,7 @@ static LEAKED_ROLE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
 static LEADING_STRAY_PUNCT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[,;、，；]+\s*").expect("valid regex"));
 static CACHE_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+const CACHE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
@@ -168,7 +169,9 @@ pub fn apply_glossary(text: &str, glossary: &HashMap<String, String>) -> String 
     out
 }
 
-use crate::context::{build_context_cache_key, compact_jp, enforce_locked_names, ContextPack};
+use crate::context::{
+    build_context_cache_key, compact_jp, validate_with_single_retry, ContextPack,
+};
 use crate::vn_layout::{classify_block_roles, strip_decorative_vn_brackets, ClassifiedBlock};
 
 pub fn pure_glossary_translation(
@@ -1006,7 +1009,11 @@ pub fn detect_block_roles_and_speakers(
     block_metas_from_classified(&classified)
 }
 
-pub fn parse_llm_json_array(raw_text: &str, expected_len: usize) -> Option<Vec<String>> {
+fn parse_llm_json_array_inner(
+    raw_text: &str,
+    expected_len: usize,
+    allow_empty: bool,
+) -> Option<Vec<String>> {
     if raw_text.trim().is_empty() || expected_len == 0 {
         return None;
     }
@@ -1055,11 +1062,23 @@ pub fn parse_llm_json_array(raw_text: &str, expected_len: usize) -> Option<Vec<S
     for v in arr {
         let s = v.as_str()?.trim();
         if s.is_empty() {
+            if allow_empty {
+                out.push(String::new());
+                continue;
+            }
             return None;
         }
         out.push(clean_translated_text(s));
     }
     Some(out)
+}
+
+pub fn parse_llm_json_array(raw_text: &str, expected_len: usize) -> Option<Vec<String>> {
+    parse_llm_json_array_inner(raw_text, expected_len, false)
+}
+
+fn parse_llm_json_array_lenient(raw_text: &str, expected_len: usize) -> Option<Vec<String>> {
+    parse_llm_json_array_inner(raw_text, expected_len, true)
 }
 
 fn is_cjk_lang(lang: &str) -> bool {
@@ -1197,8 +1216,54 @@ fn parse_google_response(val: &Value) -> Option<String> {
     None
 }
 
+#[derive(Clone)]
+struct GlossaryCacheSnapshot {
+    key: String,
+    data: GlossaryData,
+    flat: HashMap<String, String>,
+}
+
+struct CacheSaveState {
+    dirty: bool,
+    last_save: Option<Instant>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((modified, meta.len()))
+}
+
+fn glossary_cache_key(profile: Option<&str>) -> String {
+    let profile_trimmed = profile.map(str::trim).filter(|p| !p.is_empty());
+    let base_path = default_glossary_path();
+    let base_stamp = file_stamp(&base_path);
+    let profile_path = profile_trimmed
+        .filter(|p| !p.contains('/') && !p.contains('\\') && !p.contains(".."))
+        .map(|p| {
+            let file_name = if p.ends_with(".json") {
+                p.to_string()
+            } else {
+                format!("{p}.json")
+            };
+            default_profiles_dir().join(file_name)
+        });
+    let profile_stamp = profile_path.as_ref().and_then(|p| file_stamp(p));
+    format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}",
+        profile_trimmed, base_path, base_stamp, profile_path, profile_stamp
+    )
+}
+
 pub struct TranslatorService {
     cache: BoundedLruCache,
+    glossary_cache: Mutex<Option<GlossaryCacheSnapshot>>,
+    save_state: Mutex<CacheSaveState>,
     agent: ureq::Agent,
     cache_path: PathBuf,
     pub engine: Engine,
@@ -1226,6 +1291,11 @@ impl TranslatorService {
             .build();
         Self {
             cache: BoundedLruCache::new(2048),
+            glossary_cache: Mutex::new(None),
+            save_state: Mutex::new(CacheSaveState {
+                dirty: false,
+                last_save: None,
+            }),
             agent,
             cache_path: default_cache_path(),
             engine,
@@ -1241,12 +1311,38 @@ impl TranslatorService {
         self
     }
 
+    fn cached_glossary_snapshot(&self) -> GlossaryCacheSnapshot {
+        let key = glossary_cache_key(self.profile.as_deref());
+        if let Ok(guard) = self.glossary_cache.lock() {
+            if let Some(snapshot) = guard.as_ref() {
+                if snapshot.key == key {
+                    return snapshot.clone();
+                }
+            }
+        }
+        let data = load_combined_glossary_data(None, self.profile.as_deref(), None);
+        let flat = data.to_flat_map();
+        let snapshot = GlossaryCacheSnapshot { key, data, flat };
+        if let Ok(mut guard) = self.glossary_cache.lock() {
+            *guard = Some(snapshot.clone());
+        }
+        snapshot
+    }
+
     fn active_glossary(&self) -> HashMap<String, String> {
-        load_combined_glossary(None, self.profile.as_deref(), None)
+        self.cached_glossary_snapshot().flat
     }
 
     fn active_glossary_data(&self) -> GlossaryData {
-        load_combined_glossary_data(None, self.profile.as_deref(), None)
+        self.cached_glossary_snapshot().data
+    }
+
+    fn mark_cache_dirty(&self) {
+        let mut state = match self.save_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.dirty = true;
     }
 
     pub fn load_persistent_cache(&self) -> usize {
@@ -1271,12 +1367,47 @@ impl TranslatorService {
             }
         }
         if dropped_or_sanitized {
+            self.mark_cache_dirty();
             self.save_persistent_cache();
         }
         count
     }
 
     pub fn save_persistent_cache(&self) {
+        let mut state = match self.save_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !state.dirty {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = state.last_save {
+            if now.duration_since(last) < CACHE_SAVE_DEBOUNCE {
+                return;
+            }
+        }
+        state.dirty = false;
+        state.last_save = Some(now);
+        drop(state);
+        self.write_persistent_cache();
+    }
+
+    pub fn flush_persistent_cache(&self) {
+        let mut state = match self.save_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !state.dirty {
+            return;
+        }
+        state.dirty = false;
+        state.last_save = Some(Instant::now());
+        drop(state);
+        self.write_persistent_cache();
+    }
+
+    fn write_persistent_cache(&self) {
         if let Some(parent) = self.cache_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -1356,6 +1487,7 @@ impl TranslatorService {
                 );
             }
         }
+        self.mark_cache_dirty();
     }
 
     fn store_speaker_translation(
@@ -1378,6 +1510,7 @@ impl TranslatorService {
             format!("{prefix}{source_lang}:{target_lang}:speaker:{norm}"),
             valid_trans,
         );
+        self.mark_cache_dirty();
     }
 
     fn lookup_speaker_cached(
@@ -1604,10 +1737,34 @@ impl TranslatorService {
     }
 }
 
+impl Drop for TranslatorService {
+    fn drop(&mut self) {
+        self.flush_persistent_cache();
+    }
+}
+
 pub fn build_llm_prompts(
     metas: &[BlockMeta],
     recent_history: &[&DialogueTurn],
     glossary_data: &GlossaryData,
+    source_lang: &str,
+    target_lang: &str,
+) -> (String, String) {
+    build_llm_prompts_with_context(
+        metas,
+        recent_history,
+        glossary_data,
+        None,
+        source_lang,
+        target_lang,
+    )
+}
+
+pub fn build_llm_prompts_with_context(
+    metas: &[BlockMeta],
+    recent_history: &[&DialogueTurn],
+    glossary_data: &GlossaryData,
+    context_pack: Option<&ContextPack>,
     source_lang: &str,
     target_lang: &str,
 ) -> (String, String) {
@@ -1698,6 +1855,23 @@ pub fn build_llm_prompts(
         }
         user_prompt.push('\n');
     }
+    if let Some(pack) = context_pack {
+        if !pack.term_locks.is_empty() {
+            user_prompt.push_str("Term Locks:\n");
+            for (src, tgt) in &pack.term_locks {
+                user_prompt.push_str(&format!("- {} => {}\n", src, tgt));
+            }
+            user_prompt.push('\n');
+        }
+        if let Some(ref summary) = pack.summary {
+            let trimmed = summary.trim();
+            if !trimmed.is_empty() {
+                user_prompt.push_str("Story Summary:\n");
+                user_prompt.push_str(trimmed);
+                user_prompt.push_str("\n\n");
+            }
+        }
+    }
     let cjk_src = is_cjk_lang(source_lang);
     user_prompt.push_str(&format!("Lines to translate ({}):\n", metas.len()));
     for (idx, m) in metas.iter().enumerate() {
@@ -1759,6 +1933,47 @@ impl TranslatorService {
         let start = filtered_hist.len().saturating_sub(8);
         let recent_history = &filtered_hist[start..];
 
+        let glossary_data = self.glossary_data_with_context(context_pack);
+        let (system_prompt, user_prompt) = build_llm_prompts_with_context(
+            metas,
+            recent_history,
+            &glossary_data,
+            context_pack,
+            source_lang,
+            target_lang,
+        );
+
+        let raw = self.request_llm(&system_prompt, &user_prompt)?;
+        let mut parsed = parse_llm_json_array_lenient(&raw, metas.len())?;
+        let mut invalid_indices = Vec::new();
+        for (i, item) in parsed.iter_mut().enumerate() {
+            match sanitize_and_validate_translation(item, source_lang, target_lang) {
+                Some(cleaned) => *item = cleaned,
+                None => {
+                    *item = String::new();
+                    invalid_indices.push(i);
+                }
+            }
+        }
+        if !invalid_indices.is_empty() {
+            let texts: Vec<String> = invalid_indices
+                .iter()
+                .map(|&i| metas[i].text.clone())
+                .collect();
+            let fallback = self.batch_translate_texts(&texts, source_lang, target_lang);
+            for (pos, &idx) in invalid_indices.iter().enumerate() {
+                if let Some(translated) = fallback.get(pos) {
+                    let cleaned = translated.trim().to_string();
+                    if !cleaned.is_empty() {
+                        parsed[idx] = cleaned;
+                    }
+                }
+            }
+        }
+        Some(parsed)
+    }
+
+    fn glossary_data_with_context(&self, context_pack: Option<&ContextPack>) -> GlossaryData {
         let mut glossary_data = self.active_glossary_data();
         if let Some(pack) = context_pack {
             for card in &pack.speaker_cards {
@@ -1794,15 +2009,38 @@ impl TranslatorService {
                 }
             }
         }
-        let (system_prompt, user_prompt) =
-            build_llm_prompts(metas, recent_history, &glossary_data, source_lang, target_lang);
+        glossary_data
+    }
 
-        let raw = self.request_llm(&system_prompt, &user_prompt)?;
-        let mut parsed = parse_llm_json_array(&raw, metas.len())?;
-        if !validate_llm_translations(&mut parsed, source_lang, target_lang) {
-            return None;
-        }
-        Some(parsed)
+    fn retry_locked_names_once(
+        &self,
+        meta: &BlockMeta,
+        initial: &str,
+        cards_hint: &str,
+        source_lang: &str,
+        target_lang: &str,
+    ) -> String {
+        let system_prompt = format!(
+            "You are a localization proofreader. Rewrite the rejected {source_lang} line into {target_lang} using only the exact locked character names and term spellings from the locked context. Return ONLY valid JSON of the form {{\"translations\": [\"...\"]}} with exactly 1 translated string."
+        );
+        let user_prompt = format!(
+            "Locked Context:\n{}\nOriginal Line:\n{}\nRejected Translation:\n{}\nLines to translate (1):\n1. {}\n",
+            cards_hint.trim(),
+            meta.text.trim(),
+            initial.trim(),
+            meta.text.trim()
+        );
+        let Some(raw) = self.request_llm(&system_prompt, &user_prompt) else {
+            return initial.to_string();
+        };
+        let Some(mut parsed) = parse_llm_json_array_lenient(&raw, 1) else {
+            return initial.to_string();
+        };
+        let Some(line) = parsed.pop() else {
+            return initial.to_string();
+        };
+        sanitize_and_validate_translation(&line, source_lang, target_lang)
+            .unwrap_or_else(|| initial.to_string())
     }
 
     pub fn translate_single(&self, text: &str, source_lang: &str, target_lang: &str) -> Result<String> {
@@ -1841,13 +2079,21 @@ impl TranslatorService {
             }
         }
 
-        if let Some(hit) = self.cache.get(&format!("{source_lang}:{target_lang}:{cleaned}")) {
+        let prefix = self.cache_prefix(Engine::Google);
+        if let Some(hit) = self
+            .cache
+            .get(&format!("{prefix}{source_lang}:{target_lang}:{cleaned}"))
+        {
             return Ok(hit);
         }
         let prepared = prepare_for_google_mt(cleaned, source_lang, &active_glossary);
         if let Some(raw) = self.fast_google_request(&prepared, source_lang, target_lang) {
             let out = clean_translated_text(&raw);
-            self.cache.set(format!("{source_lang}:{target_lang}:{cleaned}"), out.clone());
+            self.cache.set(
+                format!("{prefix}{source_lang}:{target_lang}:{cleaned}"),
+                out.clone(),
+            );
+            self.mark_cache_dirty();
             return Ok(out);
         }
         Err(WaytransError::Translation("all translation backends failed".into()))
@@ -1867,6 +2113,7 @@ impl TranslatorService {
         let mut missing_texts = Vec::new();
 
         let active_glossary = self.active_glossary();
+        let prefix = self.cache_prefix(Engine::Google);
         for (i, t) in texts.iter().enumerate() {
             let cleaned = t.trim();
             if cleaned.is_empty() {
@@ -1882,7 +2129,10 @@ impl TranslatorService {
                 results[i] = exact;
                 continue;
             }
-            if let Some(hit) = self.cache.get(&format!("{source_lang}:{target_lang}:{cleaned}")) {
+            if let Some(hit) = self
+                .cache
+                .get(&format!("{prefix}{source_lang}:{target_lang}:{cleaned}"))
+            {
                 results[i] = hit;
             } else {
                 missing_indices.push(i);
@@ -1910,9 +2160,10 @@ impl TranslatorService {
                     let idx = missing_indices[i];
                     results[idx] = parts[i].clone();
                     self.cache.set(
-                        format!("{source_lang}:{target_lang}:{}", missing_texts[i]),
+                        format!("{prefix}{source_lang}:{target_lang}:{}", missing_texts[i]),
                         parts[i].clone(),
                     );
+                    self.mark_cache_dirty();
                 }
             }
             if matched < missing_texts.len() {
@@ -1926,9 +2177,10 @@ impl TranslatorService {
                         let cleaned = clean_translated_text(&single);
                         results[missing_indices[i]] = cleaned.clone();
                         self.cache.set(
-                            format!("{source_lang}:{target_lang}:{}", missing_texts[i]),
+                            format!("{prefix}{source_lang}:{target_lang}:{}", missing_texts[i]),
                             cleaned,
                         );
+                        self.mark_cache_dirty();
                     }
                 }
             }
@@ -1939,7 +2191,8 @@ impl TranslatorService {
                     let cleaned = clean_translated_text(&single);
                     results[*idx] = cleaned.clone();
                     self.cache
-                        .set(format!("{source_lang}:{target_lang}:{orig}"), cleaned);
+                        .set(format!("{prefix}{source_lang}:{target_lang}:{orig}"), cleaned);
+                    self.mark_cache_dirty();
                 }
             }
         }
@@ -1991,8 +2244,16 @@ impl TranslatorService {
                 }
                 if !(proved_speaker_slot && m.role == "speaker") {
                     if let Some(pack) = context_pack {
-                        let (corrected, _) = enforce_locked_names(&tr, pack);
-                        tr = corrected;
+                        let initial = tr.clone();
+                        tr = validate_with_single_retry(&initial, pack, |hint| {
+                            self.retry_locked_names_once(
+                                m,
+                                &initial,
+                                hint,
+                                source_lang,
+                                target_lang,
+                            )
+                        });
                     }
                 }
                 let turn_ctx = Self::build_turn_cache_ctx(
@@ -2182,7 +2443,7 @@ impl TranslatorService {
             let mut llm_results = vec![String::new(); blocks.len()];
             let mut llm_hit_glossary = vec![false; blocks.len()];
             let mut llm_hit_cache = vec![false; blocks.len()];
-            let mut missing_llm = false;
+            let mut missing_indices = Vec::new();
             for (i, m) in metas.iter().enumerate() {
                 if m.text.is_empty() {
                     continue;
@@ -2251,22 +2512,32 @@ impl TranslatorService {
                     llm_results[i] = hit;
                     llm_hit_cache[i] = true;
                 } else {
-                    missing_llm = true;
+                    missing_indices.push(i);
                 }
             }
-            if !missing_llm {
+            if missing_indices.is_empty() {
                 return llm_results;
             }
+            let missing_metas: Vec<BlockMeta> = missing_indices
+                .iter()
+                .map(|&i| metas[i].clone())
+                .collect();
             if let Some(out) = self.translate_blocks_llm_with_context(
-                &metas,
+                &missing_metas,
                 dialogue_history,
                 context_pack,
                 source_lang,
                 target_lang,
             ) {
+                let mut out_full = vec![String::new(); metas.len()];
+                for (pos, &orig_idx) in missing_indices.iter().enumerate() {
+                    if let Some(line) = out.get(pos) {
+                        out_full[orig_idx] = line.clone();
+                    }
+                }
                 self.merge_llm_batch_results(
                     &metas,
-                    out,
+                    out_full,
                     &mut llm_results,
                     &llm_hit_glossary,
                     &llm_hit_cache,
@@ -2689,6 +2960,314 @@ pub fn ground_proved_speaker_translation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    struct MockLlmServer {
+        url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockLlmServer {
+        fn start(responses: Vec<String>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock llm");
+            listener
+                .set_nonblocking(true)
+                .expect("set mock llm listener nonblocking");
+            let url = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().expect("mock llm addr")
+            );
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests_thread = Arc::clone(&requests);
+            let stop_thread = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let mut served = 0usize;
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut raw = Vec::new();
+                            let mut buf = [0u8; 4096];
+                            let mut header_end = None;
+                            let mut content_len = 0usize;
+                            loop {
+                                let n = match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => n,
+                                };
+                                raw.extend_from_slice(&buf[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) =
+                                        raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos + 4);
+                                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                                        for line in headers.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.trim()
+                                                    .eq_ignore_ascii_case("content-length")
+                                                {
+                                                    content_len =
+                                                        v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(he) = header_end {
+                                    if raw.len() >= he + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            let req_text = String::from_utf8_lossy(&raw).into_owned();
+                            let body = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                            let user_msg = serde_json::from_str::<Value>(body)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("messages")
+                                        .and_then(|m| m.as_array())
+                                        .and_then(|arr| arr.last())
+                                        .and_then(|m| m.get("content"))
+                                        .and_then(|c| c.as_str())
+                                        .map(str::to_string)
+                                })
+                                .unwrap_or_else(|| body.to_string());
+                            requests_thread.lock().unwrap().push(user_msg);
+                            let content = responses
+                                .get(served)
+                                .cloned()
+                                .unwrap_or_else(|| "[]".to_string());
+                            served += 1;
+                            let payload = serde_json::json!({
+                                "choices": [{ "message": { "content": content } }]
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockLlmServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn test_block(text: &str, top: i32) -> DialogueBlock {
+        DialogueBlock {
+            lines: Vec::new(),
+            left: 85,
+            top,
+            right: 760,
+            bottom: top + 50,
+            combined_text: text.to_string(),
+            avg_line_height: 50,
+        }
+    }
+
+    fn test_meta(index: usize, text: &str) -> BlockMeta {
+        BlockMeta {
+            index,
+            text: text.to_string(),
+            role: "dialogue",
+            speaker: String::new(),
+        }
+    }
+
+    #[test]
+    fn partial_cache_hit_sends_only_uncached_lines_to_llm() {
+        let cached_a = "これはキャッシュ済みの最初の長い台詞です";
+        let cached_b = "これはキャッシュ済みの二番目の長い台詞です";
+        let fresh = "これはまだキャッシュされていない新しい台詞です";
+        let server = MockLlmServer::start(vec![
+            r#"{"translations":["Fresh third line"]}"#.to_string(),
+        ]);
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some(server.url.clone()),
+            Some("mock-model".to_string()),
+            None,
+        );
+        let scene_sig = format!("{}|{}|{}", cached_a, cached_b, fresh);
+        svc.store_translation(
+            Engine::OpenAi,
+            "ja",
+            "en",
+            cached_a,
+            "Cached first line",
+            Some(&scene_sig),
+            None,
+        );
+        svc.store_translation(
+            Engine::OpenAi,
+            "ja",
+            "en",
+            cached_b,
+            "Cached second line",
+            Some(&scene_sig),
+            None,
+        );
+
+        let blocks = vec![
+            test_block(cached_a, 700),
+            test_block(cached_b, 760),
+            test_block(fresh, 820),
+        ];
+        let out = svc.translate_contextual_blocks(&blocks, 1080, &[], "ja", "en");
+        assert_eq!(
+            out,
+            vec!["Cached first line", "Cached second line", "Fresh third line"]
+        );
+        let prompts = server.requests.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("Lines to translate (1):"));
+        assert!(prompts[0].contains(fresh));
+        assert!(!prompts[0].contains(cached_a));
+        assert!(!prompts[0].contains(cached_b));
+    }
+
+    #[test]
+    fn per_line_cjk_leak_falls_back_only_for_invalid_line_in_batch() {
+        let line1 = "これは最初の正常な台詞です";
+        let line2 = "これは二番目の台詞で文字化けします";
+        let line3 = "これは三番目の正常な台詞です";
+        let leaked = ["First line is fine", "こんにちは世界", "Third line is fine"];
+        let server = MockLlmServer::start(vec![serde_json::json!(leaked).to_string()]);
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some(server.url.clone()),
+            Some("mock-model".to_string()),
+            None,
+        );
+        svc.store_translation(
+            Engine::Google,
+            "ja",
+            "en",
+            line2,
+            "Second line recovered fallback",
+            None,
+            None,
+        );
+        let metas = vec![
+            test_meta(0, line1),
+            test_meta(1, line2),
+            test_meta(2, line3),
+        ];
+        let out = svc
+            .translate_blocks_llm(&metas, &[], "ja", "en")
+            .expect("llm batch translation");
+        assert_eq!(
+            out,
+            vec![
+                "First line is fine",
+                "Second line recovered fallback",
+                "Third line is fine"
+            ]
+        );
+        let prompts = server.requests.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("Lines to translate (3):"));
+    }
+
+    #[test]
+    fn context_pack_prompt_sections_include_term_locks_and_story_summary() {
+        let pack = ContextPack {
+            glossary_version: 3,
+            speaker_cards: Vec::new(),
+            term_locks: vec![("マヨナカテレビ".to_string(), "Mayonaka TV".to_string())],
+            current_scene_turns: Vec::new(),
+            cross_scene_turns: Vec::new(),
+            summary: Some("Yosuke and Chie investigate the Midnight Channel.".to_string()),
+        };
+        let metas = vec![test_meta(0, "マヨナカテレビを見てみようか")];
+        let (_, user) = build_llm_prompts_with_context(
+            &metas,
+            &[],
+            &GlossaryData::default(),
+            Some(&pack),
+            "ja",
+            "en",
+        );
+        assert!(user.contains("Term Locks:\n- マヨナカテレビ => Mayonaka TV\n"));
+        assert!(user.contains(
+            "Story Summary:\nYosuke and Chie investigate the Midnight Channel.\n\n"
+        ));
+        assert!(user.contains("Lines to translate (1):"));
+    }
+
+    #[test]
+    fn drifted_locked_name_triggers_single_retry_in_translator() {
+        let server = MockLlmServer::start(vec![
+            r#"{"translations":["Yousuke Hanamura is here."]}"#.to_string(),
+            r#"{"translations":["Yosuke Hanamura is standing right there."]}"#.to_string(),
+            r#"{"translations":["SHOULD NOT BE REQUESTED"]}"#.to_string(),
+        ]);
+        let svc = TranslatorService::new(
+            Engine::OpenAi,
+            Some(server.url.clone()),
+            Some("mock-model".to_string()),
+            None,
+        );
+        let pack = ContextPack {
+            glossary_version: 1,
+            speaker_cards: vec![crate::context::CharacterCard {
+                id: crate::context::CharacterId(1),
+                canonical_jp: "花村陽介".to_string(),
+                aliases: Vec::new(),
+                romanized: "Yosuke Hanamura".to_string(),
+                pronouns: None,
+                note: None,
+                lines_spoken: 1,
+            }],
+            term_locks: Vec::new(),
+            current_scene_turns: Vec::new(),
+            cross_scene_turns: Vec::new(),
+            summary: None,
+        };
+        let block = test_block("彼はここにいる。", 700);
+        let out = svc.translate_contextual_blocks_with_context(
+            &[block],
+            None,
+            Some(&pack),
+            1080,
+            "ja",
+            "en",
+        );
+        assert_eq!(out, vec!["Yosuke Hanamura is standing right there."]);
+        let prompts = server.requests.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("Locked Context:"));
+        assert!(prompts[1].contains("Yosuke Hanamura"));
+    }
 
     #[test]
     fn proved_speaker_slot_grounding_blocks_context_topic_hallucination_and_prefers_ed1_card() {
@@ -3347,6 +3926,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        svc.flush_persistent_cache();
         let raw = fs::read_to_string(&path).unwrap();
         let parsed: HashMap<String, String> =
             serde_json::from_str(&raw).expect("concurrent saves must leave valid JSON");

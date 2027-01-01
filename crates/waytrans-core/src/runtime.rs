@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -7,7 +8,8 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 use crate::context::{
-    ContextPack, ContextStore, Role, TurnRecord, DEFAULT_CONTEXT_BUDGET_CHARS,
+    default_context_cache_path, summarize_turns_locally, ContextPack, ContextStore, Role,
+    TurnRecord, DEFAULT_CONTEXT_BUDGET_CHARS,
 };
 use crate::diff::{
     compute_image_signature, has_significant_change, patch_changed_only_by_inverted_luma_transform,
@@ -17,7 +19,7 @@ use crate::diff::{
 use crate::engine::{
     EngineConfig, EngineEffect, EngineEvent, SceneEngine, SlotTranslationRequest,
 };
-use crate::layout::compute_smart_placement;
+use crate::layout::{compute_smart_placement, is_cjk_char};
 use crate::ocr::read_blocks_from_frame;
 use crate::scene::{
     Epoch, Fence, ObservedBlock, PresentationStyle, SlotContent, SlotId,
@@ -326,34 +328,14 @@ fn worker_loop(
 impl TranslationWorker {
     pub fn spawn(translator: Arc<crate::translator::TranslatorService>) -> Self {
         Self::spawn_batch_with_fn(move |batch| {
-            let mut context_blocks = batch.context_blocks.clone();
-            let mut indices = Vec::with_capacity(batch.targets.len());
-            for target in &batch.targets {
-                let idx = context_blocks
-                    .iter()
-                    .position(|b| {
-                        b.combined_text == target.block.combined_text
-                            && b.top == target.block.top
-                            && b.left == target.block.left
-                    })
-                    .or_else(|| {
-                        context_blocks
-                            .iter()
-                            .position(|b| b.combined_text == target.block.combined_text)
-                    })
-                    .unwrap_or_else(|| {
-                        context_blocks.push(target.block.clone());
-                        context_blocks.len() - 1
-                    });
-                indices.push(idx);
-            }
+            let context_blocks = &batch.context_blocks;
             let classified_opt = if batch.classified_blocks.len() == context_blocks.len() {
                 Some(batch.classified_blocks.as_slice())
             } else {
                 None
             };
             let translations = translator.translate_contextual_blocks_with_context_and_slots(
-                &context_blocks,
+                context_blocks,
                 classified_opt,
                 batch.context_pack.as_deref(),
                 batch.viewport_height,
@@ -365,8 +347,8 @@ impl TranslationWorker {
                 translator.save_persistent_cache();
             }
             let mut outputs = Vec::with_capacity(batch.targets.len());
-            for (idx_pos, target) in batch.targets.iter().enumerate() {
-                let idx = indices[idx_pos];
+            for target in &batch.targets {
+                let idx = target.target_idx;
                 let translation = translations
                     .get(idx)
                     .map(|s| s.trim().to_string())
@@ -388,7 +370,6 @@ impl TranslationWorker {
                 } else {
                     None
                 };
-                let _ = target;
                 outputs.push(TranslationOutput {
                     translation,
                     speaker,
@@ -612,6 +593,10 @@ pub struct LiveSession<C, O, P> {
     config: LiveSessionConfig,
     engine: SceneEngine,
     context_store: ContextStore,
+    context_cache_path: Option<PathBuf>,
+    context_save_dirty: bool,
+    last_context_save: Option<Instant>,
+    glossary_terms: Vec<(String, String)>,
     hud_filter: StaticHudFilter,
     vn_layout: VnLayoutTracker,
     layout_profile_key: Option<String>,
@@ -688,6 +673,20 @@ where
             .and_then(|t| t.profile.clone())
             .unwrap_or_default();
         let layout_profile_key = (!profile.is_empty()).then(|| profile.clone());
+        let context_cache_path =
+            (!profile.trim().is_empty()).then(|| default_context_cache_path(&profile));
+        let context_store = match context_cache_path.as_ref() {
+            Some(path) => ContextStore::load_from_path(path)
+                .unwrap_or_else(|_| ContextStore::for_profile(&profile)),
+            None => ContextStore::for_profile(&profile),
+        };
+        let glossary_data = crate::translator::load_combined_glossary_data(
+            None,
+            (!profile.trim().is_empty()).then_some(profile.as_str()),
+            None,
+        );
+        let mut glossary_terms: Vec<(String, String)> = glossary_data.terms.into_iter().collect();
+        glossary_terms.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         let vn_layout = layout_profile_key
             .as_deref()
             .and_then(|key| VnLayoutProfile::load_from_path(&VnLayoutProfile::default_path(key)).ok())
@@ -702,7 +701,11 @@ where
             worker,
             config,
             engine,
-            context_store: ContextStore::for_profile(profile),
+            context_store,
+            context_cache_path,
+            context_save_dirty: false,
+            last_context_save: None,
+            glossary_terms,
             hud_filter: StaticHudFilter::default(),
             vn_layout,
             layout_profile_key,
@@ -1338,11 +1341,26 @@ where
             .unwrap_or(Role::Dialogue);
         let scene_gen = self.engine.epoch().0;
         let speaker = speaker.filter(|s| !s.trim().is_empty());
+        let grounded = self.translation_is_grounded(&source, &translation);
         if role == Role::Speaker
+            && grounded
             && !source.trim().is_empty()
             && !translation.trim().is_empty()
         {
             self.context_store.record_glossary_alias(&source, &translation);
+        }
+        if grounded && !source.trim().is_empty() && !translation.trim().is_empty() {
+            let terms: Vec<(String, String)> = self
+                .glossary_terms
+                .iter()
+                .filter(|(src_term, _)| {
+                    !src_term.trim().is_empty() && source.contains(src_term.as_str())
+                })
+                .cloned()
+                .collect();
+            for (src_term, tgt_term) in terms {
+                self.context_store.lock_term(&src_term, &tgt_term);
+            }
         }
         self.context_store.observe(vec![TurnRecord {
             scene_gen,
@@ -1351,6 +1369,47 @@ where
             source,
             translation,
         }]);
+        if let Some(batch) = self.context_store.take_pending_summary_batch() {
+            let summary = summarize_turns_locally(&batch);
+            self.context_store.apply_summary(summary);
+        }
+        self.persist_context_store(false);
+    }
+
+    fn translation_is_grounded(&self, source: &str, translation: &str) -> bool {
+        let tr = translation.trim();
+        if tr.is_empty() || tr.chars().any(is_cjk_char) {
+            return false;
+        }
+        let Some(id) = self.context_store.find_speaker_id(source) else {
+            return true;
+        };
+        let Some(card) = self.context_store.character(id) else {
+            return true;
+        };
+        let canonical = card.romanized.trim();
+        if canonical.is_empty() || canonical.eq_ignore_ascii_case(tr) {
+            return true;
+        }
+        for canon_word in canonical.split_whitespace() {
+            let canon_clean = canon_word.trim_matches(|c: char| !c.is_ascii_alphabetic());
+            if canon_clean.len() < 5 {
+                continue;
+            }
+            let cw_lower = canon_clean.to_ascii_lowercase();
+            for tok in tr.split(|c: char| !c.is_ascii_alphabetic()) {
+                if tok.len() < 5 || !tok.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    continue;
+                }
+                let tl = tok.to_ascii_lowercase();
+                if tl != cw_lower
+                    && crate::context::edit_distance(&tl, &cw_lower) == 1
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn apply_effects(&mut self, effects: Vec<EngineEffect>) {
@@ -1694,6 +1753,7 @@ where
                 block: cb.block,
                 role: cb.role,
                 style,
+                speaker: cb.speaker,
             });
         }
         Ok(observed)
@@ -1730,8 +1790,42 @@ where
     }
 
     pub fn shutdown(&mut self) {
+        self.flush_context_store();
         self.worker.signal_shutdown();
         self.overlay.shutdown();
+    }
+}
+
+impl<C, O, P> LiveSession<C, O, P> {
+    fn persist_context_store(&mut self, force: bool) {
+        let Some(path) = self.context_cache_path.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        if !force {
+            if let Some(last) = self.last_context_save {
+                if now.duration_since(last) < Duration::from_secs(2) {
+                    self.context_save_dirty = true;
+                    return;
+                }
+            }
+        }
+        if self.context_store.save_to_path(&path).is_ok() {
+            self.context_save_dirty = false;
+            self.last_context_save = Some(now);
+        }
+    }
+
+    fn flush_context_store(&mut self) {
+        if self.context_save_dirty {
+            self.persist_context_store(true);
+        }
+    }
+}
+
+impl<C, O, P> Drop for LiveSession<C, O, P> {
+    fn drop(&mut self) {
+        self.flush_context_store();
     }
 }
 

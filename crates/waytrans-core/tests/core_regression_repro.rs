@@ -324,6 +324,7 @@ fn observed(text: &str, rect: Rect, role: BlockRole) -> ObservedBlock {
         block: block(text, rect),
         role,
         style: style_with(10),
+        speaker: None,
     }
 }
 
