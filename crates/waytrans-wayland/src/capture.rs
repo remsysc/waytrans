@@ -1080,7 +1080,8 @@ impl ScreenCapture for WaylandCapture {
     fn frame_sequence(&self) -> Option<u64> {
         match self {
             Self::ExtCopy(c) => c.frame_sequence(),
-            Self::Portal(_) | Self::Composited(_) => None,
+            Self::Portal(c) => c.frame_sequence(),
+            Self::Composited(_) => None,
         }
     }
 }

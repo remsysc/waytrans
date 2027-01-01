@@ -129,6 +129,7 @@ where
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const GEOMETRY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const RESTORE_TOKEN_FILENAME: &str = "portal_restore_token";
 
 /// Uncompressed PipeWire video pixel formats supported at the capture boundary.
@@ -487,6 +488,19 @@ struct StreamSlot {
     occluding_rects: Vec<Rect>,
     target_window_focused: bool,
     frame_seq: u64,
+    source_type: Option<SourceType>,
+    portal_position: Option<(i32, i32)>,
+    portal_size: Option<(i32, i32)>,
+    scan_rect: (i32, i32, u32, u32),
+    mon_rect: (i32, i32, u32, u32),
+    stream_size: (u32, u32),
+    resolved_window: Option<(i32, i32, u32, u32)>,
+    resolved_mon: Option<(i32, i32, u32, u32)>,
+    resolved_mon_name: Option<String>,
+    tracked_hypr_address: Option<String>,
+    last_geom_refresh: Option<Instant>,
+    last_stream_size: (u32, u32),
+    warned_missing_window_geom: bool,
 }
 
 impl StreamSlot {
@@ -500,8 +514,138 @@ impl StreamSlot {
             occluding_rects: Vec::new(),
             target_window_focused: true,
             frame_seq: 0,
+            source_type: None,
+            portal_position: None,
+            portal_size: None,
+            scan_rect,
+            mon_rect,
+            stream_size: (0, 0),
+            resolved_window: None,
+            resolved_mon: None,
+            resolved_mon_name: None,
+            tracked_hypr_address: None,
+            last_geom_refresh: None,
+            last_stream_size: (0, 0),
+            warned_missing_window_geom: false,
         }
     }
+}
+
+fn portal_geometry_refresh_due(
+    stream_size: (u32, u32),
+    last_stream_size: (u32, u32),
+    last_geom_refresh: Option<Instant>,
+    now: Instant,
+) -> bool {
+    stream_size != last_stream_size
+        || last_geom_refresh
+            .map(|t| now.saturating_duration_since(t) >= GEOMETRY_REFRESH_INTERVAL)
+            .unwrap_or(true)
+}
+
+fn apply_portal_geometry_refresh<F>(slot: &mut StreamSlot, now: Instant, fetch_hypr: F) -> bool
+where
+    F: FnOnce() -> (Vec<HyprMonitorInfo>, Vec<HyprWindowInfo>),
+{
+    if slot.source_type != Some(SourceType::WINDOW) {
+        return false;
+    }
+    let stream_size = slot.stream_size;
+    if stream_size.0 == 0 || stream_size.1 == 0 {
+        return false;
+    }
+    if !portal_geometry_refresh_due(
+        stream_size,
+        slot.last_stream_size,
+        slot.last_geom_refresh,
+        now,
+    ) {
+        return false;
+    }
+    let (monitors, clients) = fetch_hypr();
+    let monitor_for_point = |x: i32, y: i32| -> Option<OutputGeometry> {
+        monitors
+            .iter()
+            .find(|m| {
+                let right = m.x.saturating_add(m.logical_width as i32);
+                let bottom = m.y.saturating_add(m.logical_height as i32);
+                m.logical_width > 0
+                    && m.logical_height > 0
+                    && x >= m.x
+                    && x < right
+                    && y >= m.y
+                    && y < bottom
+            })
+            .map(|m| OutputGeometry {
+                name: m.name.clone(),
+                x: m.x,
+                y: m.y,
+                width: m.logical_width,
+                height: m.logical_height,
+            })
+            .or_else(|| get_monitor_for_point(x, y))
+    };
+    let resolved = resolve_window_geometry_for_stream(
+        stream_size.0,
+        stream_size.1,
+        slot.portal_position,
+        slot.portal_size,
+        &clients,
+        &monitors,
+        slot.tracked_hypr_address.as_deref(),
+        |_| None,
+        monitor_for_point,
+    );
+    if let Some(resolved) = resolved {
+        slot.tracked_hypr_address = resolved.tracked_hypr_address;
+        slot.resolved_window = Some(resolved.window_rect);
+        if resolved.monitor_rect.is_some() {
+            slot.resolved_mon = resolved.monitor_rect;
+            slot.resolved_mon_name = resolved.monitor_name;
+        }
+        let mon = slot.resolved_mon.unwrap_or(slot.mon_rect);
+        if let Some(addr) = slot.tracked_hypr_address.as_deref() {
+            let (rects, focused) =
+                compute_hypr_occluding_rects(&clients, addr, (mon.0, mon.1), (mon.2, mon.3));
+            slot.occluding_rects = rects;
+            slot.target_window_focused = focused;
+        } else {
+            slot.occluding_rects.clear();
+            slot.target_window_focused = true;
+        }
+        slot.warned_missing_window_geom = false;
+    } else {
+        slot.tracked_hypr_address = None;
+        slot.resolved_window = None;
+        slot.occluding_rects.clear();
+        slot.target_window_focused = true;
+        if !slot.warned_missing_window_geom {
+            warn!(
+                "Could not resolve window geometry for PipeWire stream {}x{}; using initial scan rect {:?}",
+                stream_size.0, stream_size.1, slot.scan_rect
+            );
+            slot.warned_missing_window_geom = true;
+        }
+    }
+    let plan = resolve_portal_crop_and_geometry(
+        slot.source_type,
+        stream_size.0,
+        stream_size.1,
+        slot.scan_rect,
+        slot.mon_rect,
+        slot.resolved_window,
+        slot.resolved_mon,
+    );
+    slot.effective_scan = plan.effective_scan;
+    slot.effective_mon = plan.effective_mon;
+    slot.effective_mon_name = slot.resolved_mon_name.clone();
+    slot.last_geom_refresh = Some(now);
+    slot.last_stream_size = stream_size;
+    true
+}
+
+fn frame_sequence_from_shared(shared: &Arc<(Mutex<StreamSlot>, Condvar)>) -> Option<u64> {
+    Some(shared.0.lock().unwrap().frame_seq)
 }
 
 struct PortalNegotiation {
@@ -600,30 +744,12 @@ fn negotiate_portal_session_with_token(
 struct StreamCallbackData {
     format: VideoInfoRaw,
     pixel_format: Option<PixelFormat>,
-    source_type: Option<SourceType>,
-    portal_position: Option<(i32, i32)>,
-    portal_size: Option<(i32, i32)>,
-    tracked_hypr_address: Option<String>,
-    resolved_window: Option<(i32, i32, u32, u32)>,
-    resolved_mon: Option<(i32, i32, u32, u32)>,
-    resolved_mon_name: Option<String>,
-    occluding_rects: Vec<Rect>,
-    target_window_focused: bool,
-    last_geom_refresh: Option<Instant>,
-    last_stream_size: (u32, u32),
-    warned_missing_window_geom: bool,
-    scan_rect: (i32, i32, u32, u32),
-    mon_rect: (i32, i32, u32, u32),
     shared: Arc<(Mutex<StreamSlot>, Condvar)>,
 }
 
 fn run_pipewire_loop(
     fd: OwnedFd,
     node_id: u32,
-    source_type: Option<SourceType>,
-    portal_position: Option<(i32, i32)>,
-    portal_size: Option<(i32, i32)>,
-    scan_rect: (i32, i32, u32, u32),
     mon_rect: (i32, i32, u32, u32),
     quit_rx: pw::channel::Receiver<()>,
     shared: Arc<(Mutex<StreamSlot>, Condvar)>,
@@ -653,20 +779,6 @@ fn run_pipewire_loop(
         let data = StreamCallbackData {
             format: VideoInfoRaw::default(),
             pixel_format: None,
-            source_type,
-            portal_position,
-            portal_size,
-            tracked_hypr_address: None,
-            resolved_window: None,
-            resolved_mon: None,
-            resolved_mon_name: None,
-            occluding_rects: Vec::new(),
-            target_window_focused: true,
-            last_geom_refresh: None,
-            last_stream_size: (0, 0),
-            warned_missing_window_geom: false,
-            scan_rect,
-            mon_rect,
             shared: Arc::clone(&shared),
         };
 
@@ -756,74 +868,26 @@ fn run_pipewire_loop(
                 }
 
                 let raw_frame_bytes = &raw[chunk_offset..end];
-                if user_data.source_type == Some(SourceType::WINDOW) {
-                    let size_changed = (size.width, size.height) != user_data.last_stream_size;
-                    let refresh_due = user_data
-                        .last_geom_refresh
-                        .map(|t| t.elapsed() >= Duration::from_millis(250))
-                        .unwrap_or(true);
-                    if size_changed || refresh_due {
-                        let monitors = query_hypr_monitors_info();
-                        let clients = query_hypr_windows_info();
-                        let resolved = resolve_window_geometry_for_stream(
-                            size.width,
-                            size.height,
-                            user_data.portal_position,
-                            user_data.portal_size,
-                            &clients,
-                            &monitors,
-                            user_data.tracked_hypr_address.as_deref(),
-                            |_| None,
-                            get_monitor_for_point,
-                        );
-                        if let Some(resolved) = resolved {
-                            user_data.tracked_hypr_address = resolved.tracked_hypr_address;
-                            user_data.resolved_window = Some(resolved.window_rect);
-                            if resolved.monitor_rect.is_some() {
-                                user_data.resolved_mon = resolved.monitor_rect;
-                                user_data.resolved_mon_name = resolved.monitor_name;
-                            }
-                            let mon = user_data.resolved_mon.unwrap_or(user_data.mon_rect);
-                            if let Some(addr) = user_data.tracked_hypr_address.as_deref() {
-                                let (rects, focused) = compute_hypr_occluding_rects(
-                                    &clients,
-                                    addr,
-                                    (mon.0, mon.1),
-                                    (mon.2, mon.3),
-                                );
-                                user_data.occluding_rects = rects;
-                                user_data.target_window_focused = focused;
-                            } else {
-                                user_data.occluding_rects.clear();
-                                user_data.target_window_focused = true;
-                            }
-                            user_data.warned_missing_window_geom = false;
-                        } else {
-                            user_data.tracked_hypr_address = None;
-                            user_data.resolved_window = None;
-                            user_data.occluding_rects.clear();
-                            user_data.target_window_focused = true;
-                            if !user_data.warned_missing_window_geom {
-                                warn!(
-                                    "Could not resolve window geometry for PipeWire stream {}x{}; using initial scan rect {:?}",
-                                    size.width, size.height, user_data.scan_rect
-                                );
-                                user_data.warned_missing_window_geom = true;
-                            }
-                        }
-                        user_data.last_geom_refresh = Some(Instant::now());
-                        user_data.last_stream_size = (size.width, size.height);
-                    }
-                }
-
+                let (source_type, scan_rect, mon_rect, resolved_window, resolved_mon) = {
+                    let (lock, _) = &*user_data.shared;
+                    let mut slot = lock.lock().unwrap();
+                    slot.stream_size = (size.width, size.height);
+                    (
+                        slot.source_type,
+                        slot.scan_rect,
+                        slot.mon_rect,
+                        slot.resolved_window,
+                        slot.resolved_mon,
+                    )
+                };
                 let plan = resolve_portal_crop_and_geometry(
-                    user_data.source_type,
+                    source_type,
                     size.width,
                     size.height,
-                    user_data.scan_rect,
-                    user_data.mon_rect,
-                    user_data.resolved_window,
-                    user_data.resolved_mon,
+                    scan_rect,
+                    mon_rect,
+                    resolved_window,
+                    resolved_mon,
                 );
                 match convert_and_crop_to_rgb24(
                     raw_frame_bytes,
@@ -840,9 +904,7 @@ fn run_pipewire_loop(
                         slot.latest_frame = Some(frame);
                         slot.effective_scan = plan.effective_scan;
                         slot.effective_mon = plan.effective_mon;
-                        slot.effective_mon_name = user_data.resolved_mon_name.clone();
-                        slot.occluding_rects = user_data.occluding_rects.clone();
-                        slot.target_window_focused = user_data.target_window_focused;
+                        slot.effective_mon_name = slot.resolved_mon_name.clone();
                         slot.frame_seq = slot.frame_seq.saturating_add(1);
                         slot.state = PortalStreamState::Running;
                         cvar.notify_all();
@@ -1007,30 +1069,24 @@ impl PipeWirePortalCapture {
         let negotiation = negotiate_portal_session(&token_path)?;
         let scan_rect = (scan_x, scan_y, scan_w, scan_h);
         let mon_rect = (mon_x, mon_y, mon_w, mon_h);
-        let shared = Arc::new((Mutex::new(StreamSlot::new(scan_rect, mon_rect)), Condvar::new()));
+        let source_type = negotiation.source_type;
+        let portal_position = negotiation.portal_position;
+        let portal_size = negotiation.portal_size;
+        let mut slot = StreamSlot::new(scan_rect, mon_rect);
+        slot.source_type = source_type;
+        slot.portal_position = portal_position;
+        slot.portal_size = portal_size;
+        let shared = Arc::new((Mutex::new(slot), Condvar::new()));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
 
         let thread_shared = Arc::clone(&shared);
         let fd = negotiation.fd;
         let node_id = negotiation.node_id;
-        let source_type = negotiation.source_type;
-        let portal_position = negotiation.portal_position;
-        let portal_size = negotiation.portal_size;
 
         let worker = thread::Builder::new()
             .name("waytrans-pipewire".into())
             .spawn(move || {
-                run_pipewire_loop(
-                    fd,
-                    node_id,
-                    source_type,
-                    portal_position,
-                    portal_size,
-                    scan_rect,
-                    mon_rect,
-                    quit_rx,
-                    thread_shared,
-                );
+                run_pipewire_loop(fd, node_id, mon_rect, quit_rx, thread_shared);
             })
             .map_err(|e| {
                 WaytransError::Capture(format!("Failed to spawn PipeWire thread: {e}"))
@@ -1044,6 +1100,7 @@ impl PipeWirePortalCapture {
         };
 
         capture.wait_for_frame(FIRST_FRAME_TIMEOUT)?;
+        capture.sync_geometry();
 
         let (eff_scan, eff_mon, eff_mon_name) = {
             let slot = capture.shared.0.lock().unwrap();
@@ -1062,6 +1119,33 @@ impl PipeWirePortalCapture {
 
     pub fn monitor_name(&self) -> Option<String> {
         self.shared.0.lock().unwrap().effective_mon_name.clone()
+    }
+
+    pub fn frame_sequence(&self) -> Option<u64> {
+        frame_sequence_from_shared(&self.shared)
+    }
+
+    fn sync_geometry(&self) {
+        let due = {
+            let slot = self.shared.0.lock().unwrap();
+            slot.source_type == Some(SourceType::WINDOW)
+                && slot.stream_size.0 > 0
+                && slot.stream_size.1 > 0
+                && portal_geometry_refresh_due(
+                    slot.stream_size,
+                    slot.last_stream_size,
+                    slot.last_geom_refresh,
+                    Instant::now(),
+                )
+        };
+        if !due {
+            return;
+        }
+        let monitors = query_hypr_monitors_info();
+        let clients = query_hypr_windows_info();
+        let (lock, _) = &*self.shared;
+        let mut slot = lock.lock().unwrap();
+        apply_portal_geometry_refresh(&mut slot, Instant::now(), || (monitors, clients));
     }
 
     fn wait_for_fresh_frame(&self, timeout: Duration) -> Result<Frame> {
@@ -1114,11 +1198,17 @@ impl Drop for PipeWirePortalCapture {
 
 impl ScreenCapture for PipeWirePortalCapture {
     fn capture(&mut self) -> Result<Frame> {
-        self.wait_for_frame(CAPTURE_WAIT_TIMEOUT)
+        self.sync_geometry();
+        let frame = self.wait_for_frame(CAPTURE_WAIT_TIMEOUT)?;
+        self.sync_geometry();
+        Ok(frame)
     }
 
     fn capture_fresh(&mut self, timeout: Duration) -> Result<Frame> {
-        self.wait_for_fresh_frame(timeout)
+        self.sync_geometry();
+        let frame = self.wait_for_fresh_frame(timeout)?;
+        self.sync_geometry();
+        Ok(frame)
     }
 
     fn scan_geometry(&self) -> (i32, i32, u32, u32) {
@@ -1139,6 +1229,10 @@ impl ScreenCapture for PipeWirePortalCapture {
 
     fn target_window_focused(&self) -> bool {
         self.shared.0.lock().unwrap().target_window_focused
+    }
+
+    fn frame_sequence(&self) -> Option<u64> {
+        PipeWirePortalCapture::frame_sequence(self)
     }
 }
 
@@ -1767,5 +1861,149 @@ mod tests {
             |_, _| None,
         );
         assert_eq!(resolved, None);
+    }
+
+    fn geometry_test_monitors() -> Vec<HyprMonitorInfo> {
+        vec![HyprMonitorInfo {
+            id: 0,
+            name: Some("DP-2".into()),
+            x: 0,
+            y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale: 1.0,
+            focused: true,
+            active_workspace_id: Some(4),
+        }]
+    }
+
+    fn geometry_test_client(
+        address: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> Vec<HyprWindowInfo> {
+        vec![HyprWindowInfo {
+            address: address.into(),
+            x,
+            y,
+            width,
+            height,
+            monitor_id: 0,
+            workspace_id: Some(4),
+            mapped: true,
+            hidden: false,
+            floating: false,
+            pinned: false,
+            focus_history_id: 0,
+            fullscreen: 0,
+            stable_id: None,
+            title: String::new(),
+            class: String::new(),
+            initial_title: String::new(),
+            initial_class: String::new(),
+        }]
+    }
+
+    #[test]
+    fn frame_sequence_advances_with_new_frames_and_holds_without_them() {
+        let shared = Arc::new((
+            Mutex::new(StreamSlot::new((0, 0, 1, 1), (0, 0, 1, 1))),
+            Condvar::new(),
+        ));
+        assert_eq!(frame_sequence_from_shared(&shared), Some(0));
+
+        {
+            let (lock, _) = &*shared;
+            let mut slot = lock.lock().unwrap();
+            slot.latest_frame = Some(Frame::new(1, 1, vec![10, 20, 30]));
+            slot.frame_seq = slot.frame_seq.saturating_add(1);
+        }
+        assert_eq!(frame_sequence_from_shared(&shared), Some(1));
+        assert_eq!(frame_sequence_from_shared(&shared), Some(1));
+
+        {
+            let (lock, _) = &*shared;
+            let mut slot = lock.lock().unwrap();
+            slot.latest_frame = Some(Frame::new(1, 1, vec![40, 50, 60]));
+            slot.frame_seq = slot.frame_seq.saturating_add(1);
+        }
+        assert_eq!(frame_sequence_from_shared(&shared), Some(2));
+        assert_eq!(frame_sequence_from_shared(&shared), Some(2));
+    }
+
+    #[test]
+    fn off_callback_geometry_refresh_updates_on_size_change_or_interval() {
+        let mut slot = StreamSlot::new((0, 0, 1920, 1080), (0, 0, 1920, 1080));
+        slot.source_type = Some(SourceType::WINDOW);
+        slot.portal_position = Some((0, 0));
+        slot.portal_size = Some((1356, 836));
+        slot.stream_size = (1356, 836);
+        let monitors = geometry_test_monitors();
+        let t0 = Instant::now();
+        let mut fetch_count = 0usize;
+
+        let refreshed = apply_portal_geometry_refresh(&mut slot, t0, || {
+            fetch_count += 1;
+            (
+                monitors.clone(),
+                geometry_test_client("0xabc", 282, 142, 1356, 836),
+            )
+        });
+        assert!(refreshed);
+        assert_eq!(fetch_count, 1);
+        assert_eq!(slot.resolved_window, Some((282, 142, 1356, 836)));
+        assert_eq!(slot.resolved_mon, Some((0, 0, 1920, 1080)));
+        assert_eq!(slot.resolved_mon_name.as_deref(), Some("DP-2"));
+        assert_eq!(slot.tracked_hypr_address.as_deref(), Some("0xabc"));
+        assert_eq!(slot.last_stream_size, (1356, 836));
+
+        let not_due = apply_portal_geometry_refresh(
+            &mut slot,
+            t0 + Duration::from_millis(100),
+            || {
+                fetch_count += 1;
+                (
+                    monitors.clone(),
+                    geometry_test_client("0xabc", 400, 200, 1356, 836),
+                )
+            },
+        );
+        assert!(!not_due);
+        assert_eq!(fetch_count, 1);
+        assert_eq!(slot.resolved_window, Some((282, 142, 1356, 836)));
+
+        let due_interval = apply_portal_geometry_refresh(
+            &mut slot,
+            t0 + Duration::from_millis(300),
+            || {
+                fetch_count += 1;
+                (
+                    monitors.clone(),
+                    geometry_test_client("0xabc", 400, 200, 1356, 836),
+                )
+            },
+        );
+        assert!(due_interval);
+        assert_eq!(fetch_count, 2);
+        assert_eq!(slot.resolved_window, Some((400, 200, 1356, 836)));
+
+        slot.stream_size = (1280, 720);
+        let due_size = apply_portal_geometry_refresh(
+            &mut slot,
+            t0 + Duration::from_millis(310),
+            || {
+                fetch_count += 1;
+                (
+                    monitors.clone(),
+                    geometry_test_client("0xabc", 300, 150, 1280, 720),
+                )
+            },
+        );
+        assert!(due_size);
+        assert_eq!(fetch_count, 3);
+        assert_eq!(slot.resolved_window, Some((300, 150, 1280, 720)));
+        assert_eq!(slot.last_stream_size, (1280, 720));
     }
 }

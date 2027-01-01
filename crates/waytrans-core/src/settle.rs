@@ -22,6 +22,7 @@ enum GateState {
 pub struct PixelSettleGate {
     state: GateState,
     last_sig: Option<Vec<u8>>,
+    anchor_sig: Option<Vec<u8>>,
     required_quiet_frames: u32,
     max_mutating_frames: u32,
     cell_delta: u8,
@@ -45,6 +46,7 @@ impl PixelSettleGate {
         Self {
             state: GateState::Idle,
             last_sig: None,
+            anchor_sig: None,
             required_quiet_frames: required_quiet_frames.max(1),
             max_mutating_frames: 8,
             cell_delta,
@@ -69,8 +71,9 @@ impl PixelSettleGate {
         frame_h: u32,
         rois: &[Rect],
     ) -> SettleDecision {
-        let Some(prev) = &self.last_sig else {
-            self.last_sig = Some(sig);
+        let Some(prev) = self.last_sig.as_ref() else {
+            self.last_sig = Some(sig.clone());
+            self.anchor_sig = Some(sig);
             let full = Rect::from_xywh(0, 0, frame_w as i32, frame_h as i32);
             return SettleDecision::RunOcr {
                 dirty_rect: full,
@@ -78,7 +81,7 @@ impl PixelSettleGate {
             };
         };
 
-        let dirty = if rois.is_empty() {
+        let mut dirty = if rois.is_empty() {
             compute_dirty_rect(
                 prev,
                 &sig,
@@ -100,9 +103,35 @@ impl PixelSettleGate {
                 self.pad_px,
             )
         };
-        self.last_sig = Some(sig);
+        if dirty.is_none() && matches!(self.state, GateState::Idle) {
+            if let Some(anchor) = self.anchor_sig.as_ref() {
+                dirty = if rois.is_empty() {
+                    compute_dirty_rect(
+                        anchor,
+                        &sig,
+                        frame_w,
+                        frame_h,
+                        self.cell_delta,
+                        self.min_changed_cells,
+                        self.pad_px,
+                    )
+                } else {
+                    compute_dirty_rect_in_rois(
+                        anchor,
+                        &sig,
+                        frame_w,
+                        frame_h,
+                        rois,
+                        self.cell_delta,
+                        self.min_changed_cells,
+                        self.pad_px,
+                    )
+                };
+            }
+        }
+        self.last_sig = Some(sig.clone());
 
-        match (self.state, dirty) {
+        let decision = match (self.state, dirty) {
             (_, Some(new_dirty)) => {
                 let (mutating_frames, merged) = match self.state {
                     GateState::Mutating {
@@ -152,7 +181,11 @@ impl PixelSettleGate {
                 }
             }
             (GateState::Idle, None) => SettleDecision::Idle,
+        };
+        if matches!(decision, SettleDecision::RunOcr { .. }) {
+            self.anchor_sig = Some(sig);
         }
+        decision
     }
 
     pub fn is_mutating(&self) -> bool {
@@ -161,12 +194,14 @@ impl PixelSettleGate {
 
     pub fn sync_idle(&mut self, sig: Vec<u8>) {
         self.state = GateState::Idle;
-        self.last_sig = Some(sig);
+        self.last_sig = Some(sig.clone());
+        self.anchor_sig = Some(sig);
     }
 
     pub fn reset(&mut self) {
         self.state = GateState::Idle;
         self.last_sig = None;
+        self.anchor_sig = None;
     }
 }
 
@@ -363,5 +398,78 @@ pub fn union_rect(a: Rect, b: Rect) -> Rect {
         top: a.top.min(b.top),
         right: a.right.max(b.right),
         bottom: a.bottom.max(b.bottom),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME_W: u32 = 1280;
+    const FRAME_H: u32 = 720;
+
+    fn dialogue_signature(level: u8) -> Vec<u8> {
+        let mut sig = vec![200u8; (SIGNATURE_W * SIGNATURE_H) as usize];
+        for cy in 40..70 {
+            for cx in 20..120 {
+                sig[(cy * SIGNATURE_W + cx) as usize] = 10u8.saturating_add(level);
+            }
+        }
+        sig
+    }
+
+    fn dialogue_roi() -> Rect {
+        Rect::from_xywh(100, 250, 1000, 350)
+    }
+
+    #[test]
+    fn slow_linear_fade_triggers_ocr_via_anchor_delta() {
+        let mut gate = PixelSettleGate::new(3, 12, 8, 24);
+        let roi = dialogue_roi();
+        let initial = gate.observe_in_rois(dialogue_signature(0), FRAME_W, FRAME_H, &[roi]);
+        assert!(matches!(
+            initial,
+            SettleDecision::RunOcr { forced: false, .. }
+        ));
+
+        let mut saw_mutating = false;
+        for frame in 1..=12u8 {
+            let decision =
+                gate.observe_in_rois(dialogue_signature(frame * 8), FRAME_W, FRAME_H, &[roi]);
+            if matches!(decision, SettleDecision::Mutating { .. }) {
+                saw_mutating = true;
+            }
+        }
+        assert!(saw_mutating);
+
+        let mut settled = false;
+        for _ in 0..4 {
+            match gate.observe_in_rois(dialogue_signature(96), FRAME_W, FRAME_H, &[roi]) {
+                SettleDecision::RunOcr { .. } => {
+                    settled = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(settled);
+    }
+
+    #[test]
+    fn tiny_sub_threshold_noise_stays_idle() {
+        let mut gate = PixelSettleGate::new(2, 12, 8, 24);
+        let roi = dialogue_roi();
+        let initial = gate.observe_in_rois(dialogue_signature(0), FRAME_W, FRAME_H, &[roi]);
+        assert!(matches!(
+            initial,
+            SettleDecision::RunOcr { forced: false, .. }
+        ));
+        for level in [4u8, 8, 11] {
+            assert_eq!(
+                gate.observe_in_rois(dialogue_signature(level), FRAME_W, FRAME_H, &[roi]),
+                SettleDecision::Idle
+            );
+            assert!(!gate.is_mutating());
+        }
     }
 }
