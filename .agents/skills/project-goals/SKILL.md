@@ -73,10 +73,10 @@ Deliver an instant, click-through, in-place Wayland screen translator for Japane
 
 ### Workspace build, CLI lifecycle, and delivery gates (`G5`)
 
-- **Metric.** Clean workspace build across all targets, full library and core integration suites, strict OCR fixtures, CLI and `waytrans-shot` tests, and Python/shell repository gate checks.
+- **Metric.** Clean workspace build across all targets, full library and core integration suites, strict OCR fixtures, CLI and `waytrans-shot` tests, PR CI running `cargo test -p waytrans-cli` and `python3 -m unittest discover -s tests -p "test_*.py"`, and Python/shell repository gate checks.
 - **Command.** `./.agents/skills/validate-waytrans/scripts/validate.sh --strict-fixtures && cargo test -p waytrans-cli && cargo test -p waytrans-shot && python3 -m unittest discover -s tests -p "test_*.py" && bash -n install.sh`
 - **Baseline.** 2026-12-30 (`be4e858`): `validate.sh --strict-fixtures` passed (`224/224` lib tests across `waytrans-core` 107, `waytrans-ocr` 23, `waytrans-shot` 12, `waytrans-wayland` 82; all 13 core integration suites; `7/7` strict OCR fixture tests); `waytrans-cli` 11/11 passed; `waytrans-shot` 12/12 passed; Python gate suite 32/32 passed (`0.72s`); `bash -n install.sh` exited `0`.
-- **Bar.** Clean `--all-targets` build with 100% pass across all Rust, Python, and shell suites and `0` skipped strict fixtures.
+- **Bar.** Clean `--all-targets` build with 100% pass across all Rust, Python, and shell suites, `0` skipped strict fixtures, and PR CI running `cargo test -p waytrans-cli` and `python3 -m unittest discover -s tests -p "test_*.py"`.
 - **Guardrail.** `validate.sh` must print `Found model:` and `Validation complete.` (never `SKIPPED`); Python unittest must report `Ran >= 32 tests` and `OK`.
 
 ## Non-goals

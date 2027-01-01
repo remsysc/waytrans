@@ -162,8 +162,80 @@ class RecordingTraceCheckerTests(unittest.TestCase):
             for record in clean_trace()
             if record["kind"] != "overlay_commit"
         ]
-        result = checker.check_records(records)
+        result = checker.check_records(records, allow_zero_commits=True)
         self.assertTrue(result["ok"], result)
+
+    def test_plans_only_trace_fails_without_commits_by_default(self):
+        records = [
+            record
+            for record in clean_trace()
+            if record["kind"] != "overlay_commit"
+        ]
+        result = checker.check_records(records)
+        self.assertFalse(result["ok"])
+        self.assertTrue(
+            any(
+                err.get("type") == "no_overlay_commits_for_plans"
+                for err in result["leak_errors"]
+            ),
+            result,
+        )
+        allowed = checker.check_records(records, allow_zero_commits=True)
+        self.assertTrue(allowed["ok"], allowed)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_trace(tmp, records)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = checker.main(["--trace", str(path), "--json"])
+            self.assertEqual(code, 1, out.getvalue())
+            parsed = json.loads(out.getvalue())
+            self.assertFalse(parsed["ok"])
+            self.assertTrue(
+                any(
+                    err.get("type") == "no_overlay_commits_for_plans"
+                    for err in parsed["leak_errors"]
+                ),
+                parsed,
+            )
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = checker.main(
+                    ["--trace", str(path), "--json", "--allow-zero-commits"]
+                )
+            self.assertEqual(code, 0, out.getvalue())
+            parsed = json.loads(out.getvalue())
+            self.assertTrue(parsed["ok"], parsed)
+
+    def test_explicit_video_missing_tools_fails_closed(self):
+        records = clean_trace()
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = write_trace(tmp, records)
+            video = Path(tmp) / "clip.mp4"
+            video.write_bytes(b"fake")
+            with mock.patch.object(checker.shutil, "which", return_value=None):
+                result = checker.run_checker(trace_path, video, 1500)
+                self.assertFalse(result["ok"])
+                missing_tools = {
+                    err.get("tool")
+                    for err in result["leak_errors"]
+                    if err.get("type") == "missing_tool"
+                }
+                self.assertEqual(missing_tools, {"ffprobe", "ffmpeg"})
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = checker.main(
+                        ["--trace", str(trace_path), "--video", str(video), "--json"]
+                    )
+                self.assertEqual(code, 1, out.getvalue())
+                parsed = json.loads(out.getvalue())
+                self.assertFalse(parsed["ok"])
+                self.assertTrue(
+                    any(
+                        err.get("type") == "missing_tool"
+                        for err in parsed["leak_errors"]
+                    ),
+                    parsed,
+                )
 
     def test_synthetic_blink_fails(self):
         box = rect(100, 400, 300, 60)
@@ -730,7 +802,7 @@ class RecordingTraceCheckerTests(unittest.TestCase):
                 "Hello from the trace test",
             ):
                 self.assertNotIn(forbidden, raw)
-            result = checker.run_checker(fixture)
+            result = checker.run_checker(fixture, allow_zero_commits=True)
             self.assertTrue(result["ok"], result)
             self.assertEqual(result["blink_events"], [])
             self.assertEqual(result["fragment_events"], [])
