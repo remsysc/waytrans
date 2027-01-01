@@ -632,6 +632,8 @@ fn update_slot(
 #[derive(Debug, Clone)]
 pub struct VnLayoutTracker {
     adv_anchor: Option<Rect>,
+    choice_hold_rects: Vec<Rect>,
+    choice_hold_misses: u32,
     deadband_px: i32,
     nvl_seen: Vec<(i32, String)>,
     dialogue_slot: Option<LayoutSlot>,
@@ -653,6 +655,8 @@ impl VnLayoutTracker {
     pub fn new(deadband_px: i32) -> Self {
         Self {
             adv_anchor: None,
+            choice_hold_rects: Vec::new(),
+            choice_hold_misses: 0,
             deadband_px: deadband_px.max(0),
             nvl_seen: Vec::new(),
             dialogue_slot: None,
@@ -757,6 +761,8 @@ impl VnLayoutTracker {
         if blocks.is_empty() {
             self.adv_anchor = None;
             self.nvl_seen.clear();
+            self.choice_hold_rects.clear();
+            self.choice_hold_misses = 0;
             return VnSceneArchetype::Empty;
         }
 
@@ -778,7 +784,9 @@ impl VnLayoutTracker {
 
         if !all_in_proved_adv_slots {
             let choice_blocks = split_horizontal_choice_blocks(&blocks);
-            if let Some(menu) = detect_choice_menu(&choice_blocks, viewport_w, viewport_h) {
+            if let Some(menu) =
+                detect_choice_menu(&choice_blocks, viewport_w, viewport_h, self.choice_region.as_ref())
+            {
                 if !occluded {
                     if let VnSceneArchetype::ChoiceMenu { ref choices, .. } = menu {
                         if let Some(union) = union_blocks_rect(choices) {
@@ -805,11 +813,60 @@ impl VnLayoutTracker {
                         }
                     }
                 }
+                if let VnSceneArchetype::ChoiceMenu { ref choices, .. } = menu {
+                    self.choice_hold_rects = choices.iter().map(|c| c.rect()).collect();
+                    self.choice_hold_misses = 0;
+                }
                 self.adv_anchor = None;
                 self.nvl_seen.clear();
                 return menu;
             }
         }
+
+        if !occluded
+            && !all_in_proved_adv_slots
+            && !self.choice_hold_rects.is_empty()
+            && self.choice_hold_misses < SLOT_DECAY_MISSES
+        {
+            let mut chosen: Vec<usize> = Vec::new();
+            for (i, b) in blocks.iter().enumerate() {
+                if b.lines.len() > 2 || b.combined_text.trim().chars().count() > 32 {
+                    continue;
+                }
+                let br = b.rect();
+                let matches_prev = self.choice_hold_rects.iter().any(|prev| {
+                    let ox = prev.right.min(br.right) - prev.left.max(br.left);
+                    let oy = prev.bottom.min(br.bottom) - prev.top.max(br.top);
+                    let min_h = prev.height().min(br.height()).max(1);
+                    let min_w = prev.width().min(br.width()).max(1);
+                    oy * 100 >= min_h * 60 && ox * 100 >= min_w * 40
+                });
+                if matches_prev {
+                    chosen.push(i);
+                }
+            }
+            if !chosen.is_empty() {
+                self.choice_hold_misses = self.choice_hold_misses.saturating_add(1);
+                let choices: Vec<DialogueBlock> =
+                    chosen.iter().map(|&i| blocks[i].clone()).collect();
+                let remaining: Vec<DialogueBlock> = blocks
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| !chosen.contains(i))
+                    .map(|(_, b)| b)
+                    .collect();
+                self.adv_anchor = None;
+                self.nvl_seen.clear();
+                return VnSceneArchetype::ChoiceMenu {
+                    choices,
+                    prompt: None,
+                    extra_blocks: remaining,
+                };
+            }
+        }
+
+        self.choice_hold_rects.clear();
+        self.choice_hold_misses = 0;
 
         if is_nvl_page(&blocks, viewport_w, viewport_h) {
             let first_top = blocks[0].top;
@@ -982,20 +1039,41 @@ fn union_blocks_rect(blocks: &[DialogueBlock]) -> Option<Rect> {
     Some(r)
 }
 
+fn is_choice_body_like_line(b: &DialogueBlock) -> bool {
+    let t = b.combined_text.trim();
+    t.contains('、') || t.ends_with('。') || b.width() > 360 || b.lines.len() >= 3
+}
+
+fn window_has_speaker_body_pair(win: &[DialogueBlock]) -> bool {
+    win.windows(2).any(|pair| {
+        is_speaker_above_body(&pair[0], &pair[1]) && is_choice_body_like_line(&pair[1])
+    })
+}
+
+fn window_is_prose_lines(win: &[DialogueBlock], viewport_w: i32) -> bool {
+    let min_w = (viewport_w.max(1) as f32 * 0.35) as i32;
+    win.iter()
+        .all(|b| b.width() >= min_w && b.combined_text.trim().chars().count() >= 8)
+}
+
 fn detect_choice_menu(
     blocks: &[DialogueBlock],
-    _viewport_w: i32,
+    viewport_w: i32,
     viewport_h: i32,
+    choice_region: Option<&LayoutSlot>,
 ) -> Option<VnSceneArchetype> {
-    if blocks.len() < 2 || blocks.len() > 6 {
+    if blocks.len() < 2 {
         return None;
     }
+
+    let mut ordered: Vec<DialogueBlock> = blocks.to_vec();
+    ordered.sort_by_key(|b| (b.top, b.left));
 
     let bottom_cutoff = (viewport_h as f32 * 0.68) as i32;
     let mut upper = Vec::new();
     let mut lower = Vec::new();
 
-    for b in blocks {
+    for b in &ordered {
         if b.top >= bottom_cutoff {
             lower.push(b.clone());
         } else {
@@ -1003,31 +1081,102 @@ fn detect_choice_menu(
         }
     }
 
-    let candidates = if upper.len() >= 2 { &upper } else { blocks };
-    if candidates.len() < 2 {
-        return None;
+    if upper.len() >= 2 && upper.len() <= 6 {
+        let aligned = is_horizontal_choice_row(&upper) || is_vertical_choice_column(&upper);
+        if aligned
+            && !window_has_speaker_body_pair(&upper)
+            && !window_is_prose_lines(&upper, viewport_w)
+        {
+            let mut iter = lower.into_iter();
+            return Some(VnSceneArchetype::ChoiceMenu {
+                choices: upper,
+                prompt: iter.next(),
+                extra_blocks: iter.collect(),
+            });
+        }
     }
 
-    if is_speaker_above_body(&candidates[0], &candidates[1]) {
-        return None;
+    let choice_band = choice_region.map(|slot| slot.rect.expanded(SLOT_MARGIN_NORM));
+    let vw = viewport_w.max(1) as f32;
+    let vh = viewport_h.max(1) as f32;
+    let max_win = ordered.len().min(6);
+    let mut window_sets: Vec<Vec<usize>> = Vec::new();
+    let mut seen_windows: HashSet<Vec<usize>> = HashSet::new();
+    for len in 2..=max_win {
+        for start in 0..=(ordered.len() - len) {
+            let set: Vec<usize> = (start..start + len).collect();
+            if seen_windows.insert(set.clone()) {
+                window_sets.push(set);
+            }
+        }
+    }
+    for anchor in &ordered {
+        let acx = (anchor.left + anchor.right) / 2;
+        let corridor: Vec<usize> = ordered
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                let bcx = (b.left + b.right) / 2;
+                (b.left - anchor.left).abs() <= 90 || (bcx - acx).abs() <= 90
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let cmax = corridor.len().min(6);
+        for len in 2..=cmax {
+            for cstart in 0..=(corridor.len() - len) {
+                let set: Vec<usize> = corridor[cstart..cstart + len].to_vec();
+                if seen_windows.insert(set.clone()) {
+                    window_sets.push(set);
+                }
+            }
+        }
     }
 
-    let aligned = is_horizontal_choice_row(candidates) || is_vertical_choice_column(candidates);
-    if !aligned {
-        return None;
+    let mut best: Option<((i32, i32, i32, i32), Vec<usize>)> = None;
+    for indices in window_sets {
+        let len = indices.len();
+        let win: Vec<DialogueBlock> = indices.iter().map(|&i| ordered[i].clone()).collect();
+        let aligned = is_horizontal_choice_row(&win) || is_vertical_choice_column(&win);
+        if !aligned || window_has_speaker_body_pair(&win) || window_is_prose_lines(&win, viewport_w) {
+            continue;
+        }
+        let band_ratio = if let Some(band) = choice_band {
+            let hits = win
+                .iter()
+                .filter(|b| {
+                    let r = b.rect();
+                    let nx = ((r.left + r.right) / 2) as f32 / vw;
+                    let ny = ((r.top + r.bottom) / 2) as f32 / vh;
+                    band.contains_point(nx, ny)
+                })
+                .count();
+            (hits as i32 * 100) / len as i32
+        } else {
+            0
+        };
+        let upper_count = win.iter().filter(|b| b.top < bottom_cutoff).count() as i32;
+        let upper_ratio = (upper_count * 100) / len as i32;
+        let mean_top = win.iter().map(|b| b.top).sum::<i32>() / len as i32;
+        let score = (band_ratio, upper_ratio, len as i32, -mean_top);
+        if best.as_ref().map_or(true, |(b, _)| score > *b) {
+            best = Some((score, indices));
+        }
     }
 
-    let (prompt, extra_blocks) = if upper.len() >= 2 {
-        let mut iter = lower.into_iter();
-        (iter.next(), iter.collect())
-    } else {
-        (None, Vec::new())
-    };
+    let (_, choice_indices) = best?;
+    let choices: Vec<DialogueBlock> = choice_indices.iter().map(|&i| ordered[i].clone()).collect();
+    let remaining: Vec<DialogueBlock> = ordered
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !choice_indices.contains(i))
+        .map(|(_, b)| b)
+        .collect();
+    let mut iter = remaining.into_iter();
 
     Some(VnSceneArchetype::ChoiceMenu {
-        choices: candidates.to_vec(),
-        prompt,
-        extra_blocks,
+        choices,
+        prompt: iter.next(),
+        extra_blocks: iter.collect(),
     })
 }
 
