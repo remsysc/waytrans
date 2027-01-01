@@ -761,14 +761,25 @@ pub fn region_patch_signature(frame: &Frame, rect: Rect) -> Option<Vec<u8>> {
     let fw = frame.width as usize;
     let mut out = vec![0u8; 16 * 16];
 
-    for sy in 0..16 {
-        let fy = (y1 as f64 + ((sy as f64 + 0.5) * ch / 16.0)).floor() as usize;
-        let fy = fy.min(frame.height as usize - 1);
-        for sx in 0..16 {
-            let fx = (x1 as f64 + ((sx as f64 + 0.5) * cw / 16.0)).floor() as usize;
-            let fx = fx.min(fw - 1);
-            let idx = (fy * fw + fx) * 3;
-            out[sy * 16 + sx] = rgb_to_luma(frame.rgb[idx], frame.rgb[idx + 1], frame.rgb[idx + 2]);
+    let fh = frame.height as usize;
+    for sy in 0..16usize {
+        let cy0 = ((y1 as f64 + sy as f64 * ch / 16.0).floor() as usize).clamp(y1 as usize, fh - 1);
+        let cy1 = (((y1 as f64 + (sy + 1) as f64 * ch / 16.0).ceil() as usize).max(cy0 + 1))
+            .min((y2 as usize).min(fh).max(cy0 + 1));
+        for sx in 0..16usize {
+            let cx0 = ((x1 as f64 + sx as f64 * cw / 16.0).floor() as usize).clamp(x1 as usize, fw - 1);
+            let cx1 = (((x1 as f64 + (sx + 1) as f64 * cw / 16.0).ceil() as usize).max(cx0 + 1))
+                .min((x2 as usize).min(fw).max(cx0 + 1));
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for py in cy0..cy1.min(fh) {
+                for px in cx0..cx1.min(fw) {
+                    let idx = (py * fw + px) * 3;
+                    sum += rgb_to_luma(frame.rgb[idx], frame.rgb[idx + 1], frame.rgb[idx + 2]) as u64;
+                    count += 1;
+                }
+            }
+            out[sy * 16 + sx] = if count > 0 { (sum / count) as u8 } else { 0 };
         }
     }
     Some(out)
@@ -819,11 +830,13 @@ pub fn patch_changed_only_by_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
     let mut sum_p = 0.0f64;
     let mut sum_c = 0.0f64;
     let mut sum_pp = 0.0f64;
+    let mut sum_cc = 0.0f64;
     let mut sum_pc = 0.0f64;
     for &(pf, cf) in &changed {
         sum_p += pf;
         sum_c += cf;
         sum_pp += pf * pf;
+        sum_cc += cf * cf;
         sum_pc += pf * cf;
     }
     let mean_p = sum_p / n;
@@ -849,8 +862,9 @@ pub fn patch_changed_only_by_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
     }
     let rms = (sq_err / n).sqrt();
     let pred_std = (var_p / n).sqrt() * gain;
+    let std_c = ((sum_cc / n) - mean_c * mean_c).max(0.0).sqrt();
     let max_rms = (pred_std * 0.30).clamp(9.0, 20.0);
-    rms <= max_rms
+    rms <= max_rms && rms <= std_c * 0.6
 }
 
 pub fn patch_changed_only_by_inverted_luma_transform(prev: &[u8], curr: &[u8]) -> bool {
@@ -861,6 +875,7 @@ pub fn patch_changed_only_by_inverted_luma_transform(prev: &[u8], curr: &[u8]) -
     let mut sum_p = 0.0f64;
     let mut sum_c = 0.0f64;
     let mut sum_pp = 0.0f64;
+    let mut sum_cc = 0.0f64;
     let mut sum_pc = 0.0f64;
     for (&p, &c) in prev.iter().zip(curr.iter()) {
         let pf = p as f64;
@@ -868,6 +883,7 @@ pub fn patch_changed_only_by_inverted_luma_transform(prev: &[u8], curr: &[u8]) -
         sum_p += pf;
         sum_c += cf;
         sum_pp += pf * pf;
+        sum_cc += cf * cf;
         sum_pc += pf * cf;
     }
     let mean_p = sum_p / n;
@@ -893,8 +909,9 @@ pub fn patch_changed_only_by_inverted_luma_transform(prev: &[u8], curr: &[u8]) -
     }
     let rms = (sq_err / n).sqrt();
     let pred_std = (var_p / n).sqrt() * gain.abs();
+    let std_c = ((sum_cc / n) - mean_c * mean_c).max(0.0).sqrt();
     let max_rms = (pred_std * 0.30).clamp(9.0, 20.0);
-    rms <= max_rms
+    rms <= max_rms && rms <= std_c * 0.6
 }
 
 fn median_rgb(mut samples: Vec<[u8; 3]>) -> Option<[u8; 3]> {
