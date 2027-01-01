@@ -1134,25 +1134,16 @@ pub fn render_item_to_pixmap(
         return;
     }
     let pad_x = 4.0;
-    let text_max_w = (item.w as f32 - pad_x * 2.0).max(8.0);
-    let (buf, _tw, th, _) = measure_text(
-        font_system,
-        &item.text,
-        item.font_size,
-        Some(text_max_w),
-        appearance.font_family.as_deref(),
-    );
-
     let resolved =
         appearance.resolve_inplace_style(item.bg_rgba, item.bg_gradient, item.text_style);
-    if item.mask_mode == MaskMode::InkPatch
+    let (fx, fy, fw, fh) = if item.mask_mode == MaskMode::InkPatch
         && appearance.contrast == waytrans_core::ContrastMode::Auto
     {
         if let Some(patch) = &item.bg_patch {
             blit_background_patch(pixmap, patch, resolved.bg_rgba[3]);
+            (item.x, item.y, item.w, item.h)
         } else {
-            let (fx, fy, fw, fh) = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect)
-            {
+            let rect = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
                 let x0 = item.x.max(surf.left + 1);
                 let y0 = item.y.max(surf.top + 1);
                 let x1 = (item.x + item.w).min(surf.right - 1).max(x0 + 1);
@@ -1163,10 +1154,10 @@ pub fn render_item_to_pixmap(
             };
             fill_inplace_patch(
                 pixmap,
-                fx,
-                fy,
-                fw,
-                fh,
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
                 [
                     resolved.bg_rgba[0],
                     resolved.bg_rgba[1],
@@ -1177,10 +1168,11 @@ pub fn render_item_to_pixmap(
                 resolved.busy_background,
                 false,
             );
+            rect
         }
     } else {
         let mut is_tight_pill = false;
-        let (fx, fy, fw, fh) = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
+        let rect = if let Some(surf) = item.text_style.and_then(|s| s.surface_rect) {
             is_tight_pill = is_tight_pill_surface(surf, item.h);
             if is_tight_pill {
                 let x0 = item.x.max(surf.left + 2);
@@ -1197,10 +1189,10 @@ pub fn render_item_to_pixmap(
         let sharp_edges = item.mask_mode == MaskMode::OpaqueFill && is_tight_pill;
         fill_inplace_patch(
             pixmap,
-            fx,
-            fy,
-            fw,
-            fh,
+            rect.0,
+            rect.1,
+            rect.2,
+            rect.3,
             [
                 resolved.bg_rgba[0],
                 resolved.bg_rgba[1],
@@ -1211,17 +1203,30 @@ pub fn render_item_to_pixmap(
             resolved.busy_background,
             sharp_edges,
         );
-    }
+        rect
+    };
+
+    let text_max_w = (fw as f32 - pad_x * 2.0).max(8.0);
+    let (buf, _tw, th, _) = measure_text(
+        font_system,
+        &item.text,
+        item.font_size,
+        Some(text_max_w),
+        appearance.font_family.as_deref(),
+    );
     let centered = item
         .text_style
         .map(|s| s.centered_in_surface)
         .unwrap_or(false);
-    let text_x = if centered {
-        item.x + ((item.w as f32 - _tw) / 2.0).max(pad_x).round() as i32
+    let tw_i = _tw.ceil() as i32;
+    let th_i = th.ceil() as i32;
+    let desired_tx = if centered {
+        fx + ((fw - tw_i) / 2).max(pad_x as i32)
     } else {
-        item.x + pad_x as i32
+        fx + pad_x as i32
     };
-    let text_y = item.y + ((item.h as f32 - th) / 2.0).max(0.0).round() as i32;
+    let text_x = desired_tx.clamp(fx, (fx + fw - tw_i).max(fx));
+    let text_y = (fy + (fh - th_i).max(0) / 2).clamp(fy, (fy + fh - th_i).max(fy));
     if let Some([out_r, out_g, out_b, out_a]) = resolved.outline_rgba {
         if out_a > 0 {
             let outline = TextColor::rgba(out_r, out_g, out_b, out_a);
@@ -1675,28 +1680,18 @@ pub fn prepare_draw_items(
             if let Some(max_h) = max_allowed_h {
                 label_h = label_h.min(max_h);
             }
-            let centered_left = if centered_in_surface {
+            if centered_in_surface {
                 if let Some(surf) = surf {
-                    let centered_x = ((surf.left + surf.right - render_w) / 2).clamp(
-                        surf.left + 2,
-                        (surf.right - 2 - render_w).max(surf.left + 2),
-                    );
+                    let centered_x = ((surf.left + surf.right - render_w) / 2)
+                        .clamp(surf.left + 2, (surf.right - 2 - render_w).max(surf.left + 2));
                     let src_left = item.src_left_mon - 2;
                     let src_right = item.src_left_mon + src_w + 2;
                     if centered_x > src_left || centered_x + render_w < src_right {
-                        let left = centered_x.min(src_left);
-                        let right = (centered_x + render_w).max(src_right);
-                        render_w = (right - left).min(max_room);
-                        Some(left)
-                    } else {
-                        Some(centered_x)
+                        let span = src_right - src_left;
+                        render_w = render_w.max(span).min(max_room);
                     }
-                } else {
-                    None
                 }
-            } else {
-                None
-            };
+            }
             let max_h_in_surf = surf.and_then(|s| {
                 if s.bottom - 1 > s.top + 14 && s.right - 2 > s.left + 16 {
                     Some((s.bottom - s.top - 2).max(16))
@@ -1774,9 +1769,37 @@ pub fn prepare_draw_items(
             }
             item.est_height = label_h;
             item.actual_w = render_w;
-            item.pos_x = centered_left
-                .unwrap_or(cover_left)
-                .clamp(4, (mon_w - render_w - 4).max(4));
+            let (min_px, max_px) = match surf {
+                Some(surf)
+                    if surf.bottom - 1 > surf.top + 14 && surf.right - 2 > surf.left + 16 =>
+                {
+                    let lo = (surf.left + 2).max(4);
+                    let hi = (surf.right - 2 - render_w).max(lo);
+                    (lo, hi)
+                }
+                _ => (4, (mon_w - render_w - 4).max(4)),
+            };
+            let mut pos_x = if centered_in_surface {
+                match surf {
+                    Some(surf) => {
+                        ((surf.left + surf.right - render_w) / 2).clamp(min_px, max_px)
+                    }
+                    None => cover_left.clamp(min_px, max_px),
+                }
+            } else {
+                cover_left.clamp(min_px, max_px)
+            };
+            if centered_in_surface {
+                let src_l = item.src_left_mon - 2;
+                let src_r = item.src_left_mon + src_w + 2;
+                if pos_x > src_l {
+                    pos_x = (src_l.clamp(min_px, max_px)).min(pos_x);
+                }
+                if pos_x + render_w < src_r {
+                    pos_x = (src_r + 2 - render_w).clamp(min_px, max_px);
+                }
+            }
+            item.pos_x = pos_x;
             item.pos_y = cover_top.clamp(4, (mon_h - label_h - 4).max(4));
             resolved_fonts.push(font_px);
             resolved_texts.push(wrapped_text);
