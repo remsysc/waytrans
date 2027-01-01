@@ -144,6 +144,7 @@ fn observed(text: &str, size: (i32, i32, i32, i32), role: BlockRole, tag: u8) ->
         block: block(text, size),
         role,
         style: style_for(role, tag),
+        speaker: None,
     }
 }
 
@@ -343,6 +344,7 @@ fn property_2_fragment_reads_never_evict_or_spawn_slots() {
         block: block(FRAGMENT_A, DIALOGUE_A_RECT),
         role: BlockRole::Dialogue,
         style: style_for(BlockRole::Dialogue, 25),
+        speaker: None,
     };
     let mut fragment_b_block = block(FRAGMENT_B, DIALOGUE_B_RECT);
     fragment_b_block.right = fragment_b_block.left + 220;
@@ -350,6 +352,7 @@ fn property_2_fragment_reads_never_evict_or_spawn_slots() {
         block: fragment_b_block,
         role: BlockRole::Dialogue,
         style: style_for(BlockRole::Dialogue, 25),
+        speaker: None,
     };
     assert_eq!(
         classify_observation(&fragment_a, engine.slots()),
@@ -376,11 +379,13 @@ fn property_2_fragment_reads_never_evict_or_spawn_slots() {
                     block: fragment_a.block.clone(),
                     role: fragment_a.role,
                     style: style_for(BlockRole::Dialogue, 20),
+                    speaker: None,
                 },
                 ObservedBlock {
                     block: fragment_b.block.clone(),
                     role: fragment_b.role,
                     style: style_for(BlockRole::Dialogue, 20),
+                    speaker: None,
                 },
             ],
             step_now,
@@ -411,6 +416,7 @@ fn property_2_fragment_reads_never_evict_or_spawn_slots() {
         block: truncated_b,
         role: BlockRole::Dialogue,
         style: style_for(BlockRole::Dialogue, 15),
+        speaker: None,
     };
     assert_eq!(
         classify_observation(&truncated, engine.slots()),
@@ -1140,6 +1146,7 @@ fn seeded_property_fuzz_covers_required_streams_and_invariants() {
                                 block: fragment_block,
                                 role: slot.role,
                                 style: style_for(slot.role, 25),
+                                speaker: None,
                             }],
                         )
                     } else {

@@ -813,6 +813,7 @@ fn single_frame_ocr_drop_during_background_shift_does_not_evict_unchanged_dialog
                 block: dialogue,
                 role: BlockRole::Dialogue,
                 style: style.clone(),
+                speaker: None,
             }],
             viewport_w: 1330,
             viewport_h: 600,
@@ -847,6 +848,7 @@ fn single_frame_ocr_drop_during_background_shift_does_not_evict_unchanged_dialog
         block: choice,
         role: BlockRole::Choice,
         style,
+        speaker: None,
     };
 
     let effects = engine.step(

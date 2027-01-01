@@ -864,6 +864,57 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn card(id: usize, canonical_jp: &str, romanized: &str) -> CharacterCard {
+        CharacterCard {
+            id: CharacterId(id),
+            canonical_jp: canonical_jp.to_string(),
+            aliases: Vec::new(),
+            romanized: romanized.to_string(),
+            pronouns: None,
+            note: None,
+            lines_spoken: 0,
+        }
+    }
+
+    #[test]
+    fn enforce_locked_names_never_corrupts_common_english_words() {
+        let pack = ContextPack {
+            glossary_version: 1,
+            speaker_cards: vec![
+                card(0, "久慈川りせ", "Rise Kujikawa"),
+                card(1, "里中千枝", "Chie Satonaka"),
+            ],
+            term_locks: Vec::new(),
+            current_scene_turns: Vec::new(),
+            cross_scene_turns: Vec::new(),
+            summary: None,
+        };
+        let clean = "The risk is low, so we rose early, ate rice, and did not arise from the wise ride to rinse the chin, chip, chief, and chime.";
+        let (out, violated) = enforce_locked_names(clean, &pack);
+        assert!(!violated, "clean English must not trigger locked-name violation: {out}");
+        assert_eq!(out, clean);
+    }
+
+    #[test]
+    fn enforce_locked_names_corrects_proper_noun_drifts_on_whole_words() {
+        let pack = ContextPack {
+            glossary_version: 1,
+            speaker_cards: vec![
+                card(0, "花村陽介", "Yosuke Hanamura"),
+                card(1, "伊織順平", "Junpei Iori"),
+                card(2, "真田明彦", "Akihiko Sanada"),
+            ],
+            term_locks: Vec::new(),
+            current_scene_turns: Vec::new(),
+            cross_scene_turns: Vec::new(),
+            summary: None,
+        };
+        let input = "Yousuke Hanamuro and Junpey met Akihico Sanoda.";
+        let (out, violated) = enforce_locked_names(input, &pack);
+        assert!(violated);
+        assert_eq!(out, "Yosuke Hanamura and Junpei met Akihiko Sanada.");
+    }
 }
 
 /// Number of newly recorded turns before triggering a background rolling summary (FR6).
@@ -1056,29 +1107,72 @@ pub fn enforce_locked_names(output: &str, pack: &ContextPack) -> (String, bool) 
         if canonical.is_empty() {
             continue;
         }
-        let canon_lower = canonical.to_ascii_lowercase();
-        let tokens: Vec<String> = result
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .filter(|w| w.len() >= 3)
-            .map(str::to_string)
-            .collect();
-        // Check each known word of canonical name (e.g., "Yosuke", "Hanamura") for edit-distance-1 drift.
-        for canon_word in canonical.split_whitespace() {
+        let canonical_lower = canonical.to_ascii_lowercase();
+        for canon_word_raw in canonical.split_whitespace() {
+            let canon_word =
+                canon_word_raw.trim_matches(|c: char| !c.is_ascii_alphabetic());
             if canon_word.len() < 4 {
                 continue;
             }
             let cw_lower = canon_word.to_ascii_lowercase();
-            for tok in &tokens {
-                let tl = tok.to_ascii_lowercase();
-                if tl == cw_lower {
-                    continue;
-                }
-                if tl.len() >= 4 && edit_distance(&tl, &cw_lower) == 1 && !canon_lower.contains(&tl)
-                {
-                    result = result.replace(tok, canon_word);
-                    violated = true;
+            let canon_proper = canon_word
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase());
+            let mut spans = Vec::new();
+            let bytes = result.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_alphabetic() {
+                    let start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    spans.push((start, i));
+                } else {
+                    i += 1;
                 }
             }
+            let mut replacements = Vec::new();
+            for (start, end) in spans {
+                let tok = &result[start..end];
+                if tok.len() < 3 {
+                    continue;
+                }
+                let tl = tok.to_ascii_lowercase();
+                if tl == cw_lower {
+                    if canon_proper
+                        && canon_word.len() >= 5
+                        && tok != canon_word
+                        && tok
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_uppercase())
+                    {
+                        replacements.push((start, end, canon_word.to_string()));
+                    }
+                    continue;
+                }
+                if canon_proper
+                    && canon_word.len() >= 5
+                    && tok.len() >= 5
+                    && tok
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
+                    && edit_distance(&tl, &cw_lower) == 1
+                    && !canonical_lower.contains(&tl)
+                {
+                    replacements.push((start, end, canon_word.to_string()));
+                }
+            }
+            if replacements.is_empty() {
+                continue;
+            }
+            for (start, end, replacement) in replacements.into_iter().rev() {
+                result.replace_range(start..end, &replacement);
+            }
+            violated = true;
         }
     }
 

@@ -470,6 +470,7 @@ fn observed(block: DialogueBlock, role: BlockRole) -> ObservedBlock {
             text_style: None,
             mask_mode: MaskMode::InkPatch,
         },
+        speaker: None,
     }
 }
 
