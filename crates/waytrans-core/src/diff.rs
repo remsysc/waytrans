@@ -1260,7 +1260,7 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
         let mut running_up = [initial[0] as i32, initial[1] as i32, initial[2] as i32];
         let mut misses_up = 0usize;
         let mut offset = 2;
-        while offset <= h / 2 + 80 {
+        while offset <= h / 2 + 120 {
             let y = cy - offset;
             if y < 0 {
                 break;
@@ -1272,7 +1272,8 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
                 misses_up = 0;
             } else {
                 misses_up += 1;
-                if y < top || misses_up >= 3 {
+                let max_misses = if y < top { 6 } else { 14 };
+                if misses_up >= max_misses {
                     break;
                 }
             }
@@ -1282,7 +1283,7 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
         let mut running_down = [initial[0] as i32, initial[1] as i32, initial[2] as i32];
         let mut misses_down = 0usize;
         let mut offset = 2;
-        while offset <= h / 2 + 80 {
+        while offset <= h / 2 + 120 {
             let y = cy + offset - 1;
             if y >= fh {
                 break;
@@ -1294,7 +1295,8 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
                 misses_down = 0;
             } else {
                 misses_down += 1;
-                if y >= bottom || misses_down >= 3 {
+                let max_misses = if y >= bottom { 6 } else { 14 };
+                if misses_down >= max_misses {
                     break;
                 }
             }
@@ -1316,12 +1318,15 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
                 break;
             }
             let points: Vec<(i32, i32)> = ys.iter().map(|&y| (x, y)).collect();
-            if probe_samples(&mut running_left, &points) >= 2 {
+            let outside = x < left;
+            let req = if outside { 3 } else { 2 };
+            if probe_samples(&mut running_left, &points) >= req {
                 probed_left = x;
                 misses_left = 0;
             } else {
                 misses_left += 1;
-                if x < left || misses_left >= 6 {
+                let max_misses = if outside { 30 } else { 20 };
+                if misses_left >= max_misses {
                     break;
                 }
             }
@@ -1337,12 +1342,15 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
                 break;
             }
             let points: Vec<(i32, i32)> = ys.iter().map(|&y| (x, y)).collect();
-            if probe_samples(&mut running_right, &points) >= 2 {
+            let outside = x >= right;
+            let req = if outside { 3 } else { 2 };
+            if probe_samples(&mut running_right, &points) >= req {
                 probed_right = x + 1;
                 misses_right = 0;
             } else {
                 misses_right += 1;
-                if x >= right || misses_right >= 6 {
+                let max_misses = if outside { 30 } else { 20 };
+                if misses_right >= max_misses {
                     break;
                 }
             }
@@ -1591,6 +1599,34 @@ mod tests {
             assert_eq!(surf.left, 0);
             assert!(!full.centered_in_surface);
         }
+    }
+
+    #[test]
+    fn surface_probe_crosses_dense_kanji_stroke_band_to_bar_edge() {
+        let frame = test_frame(700, 360, |x, y| {
+            if (100..520).contains(&x) && (150..204).contains(&y) {
+                let in_dense_strokes = (146..170).contains(&x) && (153..201).contains(&y)
+                    || ((180..186).contains(&x)
+                        || (210..216).contains(&x)
+                        || (240..246).contains(&x)
+                        || (275..281).contains(&x))
+                        && (162..196).contains(&y);
+                if in_dense_strokes {
+                    [40, 42, 180]
+                } else {
+                    [235, 235, 235]
+                }
+            } else {
+                [40, 42, 127]
+            }
+        });
+        let style = sample_text_block_style(&frame, Rect::from_xywh(170, 160, 140, 38))
+            .expect("style on white bar");
+        let surf = style.surface_rect.expect("white bar surface_rect");
+        assert!(
+            surf.left <= 112 && surf.right >= 505,
+            "surface_rect must cross the 24px dense stroke band to reach bar edges 100..520, got {surf:?}"
+        );
     }
 
     fn test_frame(
