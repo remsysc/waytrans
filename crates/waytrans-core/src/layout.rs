@@ -805,7 +805,8 @@ pub fn resolve_subtitle_collisions(
                     .all(|&(_, by)| by < y1 && (y1 - by) >= 26)
             {
                 for &(p_idx, by) in &overlapping_placed {
-                    let trimmed_h = (y1 - by - 2).max(24);
+                    let min_cover_h = (items[p_idx].src_bottom_mon - items[p_idx].pos_y).max(24);
+                    let trimmed_h = (y1 - by - 2).max(min_cover_h);
                     if trimmed_h < items[p_idx].est_height {
                         items[p_idx].est_height = trimmed_h;
                         for entry in placed.iter_mut() {
@@ -870,7 +871,14 @@ pub fn resolve_subtitle_collisions(
             }
         }
 
-        let final_y = y1.clamp(4, max_y);
+        let mut final_y = y1.clamp(4, max_y);
+        if prefer_down && is_inplace {
+            let cover_min = (items[idx].src_bottom_mon - items[idx].est_height).max(4);
+            let cover_max = items[idx].src_top_mon.min(max_y);
+            if cover_min <= cover_max {
+                final_y = final_y.clamp(cover_min, cover_max);
+            }
+        }
         items[idx].pos_y = final_y;
         placed.push((idx, x1, final_y, w1, items[idx].est_height));
     }
@@ -1097,6 +1105,9 @@ mod tests {
             mk_item(100, 300, 210, 210, 88, "Contact Chie"),
             mk_item(100, 380, 240, 240, 88, "Yosuke Hanamura"),
         ];
+        for item in &mut stacked {
+            item.src_bottom_mon = item.src_top_mon + 38;
+        }
         resolve_subtitle_collisions(&mut stacked, 1080, &[], true);
 
         // Every pill stays anchored on its own row without cascading downward.
@@ -1105,10 +1116,13 @@ mod tests {
         assert_eq!(stacked[2].pos_y, 300);
         assert_eq!(stacked[3].pos_y, 380);
 
-        // Upper bloated heights are trimmed so adjacent stacked pills do not overlap.
         assert!(stacked[0].pos_y + stacked[0].est_height <= stacked[1].pos_y);
         assert!(stacked[1].pos_y + stacked[1].est_height <= stacked[2].pos_y);
         assert!(stacked[2].pos_y + stacked[2].est_height <= stacked[3].pos_y);
+        for item in &stacked {
+            assert!(item.pos_y + item.est_height >= item.src_bottom_mon);
+            assert!(item.pos_y <= item.src_top_mon);
+        }
     }
 
     #[test]

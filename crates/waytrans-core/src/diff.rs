@@ -95,41 +95,18 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
             crop.push([frame.rgb[i], frame.rgb[i + 1], frame.rgb[i + 2]]);
         }
     }
-    let mut hist = [0u32; 512];
+    let mut core_samples = Vec::new();
     for y in (cy0..cy1).step_by(2) {
         for x in (cx0..cx1).step_by(2) {
-            let p = crop[y * cw + x];
-            hist[(p[0] as usize >> 5) * 64 + (p[1] as usize >> 5) * 8 + (p[2] as usize >> 5)] += 1;
+            core_samples.push(crop[y * cw + x]);
         }
     }
-    let (pr, pg, pb) = find_histogram_peak_8x8x8(&hist);
-    let mut rs = Vec::new();
-    let mut gs = Vec::new();
-    let mut bs = Vec::new();
-    for y in (cy0..cy1).step_by(2) {
-        for x in (cx0..cx1).step_by(2) {
-            let p = crop[y * cw + x];
-            let (r, g, b) = (p[0] as usize >> 5, p[1] as usize >> 5, p[2] as usize >> 5);
-            if r.abs_diff(pr) <= 1 && g.abs_diff(pg) <= 1 && b.abs_diff(pb) <= 1 {
-                rs.push(p[0]);
-                gs.push(p[1]);
-                bs.push(p[2]);
-            }
-        }
-    }
+    let dominant = dominant_background(&core_samples)?;
+    let surface_bg = dominant.bg_rgb;
     let median = |v: &mut Vec<u8>| -> u8 {
         let m = v.len() / 2;
         v.select_nth_unstable(m);
         v[m]
-    };
-    let peak_rgb = if rs.is_empty() {
-        [
-            (pr * 32 + 16) as u8,
-            (pg * 32 + 16) as u8,
-            (pb * 32 + 16) as u8,
-        ]
-    } else {
-        [median(&mut rs), median(&mut gs), median(&mut bs)]
     };
     let core_area = (cx1 - cx0) * (cy1 - cy0);
     let surface_count = crop
@@ -138,7 +115,7 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
         .filter(|(i, p)| {
             let x = i % cw;
             let y = i / cw;
-            x >= cx0 && x < cx1 && y >= cy0 && y < cy1 && rgb_euclid_sq(**p, peak_rgb) <= 68 * 68
+            x >= cx0 && x < cx1 && y >= cy0 && y < cy1 && is_surface_inlier(**p, surface_bg)
         })
         .count();
     let coherent = surface_count as f32 / core_area.max(1) as f32 >= 0.42;
@@ -188,7 +165,7 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
                     all_r.push(p[0]);
                     all_g.push(p[1]);
                     all_b.push(p[2]);
-                    if rgb_euclid_sq(p, peak_rgb) <= 68 * 68 {
+                    if is_surface_inlier(p, surface_bg) {
                         surf_r.push(p[0]);
                         surf_g.push(p[1]);
                         surf_b.push(p[2]);
@@ -423,7 +400,7 @@ pub fn sample_background_patch(frame: &Frame, rect: Rect) -> Option<BackgroundPa
             if y < cy0 || y >= cy1 {
                 for x in 0..cw {
                     let i = y * cw + x;
-                    if rgb_euclid_sq(crop[i], peak_rgb) > 68 * 68 {
+                    if !is_surface_inlier(crop[i], surface_bg) {
                         foreign[i] = true;
                     }
                 }
@@ -951,6 +928,57 @@ fn rgb_median(samples: &[[u8; 3]]) -> Option<[u8; 3]> {
     median_rgb(samples.to_vec())
 }
 
+struct DominantBackground {
+    bg_rgb: [u8; 3],
+    inlier_count: usize,
+    sample_count: usize,
+}
+
+fn is_surface_inlier(pixel: [u8; 3], reference: [u8; 3]) -> bool {
+    rgb_chebyshev(pixel, reference) <= 34 || rgb_euclid_sq(pixel, reference) <= 68 * 68
+}
+
+fn dominant_background(samples: &[[u8; 3]]) -> Option<DominantBackground> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut histogram = [0u32; 512];
+    let mut bins = Vec::with_capacity(samples.len());
+    for &pixel in samples {
+        let rb = (pixel[0] >> 5) as usize;
+        let gb = (pixel[1] >> 5) as usize;
+        let bb = (pixel[2] >> 5) as usize;
+        histogram[rb * 64 + gb * 8 + bb] += 1;
+        bins.push((rb, gb, bb));
+    }
+    let peak = find_histogram_peak_8x8x8(&histogram);
+    let peak_samples: Vec<[u8; 3]> = samples
+        .iter()
+        .copied()
+        .zip(bins.iter())
+        .filter(|(_, &(rb, gb, bb))| {
+            rb.abs_diff(peak.0) <= 1 && gb.abs_diff(peak.1) <= 1 && bb.abs_diff(peak.2) <= 1
+        })
+        .map(|(pixel, _)| pixel)
+        .collect();
+    let peak_rgb = rgb_median(&peak_samples).unwrap_or([
+        (peak.0 * 32 + 16) as u8,
+        (peak.1 * 32 + 16) as u8,
+        (peak.2 * 32 + 16) as u8,
+    ]);
+    let inliers: Vec<[u8; 3]> = samples
+        .iter()
+        .copied()
+        .filter(|&pixel| is_surface_inlier(pixel, peak_rgb))
+        .collect();
+    let bg_rgb = rgb_median(&inliers).unwrap_or(peak_rgb);
+    Some(DominantBackground {
+        bg_rgb,
+        inlier_count: inliers.len(),
+        sample_count: samples.len(),
+    })
+}
+
 struct GridSample {
     rgb: [u8; 3],
     x: i32,
@@ -1033,45 +1061,9 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
         return None;
     }
 
-    let mut histogram = [0u32; 512];
-    let mut sample_bins: Vec<(usize, usize, usize)> = Vec::with_capacity(samples.len());
-    for s in &samples {
-        let rb = (s.rgb[0] >> 5) as usize;
-        let gb = (s.rgb[1] >> 5) as usize;
-        let bb = (s.rgb[2] >> 5) as usize;
-        histogram[rb * 64 + gb * 8 + bb] += 1;
-        sample_bins.push((rb, gb, bb));
-    }
-    let peak = find_histogram_peak_8x8x8(&histogram);
-
-    let mut peak_sum = [0u32; 3];
-    let mut peak_count = 0u32;
-    for (s, &(rb, gb, bb)) in samples.iter().zip(sample_bins.iter()) {
-        if rb.abs_diff(peak.0) <= 1 && gb.abs_diff(peak.1) <= 1 && bb.abs_diff(peak.2) <= 1 {
-            peak_sum[0] += s.rgb[0] as u32;
-            peak_sum[1] += s.rgb[1] as u32;
-            peak_sum[2] += s.rgb[2] as u32;
-            peak_count += 1;
-        }
-    }
-    let peak_mean = if peak_count > 0 {
-        [
-            ((peak_sum[0] + peak_count / 2) / peak_count) as u8,
-            ((peak_sum[1] + peak_count / 2) / peak_count) as u8,
-            ((peak_sum[2] + peak_count / 2) / peak_count) as u8,
-        ]
-    } else {
-        samples[0].rgb
-    };
-
-    let bg_inliers: Vec<[u8; 3]> = samples
-        .iter()
-        .filter(|s| {
-            rgb_chebyshev(s.rgb, peak_mean) <= 34 || rgb_euclid_sq(s.rgb, peak_mean) <= 46 * 46
-        })
-        .map(|s| s.rgb)
-        .collect();
-    let bg_rgb = rgb_median(&bg_inliers).unwrap_or(peak_mean);
+    let sample_colors: Vec<[u8; 3]> = samples.iter().map(|s| s.rgb).collect();
+    let dominant = dominant_background(&sample_colors)?;
+    let bg_rgb = dominant.bg_rgb;
 
     let non_bg: Vec<[u8; 3]> = samples
         .iter()
@@ -1094,8 +1086,8 @@ pub fn sample_text_block_style(frame: &Frame, rect: Rect) -> Option<TextBlockSty
         });
     }
 
-    let total_samples = samples.len().max(1) as f32;
-    let inlier_ratio = bg_inliers.len() as f32 / total_samples;
+    let total_samples = dominant.sample_count.max(1) as f32;
+    let inlier_ratio = dominant.inlier_count as f32 / total_samples;
     let busy_background = inlier_ratio < 0.34;
 
     let bg_gradient = if busy_background {

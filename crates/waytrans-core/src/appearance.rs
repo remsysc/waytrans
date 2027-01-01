@@ -186,6 +186,43 @@ pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+fn resolve_low_contrast_fg(
+    bg_rgb: [u8; 3],
+    sampled_fg: [u8; 3],
+) -> ([u8; 3], Option<[u8; 4]>) {
+    let cr = contrast_ratio(bg_rgb, sampled_fg);
+    let target = if relative_luminance(sampled_fg) >= relative_luminance(bg_rgb) {
+        [252, 252, 255]
+    } else {
+        [16, 16, 20]
+    };
+    let mut best_fg = sampled_fg;
+    let mut best_ratio = cr;
+    for step in 1..=12 {
+        let t = step as f32 / 12.0;
+        let cand = blend_rgb(sampled_fg, target, t);
+        let ratio = contrast_ratio(bg_rgb, cand);
+        if ratio > best_ratio {
+            best_ratio = ratio;
+            best_fg = cand;
+        }
+        if ratio >= 4.8 {
+            break;
+        }
+    }
+    if best_ratio < 4.5 {
+        let light_ratio = contrast_ratio(bg_rgb, LIGHT_FG);
+        let dark_ratio = contrast_ratio(bg_rgb, DARK_FG);
+        if light_ratio >= dark_ratio {
+            (LIGHT_FG, Some([16, 14, 10, 155]))
+        } else {
+            (DARK_FG, Some([248, 248, 252, 155]))
+        }
+    } else {
+        (best_fg, None)
+    }
+}
+
 impl OverlayAppearance {
     /// Merge defaults, optional config file overrides, and CLI overrides (CLI > config > defaults).
     pub fn resolve(
@@ -349,77 +386,19 @@ impl OverlayAppearance {
                     fg_rgb = sampled_fg;
                     outline_rgba = None;
                 } else {
-                    let target = if relative_luminance(sampled_fg) >= relative_luminance(bg_rgb) {
-                        [252, 252, 255]
-                    } else {
-                        [16, 16, 20]
-                    };
-                    let mut best_fg = sampled_fg;
-                    let mut best_ratio = cr;
-                    for step in 1..=12 {
-                        let t = step as f32 / 12.0;
-                        let cand = blend_rgb(sampled_fg, target, t);
-                        let ratio = contrast_ratio(bg_rgb, cand);
-                        if ratio > best_ratio {
-                            best_ratio = ratio;
-                            best_fg = cand;
-                        }
-                        if ratio >= 4.8 {
-                            break;
-                        }
-                    }
-                    if best_ratio < 4.5 {
-                        let light_ratio = contrast_ratio(bg_rgb, LIGHT_FG);
-                        let dark_ratio = contrast_ratio(bg_rgb, DARK_FG);
-                        if light_ratio >= dark_ratio {
-                            fg_rgb = LIGHT_FG;
-                            outline_rgba = Some([16, 14, 10, 155]);
-                        } else {
-                            fg_rgb = DARK_FG;
-                            outline_rgba = Some([248, 248, 252, 155]);
-                        }
-                    } else {
-                        fg_rgb = best_fg;
-                        outline_rgba = None;
-                    }
+                    let (resolved_fg, resolved_outline) =
+                        resolve_low_contrast_fg(bg_rgb, sampled_fg);
+                    fg_rgb = resolved_fg;
+                    outline_rgba = resolved_outline;
                 }
             } else if cr >= 4.5 {
                 fg_rgb = sampled_fg;
                 outline_rgba = None;
             } else {
-                let target = if relative_luminance(sampled_fg) >= relative_luminance(bg_rgb) {
-                    [252, 252, 255]
-                } else {
-                    [16, 16, 20]
-                };
-                let mut best_fg = sampled_fg;
-                let mut best_ratio = cr;
-                for step in 1..=12 {
-                    let t = step as f32 / 12.0;
-                    let cand = blend_rgb(sampled_fg, target, t);
-                    let ratio = contrast_ratio(bg_rgb, cand);
-                    if ratio > best_ratio {
-                        best_ratio = ratio;
-                        best_fg = cand;
-                    }
-                    if ratio >= 4.8 {
-                        break;
-                    }
-                }
-                if best_ratio < 4.5 {
-                    let light_ratio = contrast_ratio(bg_rgb, LIGHT_FG);
-                    let dark_ratio = contrast_ratio(bg_rgb, DARK_FG);
-                    if light_ratio >= dark_ratio {
-                        fg_rgb = LIGHT_FG;
-                        outline_rgba = Some([16, 14, 10, 155]);
-                    } else {
-                        fg_rgb = DARK_FG;
-                        outline_rgba = Some([248, 248, 252, 155]);
-                    }
-                } else {
-                    fg_rgb = best_fg;
-                    outline_rgba = None;
-                }
+                let (resolved_fg, resolved_outline) =
+                    resolve_low_contrast_fg(bg_rgb, sampled_fg);
+                fg_rgb = resolved_fg;
+                outline_rgba = resolved_outline;
             }
         } else {
             let light_ratio = contrast_ratio(bg_rgb, LIGHT_FG);
