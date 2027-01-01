@@ -29,9 +29,10 @@ cd "$REPO_ROOT"
 
 echo "[1/4] Checking workspace targets..."
 cargo check --workspace --all-targets
+RUSTFLAGS="-D dead_code" cargo check --workspace --bins --lib
 
-echo "[2/4] Running library unit tests..."
-cargo test --workspace --lib
+echo "[2/4] Running library and binary unit tests..."
+cargo test --workspace --lib --bins
 
 echo "[3/4] Running core integration tests..."
 cargo test -p waytrans-core --tests
